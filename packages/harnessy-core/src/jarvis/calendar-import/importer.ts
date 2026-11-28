@@ -279,7 +279,7 @@ export async function importCalendars(options: ImportOptions): Promise<ImportRes
 				response: responseOf(item, organizerSelf),
 				organizerSelf,
 				jarvisBlock: organizerSelf && isJarvisBlock(title, description),
-				relation: classifyEvent(title, description),
+				relation: classifyEvent(title, description, organizerSelf),
 				incomplete: markers.length > MAX_LINKS_PER_EVENT || candidates.length > MAX_LINKS_PER_EVENT,
 				markers: markers.slice(0, MAX_LINKS_PER_EVENT),
 				candidates: candidates.slice(0, MAX_LINKS_PER_EVENT).map((actionId) => actionKey(salt, actionId)),

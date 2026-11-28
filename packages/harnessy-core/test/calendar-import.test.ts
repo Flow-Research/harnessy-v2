@@ -793,6 +793,56 @@ describe("local classification", () => {
 		const { store } = await importOne([event("rule", 1, { summary, description: `${text}\nJarvis-Action: lambda` })]);
 		expect(points(await providerFor(store).calendar("lambda", at))).toBe(expected);
 	});
+	// Review round 6: every row, judged clause by clause.
+	it.each([
+		["Weekly call", "Agenda mention only. No preparation required.", 50],
+		["Weekly call", "Please prepare the deck before the call.", 450],
+		["Board review", "Agenda mention only. No preparation required.", 50],
+		["Weekly call", "Agenda mention only. No need to prepare the deck.", 50],
+		["Board review", "Preparation is not necessary.", 50],
+		["Board review", "We don\u2019t need to prepare anything.", 50],
+		["Board review", "No preparation required. Please prepare the slides for the investor.", 450],
+		["Board review", "FYI only. No need to bring the deck.", 50],
+		["Board review", "Agenda item only. You do not need to come prepared.", 50],
+		["Board review", "Preparation isn\u2019t required.", 50],
+		["Weekly call", "No preparation required for attendees. Julian must submit the report before the meeting.", 450],
+	])("round 6: title %j with %j scores %i", async (summary, text, expected) => {
+		const { store } = await importOne([event("r6", 1, { summary, description: `${text}\nJarvis-Action: mu` })]);
+		expect(points(await providerFor(store).calendar("mu", at))).toBe(expected);
+	});
+	it("lets a Jarvis-Relation marker on Julian's own event override the free text", async () => {
+		const { store } = await importOne([
+			event("down", 1, {
+				summary: "Board review",
+				description: "Please prepare the deck.\nJarvis-Relation: agenda\nJarvis-Action: nu",
+			}),
+			event("up", 30, {
+				summary: "Weekly call",
+				description: "FYI only.\nJarvis-Relation: preparation\nJarvis-Action: xi",
+			}),
+			event("both", 2, {
+				summary: "Weekly call",
+				description: "Jarvis-Relation: preparation\nJarvis-Relation: agenda\nJarvis-Action: omicron",
+			}),
+		]);
+		expect(points(await providerFor(store).calendar("nu", at))).toBe(50);
+		expect(points(await providerFor(store).calendar("xi", at))).toBe(300);
+		expect(points(await providerFor(store).calendar("omicron", at))).toBe(50);
+		expect(classifyEvent("Weekly call", "Jarvis-Relation: preparation", false)).toBe("agenda");
+		expect(classifyEvent("Weekly call", "FYI only. Jarvis-Relation: preparation", true)).toBe("preparation");
+	});
+	it("ignores a Jarvis-Relation marker in someone else's invite", async () => {
+		const { store } = await importOne([
+			event("outside", 1, {
+				summary: "Weekly call",
+				description: "FYI only.\nJarvis-Relation: preparation",
+				organizer: { self: false },
+				attendees: [{ self: true, responseStatus: "accepted" }],
+			}),
+		]);
+		const decisions = [accept("pi", store.events[0]?.key ?? "")];
+		expect(points(await providerFor(store, decisions).calendar("pi", at))).toBe(50);
+	});
 	it("classifies natural-language text only, not marker values", async () => {
 		expect(classifyEvent("Investor demo", "")).toBe("preparation");
 		expect(classifyEvent("Weekly sync", "")).toBe("agenda");
