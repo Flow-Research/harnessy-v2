@@ -6,6 +6,34 @@ import * as Exit from "effect/Exit";
 export const FATHOM_API_BASE_URL = "https://api.fathom.ai/external/v1";
 export const FATHOM_INGEST_MAX_LIMIT = 100;
 export const FATHOM_INGEST_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+/**
+ * The longest one locked page may wait for Fathom, response body included.
+ * At the limit the request is aborted, the page fails as retryable, nothing is
+ * written, and the account lock is released.
+ */
+export const FATHOM_PAGE_TIMEOUT_MS = 120_000;
+
+/** `work`, or a rejection as soon as `signal` aborts (also when `work` ignores the signal). */
+const untilAborted = <A>(work: Promise<A>, signal: AbortSignal | undefined): Promise<A> => {
+	if (signal === undefined) return work;
+	// Observe `work` in every case, so a rejection after the deadline is never unhandled.
+	work.catch(() => undefined);
+	if (signal.aborted) return Promise.reject(new FathomProviderError("Fathom request timed out", { retryable: true }));
+	return new Promise<A>((resolve, reject) => {
+		const onAbort = () => reject(new FathomProviderError("Fathom request timed out", { retryable: true }));
+		signal.addEventListener("abort", onAbort, { once: true });
+		work.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error: unknown) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+};
 
 export interface FathomMeetingPayload {
 	readonly recording_id: string | number;
@@ -61,6 +89,23 @@ export interface FathomIngestStore {
 		recordingId: string,
 		envelope: FathomImportEnvelope,
 	) => Promise<"imported" | "duplicate">;
+	/**
+	 * Bring a stored envelope up to date with a newer listing of the same meeting
+	 * (for example Fathom added action items after the first poll). Source fields
+	 * that the new payload leaves empty keep their stored value. Returns the hash
+	 * of the payload now stored, which the checkpoint records. Optional: a store
+	 * without it keeps the first envelope, as before.
+	 */
+	readonly reconcilePending?: (
+		account: string,
+		recordingId: string,
+		envelope: FathomImportEnvelope,
+	) => Promise<{ readonly outcome: "refreshed" | "unchanged" | "missing"; readonly payloadHash: string | null }>;
+	/**
+	 * Hold the account for one whole page (refresh and checkpoint), so two polls
+	 * never interleave. Returns the release function. Optional.
+	 */
+	readonly lockAccount?: (account: string) => Promise<() => void>;
 	readonly saveCheckpoint: (account: string, checkpoint: FathomIngestCheckpoint) => Promise<void>;
 }
 
@@ -72,6 +117,8 @@ export interface FathomIngestOptions {
 	readonly createdAfter?: string | null;
 	readonly now?: () => string;
 	readonly signal?: AbortSignal;
+	/** Default `FATHOM_PAGE_TIMEOUT_MS`. */
+	readonly timeoutMs?: number;
 }
 
 export interface FathomIngestReceipt {
@@ -79,6 +126,8 @@ export interface FathomIngestReceipt {
 	readonly fetched: number;
 	readonly imported: number;
 	readonly duplicates: number;
+	/** Stored envelopes replaced because the meeting changed at Fathom. Counted in `duplicates` too. */
+	readonly refreshed?: number;
 	readonly nextCursor: string | null;
 	readonly checkpointAdvanced: boolean;
 	readonly failure: FathomIngestFailure | null;
@@ -130,8 +179,41 @@ const settleSync = <A>(thunk: () => A): { readonly value?: A; readonly error?: u
 	return Exit.isSuccess(exit) ? { value: exit.value } : { error: Cause.squash(exit.cause) };
 };
 
-/** One bounded page. A failed page never advances the checkpoint, so retrying is safe. */
+/** The hash a checkpoint records for one payload. */
+export const fathomPayloadHash = (payload: FathomMeetingPayload): string =>
+	createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+
+/**
+ * One bounded page. A failed page never advances the checkpoint, so retrying is
+ * safe. When the store can lock an account, the whole page runs under the lock;
+ * a held lock fails the page as retryable.
+ */
 export const ingestFathomPage = async (options: FathomIngestOptions): Promise<FathomIngestReceipt> => {
+	if (options.store.lockAccount === undefined) return ingestUnlocked(options);
+	const locked = await settlePromise(options.store.lockAccount(options.account));
+	if (locked.error !== undefined)
+		return {
+			account: options.account,
+			fetched: 0,
+			imported: 0,
+			duplicates: 0,
+			nextCursor: null,
+			checkpointAdvanced: false,
+			failure: { code: "checkpoint", retryable: true, message: "Fathom checkpoint operation failed" },
+		};
+	const release = locked.value as () => void;
+	// Bound the provider call, so a stalled response cannot hold the lock across scheduled runs.
+	const deadline = new AbortController();
+	const timer = setTimeout(() => deadline.abort(), Math.max(1, options.timeoutMs ?? FATHOM_PAGE_TIMEOUT_MS));
+	const signal = options.signal === undefined ? deadline.signal : AbortSignal.any([options.signal, deadline.signal]);
+	const result = await settlePromise(ingestUnlocked({ ...options, signal }));
+	clearTimeout(timer);
+	release();
+	if (result.error !== undefined) throw result.error;
+	return result.value as FathomIngestReceipt;
+};
+
+const ingestUnlocked = async (options: FathomIngestOptions): Promise<FathomIngestReceipt> => {
 	const limit = boundedLimit(options.limit);
 	const now = options.now ?? (() => new Date().toISOString());
 	const checkpointResult = await settlePromise(options.store.loadCheckpoint(options.account));
@@ -169,15 +251,18 @@ export const ingestFathomPage = async (options: FathomIngestOptions): Promise<Fa
 	const cursor = options.createdAfter == null ? checkpoint.cursor : savedWindow == null ? null : checkpoint.cursor;
 	let page: FathomPage;
 	const pageResult = await settlePromise(
-		options.provider.listMeetings({
-			account: options.account,
-			// Continue an unfinished window with its original filter. Legacy historical
-			// cursors have no matching filter and must not be reused for a rolling poll.
-			cursor,
-			createdAfter,
-			limit,
-			signal: options.signal,
-		}),
+		untilAborted(
+			options.provider.listMeetings({
+				account: options.account,
+				// Continue an unfinished window with its original filter. Legacy historical
+				// cursors have no matching filter and must not be reused for a rolling poll.
+				cursor,
+				createdAfter,
+				limit,
+				signal: options.signal,
+			}),
+			options.signal,
+		),
 	);
 	if (pageResult.error !== undefined) {
 		return {
@@ -193,6 +278,7 @@ export const ingestFathomPage = async (options: FathomIngestOptions): Promise<Fa
 	page = pageResult.value as FathomPage;
 	let imported = 0;
 	let duplicates = 0;
+	let refreshed = 0;
 	const seen = { ...checkpoint.seen };
 	for (const payload of page.items) {
 		const id = recordingId(payload.recording_id);
@@ -205,10 +291,24 @@ export const ingestFathomPage = async (options: FathomIngestOptions): Promise<Fa
 			fetchedAt: now(),
 			payload,
 		};
-		const putResult =
+		const store = options.store;
+		let storedHash = fathomPayloadHash(payload);
+		// A recording already on disk is reconciled every time, also when the
+		// checkpoint never saw it (a page that failed after its envelope was written).
+		const reconcile = async (): Promise<"duplicate"> => {
+			if (store.reconcilePending === undefined) return "duplicate";
+			const reconciled = await store.reconcilePending(options.account, id, envelope);
+			if (reconciled.outcome === "refreshed") refreshed += 1;
+			if (reconciled.payloadHash !== null) storedHash = reconciled.payloadHash;
+			return "duplicate";
+		};
+		const putResult = await settlePromise(
 			seen[id] === undefined
-				? await settlePromise(options.store.putPending(options.account, id, envelope))
-				: { value: "duplicate" as const };
+				? store
+						.putPending(options.account, id, envelope)
+						.then((outcome) => (outcome === "duplicate" ? reconcile() : outcome))
+				: reconcile(),
+		);
 		if (putResult.error !== undefined) {
 			return {
 				account: options.account,
@@ -223,7 +323,7 @@ export const ingestFathomPage = async (options: FathomIngestOptions): Promise<Fa
 		const result = putResult.value as "imported" | "duplicate";
 		if (result === "imported") imported += 1;
 		else duplicates += 1;
-		seen[id] = createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+		seen[id] = storedHash;
 	}
 	const nextCheckpoint: FathomIngestCheckpoint = {
 		cursor: page.nextCursor,
@@ -248,6 +348,7 @@ export const ingestFathomPage = async (options: FathomIngestOptions): Promise<Fa
 		fetched: page.items.length,
 		imported,
 		duplicates,
+		refreshed,
 		nextCursor: page.nextCursor,
 		checkpointAdvanced: true,
 		failure: null,
@@ -278,6 +379,8 @@ export const createFathomHttpProvider = (options: {
 				throw new FathomProviderError("credential account mismatch", { retryable: false });
 			const apiKey = await options.credentials.readApiKey();
 			if (apiKey.trim().length === 0) throw new FathomProviderError("Fathom API key is empty", { retryable: false });
+			// The page may have ended while the key was read: start no request after the deadline.
+			if (signal?.aborted === true) throw new FathomProviderError("Fathom request timed out", { retryable: true });
 			const url = new URL("meetings", baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`);
 			url.searchParams.set("limit", String(boundedLimit(limit)));
 			url.searchParams.set("include_transcript", "true");
@@ -287,7 +390,14 @@ export const createFathomHttpProvider = (options: {
 			if (createdAfter != null) url.searchParams.set("created_after", createdAfter);
 			let response: Response;
 			const responseResult = await settlePromise(
-				fetcher(url, { headers: { "x-api-key": apiKey, accept: "application/json" }, signal, redirect: "error" }),
+				untilAborted(
+					fetcher(url, {
+						headers: { "x-api-key": apiKey, accept: "application/json" },
+						signal,
+						redirect: "error",
+					}),
+					signal,
+				),
 			);
 			if (responseResult.error !== undefined)
 				throw new FathomProviderError("Fathom request failed", { retryable: true });
@@ -298,8 +408,9 @@ export const createFathomHttpProvider = (options: {
 					status: response.status,
 				});
 			}
-			const bodyResult = await settlePromise(responseText(response));
+			const bodyResult = await settlePromise(untilAborted(responseText(response), signal));
 			if (bodyResult.error !== undefined) {
+				if (bodyResult.error instanceof FathomProviderError) throw bodyResult.error;
 				throw new FathomProviderError("Invalid Fathom response body", { retryable: false });
 			}
 			const parsedResult = settleSync(() => JSON.parse(bodyResult.value as string));

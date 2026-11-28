@@ -8,7 +8,17 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	realpathSync,
+	renameSync,
+	statSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -28,6 +38,36 @@ import {
 } from "./store.ts";
 
 export const DEFAULT_SYNC_CONFIG_PATH = join(homedir(), ".config", "harnessy", "tasks-sync.json");
+
+/**
+ * The local-only meeting store beside a task store: `tasks.json` gives
+ * `tasks.meeting-local.json`. Its follow-ups came from meeting summaries and
+ * transcripts and must stay on this machine, so no sync reads, replaces or
+ * queues it.
+ */
+export const LOCAL_MEETING_STORE_SUFFIX = ".meeting-local.json";
+const localMeetingName = (name: string): boolean => name.toLowerCase().endsWith(LOCAL_MEETING_STORE_SUFFIX);
+
+/**
+ * True when `tasksFile` is a local-only meeting store: by its name without case
+ * (macOS volumes ignore case) or by the name of its real path (a symbolic link).
+ */
+export const isLocalMeetingStore = (tasksFile: string): boolean => {
+	if (localMeetingName(basename(tasksFile))) return true;
+	const real = Result.try(() => realpathSync.native(tasksFile));
+	return Result.isSuccess(real) && localMeetingName(basename(real.success));
+};
+
+/**
+ * Refuse a task file with more than one hard link. Another name of the same
+ * file can hide a local-only store, and a write replaces only the name it uses.
+ */
+export const refuseLinkedTaskFile = (tasksFile: string): void => {
+	const stat = Result.try(() => statSync(tasksFile));
+	if (Result.isSuccess(stat) && stat.success.nlink > 1) throw new TaskRefused("linked_task_file");
+};
+export const defaultLocalMeetingFile = (tasksFile: string): string =>
+	join(dirname(tasksFile), `${basename(tasksFile).replace(/\.json$/u, "")}${LOCAL_MEETING_STORE_SUFFIX}`);
 export const DEFAULT_SYNC_TOKEN_PATH = join(homedir(), ".config", "harnessy", "tasks-sync.token");
 export const DEFAULT_SYNC_QUEUE_NAME = "tasks-sync-queue.json";
 
@@ -419,6 +459,9 @@ export const syncTasks = async (input: {
 	readonly remaining: number;
 	readonly pulled: number;
 }> => {
+	// A pull replaces the local items, so the local-only meeting store is never a sync destination.
+	if (isLocalMeetingStore(input.tasksFile)) throw new TaskRefused("local_meeting_store");
+	refuseLinkedTaskFile(input.tasksFile);
 	const transport = input.transport ?? fetchTransport;
 	const token = input.token ?? readSyncToken(input.config.tokenFile);
 	const queuePath = input.queuePath ?? defaultQueuePath(input.tasksFile);
@@ -461,7 +504,9 @@ export const applyMutation = async (input: {
 	readonly mutationForQueue?: (result: unknown) => QueuedMutation;
 }): Promise<{ readonly mode: "remote" | "queued"; readonly revision: number; readonly result: unknown }> => {
 	const state = new TasksState(input.tasksFile);
-	if (input.config === undefined) {
+	// The local-only meeting store changes here and nowhere else: no request, no queue.
+	refuseLinkedTaskFile(input.tasksFile);
+	if (input.config === undefined || isLocalMeetingStore(input.tasksFile)) {
 		const result = input.applyLocal(state);
 		return { mode: "remote", revision: state.read().revision, result };
 	}

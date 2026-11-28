@@ -16,9 +16,39 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 
-import type { FathomImportEnvelope, FathomIngestCheckpoint, FathomIngestStore } from "./ingest.ts";
+import {
+	type FathomImportEnvelope,
+	type FathomIngestCheckpoint,
+	type FathomIngestStore,
+	type FathomMeetingPayload,
+	fathomPayloadHash,
+} from "./ingest.ts";
+import { tryKernelLock, withKernelLock } from "./process-lock.ts";
 
 const STATE_FILE = "poll-state-v2.json";
+const CHECKPOINT_LOCK_WAIT_MS = 5_000;
+const SOURCE_FIELDS = ["action_items", "default_summary", "transcript", "highlights"] as const;
+
+const emptySource = (value: unknown): boolean =>
+	value === undefined ||
+	value === null ||
+	value === "" ||
+	(Array.isArray(value) && value.length === 0) ||
+	(typeof value === "object" &&
+		!Array.isArray(value) &&
+		(Object.keys(value).length === 0 ||
+			("markdown_formatted" in value && !(value as { markdown_formatted?: unknown }).markdown_formatted)));
+
+/** The newer payload, with each source field it leaves empty taken from the stored one. */
+export const mergeSourceFields = (
+	stored: FathomMeetingPayload,
+	incoming: FathomMeetingPayload,
+): FathomMeetingPayload => {
+	const merged: Record<string, unknown> = { ...incoming };
+	for (const field of SOURCE_FIELDS)
+		if (emptySource(incoming[field]) && !emptySource(stored[field])) merged[field] = stored[field];
+	return merged as FathomMeetingPayload;
+};
 
 export interface FathomPersistedPollState {
 	readonly version: 1;
@@ -116,39 +146,92 @@ export class FathomFileStore implements FathomIngestStore {
 		}
 	}
 
+	/**
+	 * Replace the pending envelope with the newer listing, keeping any source
+	 * field (`action_items`, `default_summary`, `transcript`, `highlights`) that
+	 * the new payload leaves empty. A processed or missing envelope is left to
+	 * its owner. Callers hold `lockAccount`, so no other poll writes meanwhile.
+	 */
+	async reconcilePending(
+		account: string,
+		recordingId: string,
+		envelope: FathomImportEnvelope,
+	): Promise<{ readonly outcome: "refreshed" | "unchanged" | "missing"; readonly payloadHash: string | null }> {
+		if (!/^[A-Za-z0-9_-]+$/.test(account)) throw new Error("invalid Fathom account path");
+		const destination = join(this.#inboxRoot, account, "pending", `${recordingKey(recordingId)}.json`);
+		if (!existsSync(destination)) return { outcome: "missing", payloadHash: null };
+		const parsed = Effect.runSyncExit(
+			Effect.try({
+				try: () => JSON.parse(readFileSync(destination, "utf8")) as FathomImportEnvelope,
+				catch: () => null,
+			}),
+		);
+		const stored = Exit.isSuccess(parsed) && parsed.value?.payload ? parsed.value.payload : null;
+		const payload = stored === null ? envelope.payload : mergeSourceFields(stored, envelope.payload);
+		if (stored !== null && JSON.stringify(stored) === JSON.stringify(payload))
+			return { outcome: "unchanged", payloadHash: fathomPayloadHash(stored) };
+		const temporary = `${destination}.${randomUUID()}.tmp`;
+		const fd = openSync(temporary, "wx", 0o600);
+		try {
+			writeFileSync(fd, `${JSON.stringify({ ...envelope, payload })}\n`);
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
+		const renamed = Effect.runSyncExit(
+			Effect.try({ try: () => renameSync(temporary, destination), catch: (error) => error }),
+		);
+		if (Exit.isFailure(renamed)) {
+			unlinkSync(temporary);
+			throw Cause.squash(renamed.cause);
+		}
+		return { outcome: "refreshed", payloadHash: fathomPayloadHash(payload) };
+	}
+
+	/**
+	 * One poll at a time for each account: a kernel lock on
+	 * `poll-<account key>.lock.sqlite` (see `process-lock.ts`). The operating
+	 * system releases it when the polling process exits, also after a crash.
+	 */
+	async lockAccount(account: string): Promise<() => void> {
+		const stateRoot = join(this.#statePath, "..");
+		const release = tryKernelLock(join(stateRoot, `poll-${fathomAccountKey(account)}.lock.sqlite`));
+		if (release === null) throw new Error("Fathom poll already running for this account");
+		return release;
+	}
+
 	async saveCheckpoint(account: string, checkpoint: FathomIngestCheckpoint): Promise<void> {
 		validateCheckpoint(checkpoint);
 		const stateRoot = join(this.#statePath, "..");
 		mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
-		// Never clear a competing or crash-left lock automatically.
-		const lockPath = `${this.#statePath}.lock`;
-		const lock = openSync(lockPath, "wx", 0o600);
+		// One writer for the shared checkpoint file, for every account. The kernel
+		// lock is released when its holder exits, so a crash never blocks later polls.
 		const temporary = `${this.#statePath}.${randomUUID()}.tmp`;
-		try {
-			const current = existsSync(this.#statePath)
-				? parseFathomFileStoreState(readFileSync(this.#statePath, "utf8"))
-				: { version: 1 as const, accounts: {} };
-			const key = fathomAccountKey(account);
-			const expected = this.#loaded.get(key);
-			if (expected !== undefined && expected !== JSON.stringify(current.accounts[key] ?? emptyCheckpoint()))
-				throw new Error("Fathom checkpoint changed; reload before retrying");
-			const next: FathomPersistedPollState = {
-				version: 1,
-				accounts: { ...current.accounts, [fathomAccountKey(account)]: checkpoint },
-			};
-			const fd = openSync(temporary, "wx", 0o600);
+		withKernelLock(`${this.#statePath}.lock.sqlite`, CHECKPOINT_LOCK_WAIT_MS, "Fathom checkpoint busy", () => {
 			try {
-				writeFileSync(fd, `${JSON.stringify(next, null, 2)}\n`);
-				fsyncSync(fd);
+				const current = existsSync(this.#statePath)
+					? parseFathomFileStoreState(readFileSync(this.#statePath, "utf8"))
+					: { version: 1 as const, accounts: {} };
+				const key = fathomAccountKey(account);
+				const expected = this.#loaded.get(key);
+				if (expected !== undefined && expected !== JSON.stringify(current.accounts[key] ?? emptyCheckpoint()))
+					throw new Error("Fathom checkpoint changed; reload before retrying");
+				const next: FathomPersistedPollState = {
+					version: 1,
+					accounts: { ...current.accounts, [fathomAccountKey(account)]: checkpoint },
+				};
+				const fd = openSync(temporary, "wx", 0o600);
+				try {
+					writeFileSync(fd, `${JSON.stringify(next, null, 2)}\n`);
+					fsyncSync(fd);
+				} finally {
+					closeSync(fd);
+				}
+				renameSync(temporary, this.#statePath);
 			} finally {
-				closeSync(fd);
+				if (existsSync(temporary)) unlinkSync(temporary);
 			}
-			renameSync(temporary, this.#statePath);
-		} finally {
-			if (existsSync(temporary)) unlinkSync(temporary);
-			closeSync(lock);
-			unlinkSync(lockPath);
-		}
+		});
 	}
 }
 
