@@ -23,6 +23,7 @@
  */
 import * as Result from "effect/Result";
 
+import { normaliseTaskText } from "../../read-model/followups.ts";
 import type { CaptureStoreOptions } from "../tasks/capture.ts";
 import {
 	applyMeetingFollowupBatch,
@@ -51,6 +52,7 @@ import {
 import {
 	type ExtractedMeetingItem,
 	MEETING_DUPLICATE_THRESHOLD,
+	ownersCompatible,
 	sameCommitment,
 	type TitleSimilarity,
 	wordOverlapSimilarity,
@@ -280,25 +282,102 @@ export const captureFathomFollowups = (
 				sameCommitment({ text: title, owner }, { text: other.title, owner: other.owner }, similarity, threshold);
 			const sharedOfNote = sharedStored.filter(ofNote);
 			const localOfNote = localStored.filter(ofNote);
-			// A shared item whose words are already in the local store moves there:
-			// the same id (`syncExtracted` switched on later), or an official action
-			// item that restates a local summary or transcript item.
-			// Each local item moves to one shared item at most.
+			const official = (index: number) => (candidates[index]?.source ?? "action_items") === "action_items";
+			const completed = completedActions(confident);
+			// Stored items that are Fathom action items: by the current list (open or
+			// completed) or by an earlier capture record. An official item never counts
+			// as a restatement of another official item; each keeps its own id.
+			const officialIds = new Set([
+				...batch.items.filter((_item, index) => official(index)).map((item) => item.id),
+				...completed.map((item) => item.id),
+				...(prior?.items ?? []).filter((item) => item.source === "action_items").map((item) => item.id),
+			]);
+			const comparable = (index: number) =>
+				official(index) ? sharedOfNote.filter((item) => !officialIds.has(item.id)) : sharedOfNote;
+			const openIds = new Set(batch.items.map((item) => item.id));
+			const extracted = new Set(
+				(prior?.items ?? []).filter((item) => item.source !== "action_items").map((item) => item.id),
+			);
+			// One allocation step. Claimants are the shared batch items (each may take a
+			// local item to move) and the completed action items (each may take an open
+			// item to close). Each stored item goes to one claimant at most. Identity
+			// matches go first, then exact owner-and-title matches, then approximate ones.
+			type Claimant =
+				| { readonly kind: "move"; readonly index: number; readonly item: MeetingFollowupItem }
+				| { readonly kind: "close"; readonly item: MeetingFollowupItem };
+			const claimants: Claimant[] = [
+				...batch.items.flatMap((item, index): Claimant[] =>
+					isLocal(index) ? [] : [{ kind: "move", index, item }],
+				),
+				...completed.map((item): Claimant => ({ kind: "close", item })),
+			];
+			const pool = (claimant: Claimant): ReadonlyArray<StoredTask> =>
+				claimant.kind === "move"
+					? localOfNote
+					: [...sharedOfNote, ...localOfNote].filter(
+							(item) =>
+								!CLOSED.has(item.status) &&
+								!openIds.has(item.id) &&
+								(extracted.has(item.id) || localOfNote.includes(item)),
+						);
+			const assigned = new Map<Claimant, StoredTask>();
 			const taken = new Set<string>();
-			const free = (item: MeetingFollowupItem) =>
-				localOfNote.find((other) => !taken.has(other.id) && restates(item.title, item.owner)(other));
-			const moves = batch.items.map((item, index): StoredTask | undefined => {
-				if (isLocal(index)) return undefined;
-				const chosen =
-					inStore(localStored, item) ??
-					// The shared item exists already: finish an earlier move that stopped part way.
-					(inStore(sharedStored, item) !== undefined
-						? free(item)
-						: sharedOfNote.some(restates(item.title, item.owner))
-							? undefined
-							: free(item));
-				if (chosen !== undefined) taken.add(chosen.id);
-				return chosen;
+			const give = (claimant: Claimant, item: StoredTask) => {
+				assigned.set(claimant, item);
+				taken.add(item.id);
+			};
+			const free = (claimant: Claimant) => (item: StoredTask) => !assigned.has(claimant) && !taken.has(item.id);
+			// 1. Identity: the same id or fingerprint (a move under `syncExtracted`, or the completed occurrence itself).
+			for (const claimant of claimants) {
+				const sources =
+					claimant.kind === "move"
+						? localStored
+						: [...sharedOfNote, ...localOfNote].filter(
+								(item) => !CLOSED.has(item.status) && !openIds.has(item.id),
+							);
+				const own = sources.find(
+					(item) =>
+						free(claimant)(item) &&
+						(item.id === claimant.item.id || item.fingerprint === claimant.item.fingerprint),
+				);
+				if (own !== undefined) give(claimant, own);
+			}
+			// A new official item that restates a comparable shared item is "similar", and takes no local item.
+			const similarShared = (claimant: Claimant) =>
+				claimant.kind === "move" &&
+				inStore(sharedStored, claimant.item) === undefined &&
+				comparable(claimant.index).some(restates(claimant.item.title, claimant.item.owner));
+			// 2. Exact: the same normalised title and a compatible owner.
+			const exact = (claimant: Claimant) => (item: StoredTask) =>
+				normaliseTaskText(item.title) === normaliseTaskText(claimant.item.title) &&
+				ownersCompatible(item.owner, claimant.item.owner);
+			for (const claimant of claimants) {
+				if (similarShared(claimant)) continue;
+				const hit = pool(claimant).find((item) => free(claimant)(item) && exact(claimant)(item));
+				if (hit !== undefined) give(claimant, hit);
+			}
+			// 3. Approximate. A close needs exactly one matching open item. A closed local
+			// item whose status several claimants could take stays where it is (pending).
+			const approximate = (claimant: Claimant) => (item: StoredTask) =>
+				free(claimant)(item) && restates(claimant.item.title, claimant.item.owner)(item);
+			const waiting = claimants.filter((claimant) => !assigned.has(claimant) && !similarShared(claimant));
+			for (const claimant of waiting) {
+				const hits = pool(claimant).filter(approximate(claimant));
+				if (claimant.kind === "close") {
+					if (hits.length === 1) give(claimant, hits[0]!);
+					continue;
+				}
+				const hit = hits.find(
+					(item) =>
+						!CLOSED.has(item.status) ||
+						waiting.filter((other) => other.kind === "move" && !assigned.has(other) && approximate(other)(item))
+							.length === 1,
+				);
+				if (hit !== undefined) give(claimant, hit);
+			}
+			const moves = batch.items.map((_item, index): StoredTask | undefined => {
+				const claimant = claimants.find((other) => other.kind === "move" && other.index === index);
+				return claimant === undefined ? undefined : assigned.get(claimant);
 			});
 			const outcome = batch.items.map((item, index): CapturedItemRecord["outcome"] => {
 				// "existing" means present in this item's own store, not only in the other one.
@@ -306,30 +385,13 @@ export const captureFathomFollowups = (
 				if (inStore(destination, item) !== undefined) return "existing";
 				if (moves[index] !== undefined) return "created";
 				if (isLocal(index) && inStore(sharedStored, item) !== undefined) return "existing";
-				// A shared item compares with shared items only: every local item it restates moved to some shared item.
-				const compared = isLocal(index) ? [...sharedOfNote, ...localOfNote] : sharedOfNote;
+				// A shared item compares with shared items only: a local item it restates went to some shared item or waits.
+				const compared = isLocal(index) ? [...sharedOfNote, ...localOfNote] : comparable(index);
 				return compared.some(restates(item.title, item.owner)) ? "similar" : "created";
 			});
-			// Open items that a completed Fathom action item settles. An action item
-			// settles the stored item with its own id (the same occurrence). Wording
-			// settles an extracted item only when exactly one open extracted item matches.
-			const openIds = new Set(batch.items.map((item) => item.id));
-			const extracted = new Set(
-				(prior?.items ?? []).filter((item) => item.source !== "action_items").map((item) => item.id),
+			const settled = new Set(
+				claimants.flatMap((claimant) => (claimant.kind === "close" ? [assigned.get(claimant)?.id ?? ""] : [])),
 			);
-			const settled = new Map<string, StoredTask>();
-			const open = [...sharedOfNote, ...localOfNote].filter(
-				(item) => !CLOSED.has(item.status) && !openIds.has(item.id),
-			);
-			for (const done of completedActions(confident)) {
-				const own = open.find((item) => item.id === done.id || item.fingerprint === done.fingerprint);
-				const worded = open.filter(
-					(item) =>
-						(extracted.has(item.id) || localOfNote.includes(item)) && restates(done.title, done.owner)(item),
-				);
-				const match = own ?? (worded.length === 1 ? worded[0] : undefined);
-				if (match !== undefined) settled.set(match.id, match);
-			}
 			const settledLocal = localOfNote.filter((item) => settled.has(item.id));
 			const settledShared = sharedOfNote.filter((item) => settled.has(item.id));
 			if (options.dryRun) return { outcome, moves };
@@ -369,6 +431,13 @@ export const captureFathomFollowups = (
 				}
 				for (const item of settledShared) shared.resolve(item.id, COMPLETED_NOTE);
 			}
+			// Count an item as created only when its row, with its own id, is in its store.
+			const after = { shared: readItems(shared), local: readItems(local) };
+			batch.items.forEach((item, index) => {
+				const rows = isLocal(index) ? after.local : after.shared;
+				if (outcome[index] === "created" && !rows.some((row) => row.id === item.id))
+					throw new TaskRefused("ingest_unverified");
+			});
 			return { outcome, moves };
 		});
 		const items: CapturedItemRecord[] = Result.isSuccess(attempt)

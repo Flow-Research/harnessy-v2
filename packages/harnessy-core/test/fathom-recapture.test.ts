@@ -30,7 +30,11 @@ import { wordOverlapSimilarity } from "../src/jarvis/fathom/followup-extract.ts"
 import { fathomPollCreatedAfter, runConfiguredFathomPoll } from "../src/jarvis/fathom/host.ts";
 import { fathomPayloadHash } from "../src/jarvis/fathom/ingest.ts";
 import { JarvisPaths } from "../src/jarvis/paths.ts";
-import { applyMeetingFollowupBatch, parseMeetingFollowupBatch } from "../src/jarvis/tasks/meeting-followups.ts";
+import {
+	applyMeetingFollowupBatch,
+	meetingFollowupId,
+	parseMeetingFollowupBatch,
+} from "../src/jarvis/tasks/meeting-followups.ts";
 import { TasksState } from "../src/jarvis/tasks/store.ts";
 import {
 	applyMutation,
@@ -1175,5 +1179,132 @@ describe("Fathom poll follow-up capture and recapture", () => {
 		expect(canonical.read()).toEqual(before);
 		expect(canonical.read().items.find((row) => row.id === id)?.status).toBe("todo");
 		for (const link of links) expect(statSync(link).ino).toBe(statSync(env.localFile).ino);
+	});
+
+	it("keeps both official ids when a second action item arrives a poll later, in any order (R5 finding 1)", async () => {
+		const action = (month: string) => ({
+			description: `Draft the pilot budget for ${month}`,
+			assignee: { name: "Ada" },
+			completed: false,
+		});
+		const may = action("May");
+		const june = action("June");
+		const results: unknown[] = [];
+		for (const polls of [[[may], [may, june]], [[june], [may, june]], [[may, june]]]) {
+			const env = setup();
+			const server = fakeTaskServer(env.root);
+			for (const items of polls) await run(env, [meeting(98, { action_items: items })], { sync: server });
+			const label = polls.map((items) => items.map((item) => item.description.slice(-4)).join("+")).join(" then ");
+			const rows = (items: ReadonlyArray<{ id: string; title: string; status: string }>) =>
+				items.map((row) => [row.id, row.title, row.status]).sort();
+			const local = rows(new TasksState(env.tasksFile).read().items);
+			expect(local.map((row) => row[1]).sort(), label).toEqual([june.description, may.description]);
+			expect(rows(server.store.read().items), label).toEqual(local);
+			const again = await run(env, [meeting(98, { action_items: [may, june] })], { sync: server });
+			expect(again.followups, label).toMatchObject({ captured: 0, unchanged: 1 });
+			results.push(local);
+		}
+		// The same ids and statuses whatever the arrival order.
+		expect(results[1]).toEqual(results[0]);
+		expect(results[2]).toEqual(results[0]);
+	});
+
+	it("gives a closed local item's status to its exact match, not the first approximate one (R5 finding 2)", async () => {
+		const step = nextSteps(["  - **Ada:** Draft the pilot budget for June."]);
+		const action = (month: string, completed = false) => ({
+			description: `Draft the pilot budget for ${month}`,
+			assignee: { name: "Ada" },
+			completed,
+		});
+		for (const order of [
+			[action("May"), action("June")],
+			[action("June"), action("May")],
+		]) {
+			const env = setup();
+			const server = fakeTaskServer(env.root);
+			await run(env, [meeting(99, { default_summary: step })], { sync: server });
+			const local = new TasksState(env.localFile);
+			local.resolve(local.read().items[0]!.id, "drafted");
+			const result = await run(env, [meeting(99, { default_summary: step, action_items: order })], { sync: server });
+			const label = order[0]!.description;
+			expect(result.followups, label).toMatchObject({ failed: 0, replaced: 1 });
+			const statuses = (items: ReadonlyArray<{ title: string; status: string }>) =>
+				Object.fromEntries(items.map((row) => [row.title, row.status]));
+			const want = { "Draft the pilot budget for May": "todo", "Draft the pilot budget for June": "done" };
+			expect(statuses(new TasksState(env.tasksFile).read().items), label).toEqual(want);
+			expect(statuses(server.store.read().items), label).toEqual(want);
+			expect(titles(env.localFile), label).toEqual([]);
+		}
+	});
+
+	it("closes an open local item with its completed exact match and moves nothing to another action (R5 finding 2)", async () => {
+		const step = nextSteps(["  - **Ada:** Draft the pilot budget for June."]);
+		const action = (month: string, completed: boolean) => ({
+			description: `Draft the pilot budget for ${month}`,
+			assignee: { name: "Ada" },
+			completed,
+		});
+		for (const order of [
+			[action("June", true), action("May", false)],
+			[action("May", false), action("June", true)],
+		]) {
+			const env = setup();
+			const server = fakeTaskServer(env.root);
+			await run(env, [meeting(100, { default_summary: step })], { sync: server });
+			const result = await run(env, [meeting(100, { default_summary: step, action_items: order })], {
+				sync: server,
+			});
+			const label = order[0]!.description;
+			expect(result.followups, label).toMatchObject({ failed: 0, replaced: 0 });
+			expect(
+				new TasksState(env.localFile).read().items.map((row) => [row.title, row.status]),
+				label,
+			).toEqual([["Draft the pilot budget for June", "done"]]);
+			const shared = (items: ReadonlyArray<{ title: string; status: string }>) =>
+				items.map((row) => [row.title, row.status]);
+			expect(shared(new TasksState(env.tasksFile).read().items), label).toEqual([
+				["Draft the pilot budget for May", "todo"],
+			]);
+			expect(shared(server.store.read().items), label).toEqual([["Draft the pilot budget for May", "todo"]]);
+		}
+	});
+
+	it("keeps two owners of the same title as two rows while the first is open (R5 finding 3)", async () => {
+		const env = setup();
+		const ada = "  - **Ada:** Send the form.";
+		const sam = "  - **Sam:** Send the form.";
+		await run(env, [meeting(101, { default_summary: nextSteps([ada]) })]);
+		const second = await run(env, [meeting(101, { default_summary: nextSteps([ada, sam]) })]);
+		expect(second.followups).toMatchObject({ failed: 0, created: 1, existing: 1 });
+		const rows = () =>
+			new TasksState(env.localFile)
+				.read()
+				.items.map((row) => [row.owner, row.id, row.fingerprint, row.status])
+				.sort();
+		const before = rows();
+		expect(before.map((row) => row[0])).toEqual(["Ada", "Sam"]);
+		for (const [, id, fingerprint] of before) expect(id).toBe(meetingFollowupId(fingerprint as string));
+		const third = await run(env, [meeting(101, { default_summary: nextSteps([ada, sam]) })]);
+		expect(third.followups).toMatchObject({ captured: 0, unchanged: 1 });
+		expect(rows()).toEqual(before);
+		// The same holds for the store ingest itself, when the batch arrives on the task server.
+		const store = new TasksState(join(env.root, "server-tasks.json"));
+		const note = { path: "meetings/x.md", displayRef: "meeting x" };
+		const item = (owner: string, fingerprint: string) => ({
+			id: meetingFollowupId(fingerprint),
+			title: "Send the form",
+			owner,
+			line: 1,
+			fingerprint,
+			link: null,
+			project: null,
+		});
+		applyMeetingFollowupBatch(store, { ...note, items: [item("Ada", "a".repeat(64))] });
+		const added = applyMeetingFollowupBatch(store, { ...note, items: [item("Sam", "b".repeat(64))] });
+		expect(added.created).toBe(1);
+		expect(store.read().items.map((row) => [row.owner, row.fingerprint])).toEqual([
+			["Ada", "a".repeat(64)],
+			["Sam", "b".repeat(64)],
+		]);
 	});
 });

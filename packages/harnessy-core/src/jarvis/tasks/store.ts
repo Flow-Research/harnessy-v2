@@ -755,8 +755,12 @@ export class TasksState {
 				const titleKey = `${source.kind}\0${normaliseTaskText(candidate.title)}`;
 				// Briefs restate titles across days; other sources (status-md, register,
 				// reminders) only match a title within the same file.
+				// A meeting item with its own id never takes over another row by title: two owners can share a title.
 				const titleMatches = (titleIndex.get(titleKey) ?? []).filter(
-					(item) => unused(item) && (source.kind === "brief" || item.source.path === source.path),
+					(item) =>
+						unused(item) &&
+						!(source.kind === "meeting" && candidate.id !== undefined) &&
+						(source.kind === "brief" || item.source.path === source.path),
 				);
 				const uniqueTitle = existing === undefined && titleMatches.length === 1 ? titleMatches[0] : undefined;
 				const nativeMatches =

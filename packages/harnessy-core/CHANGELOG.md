@@ -46,9 +46,14 @@
   `--sync-extracted` switched on later, a local item moves with its id. A
   move works from what it reads, so a stopped move is finished by the next
   poll, and the local item is removed only after the shared copy is read
-  back. Each local item moves to one action item at most. A completed Fathom
-  action item closes the item with its own id, or one unambiguous matching
-  summary or transcript item. Switching `--sync-extracted` on moves the local
+  back. One allocation step gives each stored item to one action item at
+  most: identity first, then the same owner and title, then an approximate
+  match; a closed item that several action items match approximately stays
+  pending. A completed Fathom action item closes the item with its own id, or
+  one unambiguous matching summary or transcript item. Action items keep
+  their own ids and never count as restating each other, and the store
+  ingest never merges a meeting item with its own id into another row by
+  title (two owners can share a title). Switching `--sync-extracted` on moves the local
   items of a note even when the note did not change.
   Extracted item ids include the owner, so a step reassigned from Ada to
   Sam is a new item; two different full names never match. Action
