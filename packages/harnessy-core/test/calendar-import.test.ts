@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import { NodeServices } from "@effect/platform-node";
 import { Command } from "effect/cli";
 import * as Effect from "effect/Effect";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { calendarConsentCommand, calendarEnrollCommand, calendarImportCommand } from "../src/cli/calendar-import.ts";
 import { classifyEvent, isJarvisBlock, parseMarkers } from "../src/jarvis/calendar-import/classify.ts";
 import { type ConsentRecord, readConsent, recordConsent } from "../src/jarvis/calendar-import/consent.ts";
@@ -52,6 +52,8 @@ import {
 	runCalendarImport,
 } from "../src/jarvis/calendar-import/run.ts";
 import { renderCalendarImportPlist } from "../src/jarvis/calendar-import/schedule.ts";
+import { calendarPoints } from "../src/jarvis/tasks/priority.ts";
+import type { PriorityProviders } from "../src/jarvis/tasks/priority-evidence.ts";
 
 // The CLI builds its own reader. In tests it gets the fake's preload paths, which
 // the minimal child environment would otherwise drop. No command can set them.
@@ -72,15 +74,6 @@ const salt = Buffer.alloc(32, 7);
 const OWNER = "owner@example.test";
 const TASK = "0f8fad5b-d9cb-469f-a165-70867728950e";
 
-// Local copy of `calendarPoints` from PR #221 (`tasks/priority.ts`), the v3 spec
-// buckets. When #221 merges, these tests import the engine function instead.
-function calendarPoints(event: CalendarSignal, now: number) {
-	const hours = (Date.parse(event.start) - now) / hour;
-	if (!(hours >= 0 && hours <= 168)) return 0;
-	if (event.relation === "agenda") return 50;
-	if (hours <= 24) return 450;
-	return hours <= 72 ? 300 : 150;
-}
 const points = (signals: readonly CalendarSignal[] | "unavailable") =>
 	signals === "unavailable" ? 0 : Math.max(0, ...signals.map((signal) => calendarPoints(signal, at.getTime())));
 
@@ -1094,6 +1087,15 @@ describe("exact points through the v3 calendar buckets", () => {
 		const signals = await providerFor(result.store).calendar("dup", at);
 		expect(signals).toHaveLength(1);
 		expect(points(signals)).toBe(450);
+	});
+});
+
+describe("engine interface", () => {
+	it("satisfies PriorityProviders['calendar'] from the merged priority engine", async () => {
+		const provider = calendarImportProvider({ salt, observations: () => undefined, decisions: () => [] });
+		expectTypeOf(provider.calendar).toEqualTypeOf<PriorityProviders["calendar"]>();
+		const engine: Pick<PriorityProviders, "calendar"> = provider;
+		expect(await engine.calendar("any", at)).toBe("unavailable");
 	});
 });
 

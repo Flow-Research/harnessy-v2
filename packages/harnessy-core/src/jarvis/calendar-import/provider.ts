@@ -1,3 +1,4 @@
+import type { Availability, CalendarSignal, PriorityProviders } from "../tasks/priority-evidence.ts";
 import {
 	type EvidenceState,
 	isEligible,
@@ -9,17 +10,10 @@ import {
 } from "./match.ts";
 import type { LinkDecision, ObservationStore } from "./observations.ts";
 
-// Structurally identical to `CalendarSignal`, `Availability` and the calendar half
-// of `PriorityProviders` in `tasks/priority-evidence.ts` (PR #221). They are local
-// until #221 merges; then this file imports them instead.
-export interface CalendarSignal {
-	readonly start: string;
-	readonly relation: "preparation" | "agenda";
-}
-export type Availability<T> = readonly T[] | "unavailable";
-export interface CalendarPriorityProvider {
-	calendar(actionId: string, at: Date): Promise<Availability<CalendarSignal>>;
-}
+// The engine's own provider types from `tasks/priority-evidence.ts`.
+export type { Availability, CalendarSignal };
+/** The calendar half of the priority engine's provider interface. */
+export type CalendarPriorityProvider = Pick<PriorityProviders, "calendar">;
 
 /** Stored observations older than this cannot prove absence and give `unavailable`. */
 export const OBSERVATIONS_MAX_AGE_MS = 2 * 3_600_000;
