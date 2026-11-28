@@ -6,6 +6,32 @@ import * as Exit from "effect/Exit";
 export const FATHOM_API_BASE_URL = "https://api.fathom.ai/external/v1";
 export const FATHOM_INGEST_MAX_LIMIT = 100;
 export const FATHOM_INGEST_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+/**
+ * The longest one locked page may wait for Fathom, response body included.
+ * At the limit the request is aborted, the page fails as retryable, nothing is
+ * written, and the account lock is released.
+ */
+export const FATHOM_PAGE_TIMEOUT_MS = 120_000;
+
+/** `work`, or a rejection as soon as `signal` aborts (also when `work` ignores the signal). */
+const untilAborted = <A>(work: Promise<A>, signal: AbortSignal | undefined): Promise<A> => {
+	if (signal === undefined) return work;
+	if (signal.aborted) return Promise.reject(new FathomProviderError("Fathom request timed out", { retryable: true }));
+	return new Promise<A>((resolve, reject) => {
+		const onAbort = () => reject(new FathomProviderError("Fathom request timed out", { retryable: true }));
+		signal.addEventListener("abort", onAbort, { once: true });
+		work.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error: unknown) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+};
 
 export interface FathomMeetingPayload {
 	readonly recording_id: string | number;
@@ -89,6 +115,8 @@ export interface FathomIngestOptions {
 	readonly createdAfter?: string | null;
 	readonly now?: () => string;
 	readonly signal?: AbortSignal;
+	/** Default `FATHOM_PAGE_TIMEOUT_MS`. */
+	readonly timeoutMs?: number;
 }
 
 export interface FathomIngestReceipt {
@@ -172,7 +200,12 @@ export const ingestFathomPage = async (options: FathomIngestOptions): Promise<Fa
 			failure: { code: "checkpoint", retryable: true, message: "Fathom checkpoint operation failed" },
 		};
 	const release = locked.value as () => void;
-	const result = await settlePromise(ingestUnlocked(options));
+	// Bound the provider call, so a stalled response cannot hold the lock across scheduled runs.
+	const deadline = new AbortController();
+	const timer = setTimeout(() => deadline.abort(), Math.max(1, options.timeoutMs ?? FATHOM_PAGE_TIMEOUT_MS));
+	const signal = options.signal === undefined ? deadline.signal : AbortSignal.any([options.signal, deadline.signal]);
+	const result = await settlePromise(ingestUnlocked({ ...options, signal }));
+	clearTimeout(timer);
 	release();
 	if (result.error !== undefined) throw result.error;
 	return result.value as FathomIngestReceipt;
@@ -216,15 +249,18 @@ const ingestUnlocked = async (options: FathomIngestOptions): Promise<FathomInges
 	const cursor = options.createdAfter == null ? checkpoint.cursor : savedWindow == null ? null : checkpoint.cursor;
 	let page: FathomPage;
 	const pageResult = await settlePromise(
-		options.provider.listMeetings({
-			account: options.account,
-			// Continue an unfinished window with its original filter. Legacy historical
-			// cursors have no matching filter and must not be reused for a rolling poll.
-			cursor,
-			createdAfter,
-			limit,
-			signal: options.signal,
-		}),
+		untilAborted(
+			options.provider.listMeetings({
+				account: options.account,
+				// Continue an unfinished window with its original filter. Legacy historical
+				// cursors have no matching filter and must not be reused for a rolling poll.
+				cursor,
+				createdAfter,
+				limit,
+				signal: options.signal,
+			}),
+			options.signal,
+		),
 	);
 	if (pageResult.error !== undefined) {
 		return {
@@ -350,7 +386,14 @@ export const createFathomHttpProvider = (options: {
 			if (createdAfter != null) url.searchParams.set("created_after", createdAfter);
 			let response: Response;
 			const responseResult = await settlePromise(
-				fetcher(url, { headers: { "x-api-key": apiKey, accept: "application/json" }, signal, redirect: "error" }),
+				untilAborted(
+					fetcher(url, {
+						headers: { "x-api-key": apiKey, accept: "application/json" },
+						signal,
+						redirect: "error",
+					}),
+					signal,
+				),
 			);
 			if (responseResult.error !== undefined)
 				throw new FathomProviderError("Fathom request failed", { retryable: true });
@@ -361,8 +404,9 @@ export const createFathomHttpProvider = (options: {
 					status: response.status,
 				});
 			}
-			const bodyResult = await settlePromise(responseText(response));
+			const bodyResult = await settlePromise(untilAborted(responseText(response), signal));
 			if (bodyResult.error !== undefined) {
+				if (bodyResult.error instanceof FathomProviderError) throw bodyResult.error;
 				throw new FathomProviderError("Invalid Fathom response body", { retryable: false });
 			}
 			const parsedResult = settleSync(() => JSON.parse(bodyResult.value as string));

@@ -29,6 +29,8 @@ export interface ConfiguredFathomPollOptions {
 	readonly createdAfter?: string | null;
 	readonly sourceRoot?: string | null;
 	readonly fetch?: typeof globalThis.fetch;
+	/** The limit for one Fathom page, response body included. Default `FATHOM_PAGE_TIMEOUT_MS`. */
+	readonly pageTimeoutMs?: number;
 	/**
 	 * When set, follow-ups of new notes (and of recent notes whose Fathom data
 	 * changed or whose last capture failed) go to this store.
@@ -122,6 +124,7 @@ export const runConfiguredFathomPoll = async (
 			store: new FathomFileStore({ inboxRoot: options.inboxRoot, stateRoot: options.stateRoot }),
 			limit: options.limit,
 			createdAfter: options.createdAfter,
+			timeoutMs: options.pageTimeoutMs,
 		}),
 	});
 	const importedNotes: FathomNoteImportReceipt | null = options.sourceRoot

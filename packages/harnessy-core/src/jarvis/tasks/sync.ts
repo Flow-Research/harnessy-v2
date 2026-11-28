@@ -8,7 +8,18 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	renameSync,
+	statSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -36,8 +47,32 @@ export const DEFAULT_SYNC_CONFIG_PATH = join(homedir(), ".config", "harnessy", "
  * queues it.
  */
 export const LOCAL_MEETING_STORE_SUFFIX = ".meeting-local.json";
-export const isLocalMeetingStore = (tasksFile: string): boolean =>
-	basename(tasksFile).endsWith(LOCAL_MEETING_STORE_SUFFIX);
+const localMeetingName = (name: string): boolean => name.toLowerCase().endsWith(LOCAL_MEETING_STORE_SUFFIX);
+
+/**
+ * True when `tasksFile` is, or names the same file as, a local-only meeting
+ * store. It compares the name without case (macOS volumes ignore case), the
+ * real path (a symbolic link), and the file identity (device and inode)
+ * against every local store in the same folder (a hard link or another
+ * spelling).
+ */
+export const isLocalMeetingStore = (tasksFile: string): boolean => {
+	if (localMeetingName(basename(tasksFile))) return true;
+	const real = Result.try(() => realpathSync.native(tasksFile));
+	if (Result.isFailure(real)) return false;
+	if (localMeetingName(basename(real.success))) return true;
+	const identity = Result.try(() => statSync(real.success));
+	const siblings = Result.try(() => readdirSync(dirname(real.success)).filter(localMeetingName));
+	if (Result.isFailure(identity) || Result.isFailure(siblings)) return false;
+	return siblings.success.some((name) => {
+		const other = Result.try(() => statSync(join(dirname(real.success), name)));
+		return (
+			Result.isSuccess(other) &&
+			other.success.dev === identity.success.dev &&
+			other.success.ino === identity.success.ino
+		);
+	});
+};
 export const defaultLocalMeetingFile = (tasksFile: string): string =>
 	join(dirname(tasksFile), `${basename(tasksFile).replace(/\.json$/u, "")}${LOCAL_MEETING_STORE_SUFFIX}`);
 export const DEFAULT_SYNC_TOKEN_PATH = join(homedir(), ".config", "harnessy", "tasks-sync.token");

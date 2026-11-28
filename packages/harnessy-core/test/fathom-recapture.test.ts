@@ -1,11 +1,13 @@
 import {
 	existsSync,
+	linkSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,12 +26,21 @@ import {
 } from "../src/jarvis/fathom/capture-state.ts";
 import { FathomFileStore, fathomAccountKey } from "../src/jarvis/fathom/file-store.ts";
 import { defaultLocalMeetingFile } from "../src/jarvis/fathom/followup-capture.ts";
+import { wordOverlapSimilarity } from "../src/jarvis/fathom/followup-extract.ts";
 import { fathomPollCreatedAfter, runConfiguredFathomPoll } from "../src/jarvis/fathom/host.ts";
 import { fathomPayloadHash } from "../src/jarvis/fathom/ingest.ts";
 import { JarvisPaths } from "../src/jarvis/paths.ts";
 import { applyMeetingFollowupBatch, parseMeetingFollowupBatch } from "../src/jarvis/tasks/meeting-followups.ts";
 import { TasksState } from "../src/jarvis/tasks/store.ts";
-import { defaultQueuePath, readQueue, syncTasks, type TasksTransport, writeQueue } from "../src/jarvis/tasks/sync.ts";
+import {
+	applyMutation,
+	defaultQueuePath,
+	isLocalMeetingStore,
+	readQueue,
+	syncTasks,
+	type TasksTransport,
+	writeQueue,
+} from "../src/jarvis/tasks/sync.ts";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -102,6 +113,16 @@ const fakeTaskServer = (root: string) => {
 					status: 200,
 					body: { ok: true, revision: store.read().revision, created: result.created, items: result.items },
 				};
+			}
+			if (method === "POST" && path === "/v1/tasks/outcome") {
+				const { id, outcome, owner, date } = body as {
+					id: string;
+					outcome: "dropped";
+					owner: string | null;
+					date: string;
+				};
+				store.applyOutcome(id, outcome, { owner, date });
+				return { status: 200, body: { ok: true, revision: store.read().revision } };
 			}
 			if (method === "POST" && path === "/v1/followups/resolve") {
 				const { id, note } = body as { id: string; note: string | null };
@@ -805,5 +826,211 @@ describe("Fathom poll follow-up capture and recapture", () => {
 		const result = await run(env, items, { createdAfter: "2026-11-01T00:00:00.000Z", recaptureDays: 0 });
 		expect(result.importedNotes).toMatchObject({ imported: 2 });
 		expect(result.importedNotes!.notes.map((note) => note.fingerprint.split(":")[1]).sort()).toEqual(["81", "84"]);
+	});
+
+	it("moves a captured summary step to the shared store when syncExtracted is switched on, keeping a closed status (R3 finding 1)", async () => {
+		for (const closeAs of [null, "done", "dropped"] as const) {
+			const env = setup();
+			const server = fakeTaskServer(env.root);
+			const early = meeting(91, { default_summary: nextSteps(["  - **Ada:** Book the launch venue."]) });
+			await run(env, [early], { sync: server });
+			const local = new TasksState(env.localFile);
+			const item = local.read().items[0]!;
+			if (closeAs === "done") local.resolve(item.id, "booked");
+			if (closeAs === "dropped") local.applyOutcome(item.id, "dropped", { date: "2026-11-28" });
+			const changed = {
+				...early,
+				transcript: [{ speaker: { display_name: "Sam" }, text: "Hello.", timestamp: "00:00:01" }],
+			};
+			const second = await run(env, [changed], { sync: server, syncExtracted: true });
+			expect(second.followups, String(closeAs)).toMatchObject({ failed: 0, replaced: 1, existing: 0 });
+			expect(second.tasksSync).toMatchObject({ state: "synced", remaining: 0 });
+			expect(server.store.read().items.map((row) => [row.id, row.status])).toEqual([[item.id, closeAs ?? "todo"]]);
+			expect(titles(env.localFile)).toEqual([]);
+		}
+	});
+
+	it("refuses to sync the local store under another spelling or a link, with zero requests (R3 finding 2)", async () => {
+		const env = setup();
+		const server = fakeTaskServer(env.root);
+		await run(env, threeSources(), { sync: server });
+		const before = new TasksState(env.localFile).read();
+		const upper = join(env.root, "tasks.MEETING-LOCAL.JSON");
+		const caseInsensitive = existsSync(upper);
+		const alias = join(env.root, "alias.json");
+		symlinkSync(env.localFile, alias);
+		const hard = join(env.root, "hard.json");
+		linkSync(env.localFile, hard);
+		const requests = server.requests.length;
+		for (const spelling of [upper, alias, hard]) {
+			expect(isLocalMeetingStore(spelling), spelling).toBe(true);
+			await expect(
+				syncTasks({ tasksFile: spelling, config: env.syncConfig, transport: server.transport }),
+			).rejects.toThrow("local_meeting_store");
+			const applied = applyMutation({
+				tasksFile: spelling,
+				config: env.syncConfig,
+				transport: server.transport,
+				mutation: { op: "resolve", id: before.items[0]!.id, note: null },
+				applyLocal: () => undefined,
+			});
+			// The task store never opens a symbolic link, so that spelling fails before any request.
+			if (spelling === alias) await expect(applied).rejects.toThrow("unreadable");
+			else expect((await applied).mode).toBe("remote");
+		}
+		expect(isLocalMeetingStore(env.tasksFile)).toBe(false);
+		expect(server.requests.length).toBe(requests);
+		expect(new TasksState(env.localFile).read()).toEqual(before);
+		// On a case-insensitive volume (macOS), the upper-case name is the same file.
+		if (caseInsensitive) expect(statSync(upper).ino).toBe(statSync(env.localFile).ino);
+	});
+
+	it("releases the account lock when Fathom stalls, then polls again (R3 finding 6)", async () => {
+		const env = setup();
+		const stalled = (kind: "request" | "body") =>
+			runConfiguredFathomPoll({
+				config: env.config,
+				paths: env.paths,
+				inboxRoot: env.inboxRoot,
+				stateRoot: env.stateRoot,
+				sourceRoot: env.sourceRoot,
+				createdAfter: "2026-11-25T00:00:00.000Z",
+				now: NOW,
+				pageTimeoutMs: 150,
+				followups: { tasksFile: env.tasksFile, clock: () => NOW },
+				readApiKey: async () => "synthetic",
+				// The request never answers, or the body never ends; both ignore the abort signal.
+				fetch: async () =>
+					kind === "request"
+						? new Promise<Response>(() => undefined)
+						: new Response(new ReadableStream({ start: () => undefined }), { status: 200 }),
+			});
+		for (const kind of ["request", "body"] as const) {
+			const started = Date.now();
+			const result = await stalled(kind);
+			expect(Date.now() - started, kind).toBeLessThan(5_000);
+			expect(result.results[0]!.failure, kind).toMatchObject({ code: "provider", retryable: true });
+		}
+		const after = await run(env, threeSources());
+		expect(after.results[0]).toMatchObject({ failure: null, imported: 3 });
+	});
+
+	it("finishes an interrupted replacement from what it finds, at each step (R3 finding 7)", async () => {
+		const step = nextSteps(["  - **Ada:** Book the launch venue."]);
+		const official = [{ description: "Book the venue for the launch", assignee: { name: "Ada" }, completed: false }];
+		for (const stop of ["close", "remove"] as const) {
+			const env = setup();
+			const server = fakeTaskServer(env.root);
+			await run(env, [meeting(92, { default_summary: step })], { sync: server });
+			const local = new TasksState(env.localFile);
+			local.resolve(local.read().items[0]!.id, "booked");
+			// One write throws once: the shared close, or the local removal.
+			const method = stop === "close" ? "resolve" : "installSnapshot";
+			const original = TasksState.prototype[method];
+			let thrown = false;
+			const spy = vi.spyOn(TasksState.prototype, method).mockImplementation(function (
+				this: TasksState,
+				...args: never[]
+			) {
+				if (!thrown && (stop === "remove" || this.file === env.tasksFile)) {
+					thrown = true;
+					throw new Error(`stopped before ${stop}`);
+				}
+				return (original as (...values: never[]) => unknown).apply(this, args);
+			} as never);
+			const interrupted = await run(env, [meeting(92, { default_summary: step, action_items: official })], {
+				sync: server,
+				noFlush: true,
+			});
+			spy.mockRestore();
+			expect(thrown, stop).toBe(true);
+			expect(interrupted.followups, stop).toMatchObject({ failed: 1 });
+			const retry = await run(env, [meeting(92, { default_summary: step, action_items: official })], {
+				sync: server,
+			});
+			expect(retry.followups, stop).toMatchObject({ failed: 0 });
+			expect(retry.followups!.outcomes[0]!.reason).toBe("retry");
+			expect(
+				new TasksState(env.tasksFile).read().items.map((row) => [row.title, row.status]),
+				stop,
+			).toEqual([["Book the venue for the launch", "done"]]);
+			expect(
+				server.store.read().items.map((row) => [row.title, row.status]),
+				stop,
+			).toEqual([["Book the venue for the launch", "done"]]);
+			expect(titles(env.localFile), stop).toEqual([]);
+		}
+	});
+
+	it("carries a close that a user makes during the replacement (R3 finding 7)", async () => {
+		const env = setup();
+		const step = nextSteps(["  - **Ada:** Book the launch venue."]);
+		await run(env, [meeting(93, { default_summary: step })]);
+		const local = new TasksState(env.localFile);
+		const id = local.read().items[0]!.id;
+		let closed = false;
+		const result = await runConfiguredFathomPoll({
+			config: env.config,
+			paths: env.paths,
+			inboxRoot: env.inboxRoot,
+			stateRoot: env.stateRoot,
+			sourceRoot: env.sourceRoot,
+			createdAfter: "2026-11-25T00:00:00.000Z",
+			now: NOW,
+			followups: {
+				tasksFile: env.tasksFile,
+				clock: () => NOW,
+				// The user closes the local item after the capture read it, before the move.
+				similarity: (a, b) => {
+					if (!closed) {
+						closed = true;
+						local.applyOutcome(id, "dropped", { date: "2026-11-28" });
+					}
+					return wordOverlapSimilarity(a, b);
+				},
+			},
+			readApiKey: async () => "synthetic",
+			fetch: async () =>
+				new Response(
+					JSON.stringify({
+						items: [
+							meeting(93, {
+								default_summary: step,
+								action_items: [
+									{
+										description: "Book the venue for the launch",
+										assignee: { name: "Ada" },
+										completed: false,
+									},
+								],
+							}),
+						],
+						next_cursor: null,
+					}),
+				),
+		});
+		expect(closed).toBe(true);
+		expect(result.followups).toMatchObject({ failed: 0, replaced: 1 });
+		expect(new TasksState(env.tasksFile).read().items.map((row) => row.status)).toEqual(["dropped"]);
+		expect(titles(env.localFile)).toEqual([]);
+	});
+
+	it("leaves no open follow-up when Fathom marks the matching action item completed, in either order (R3 finding 8)", async () => {
+		const step = nextSteps(["  - **Ada:** Book the launch venue."]);
+		const done = [{ description: "Book the venue for the launch", assignee: { name: "Ada" }, completed: true }];
+		const open = (env: Env) =>
+			[env.tasksFile, env.localFile].flatMap((file) =>
+				existsSync(file) ? new TasksState(file).read().items.filter((row) => row.status === "todo") : [],
+			);
+		const summaryFirst = setup();
+		await run(summaryFirst, [meeting(94, { default_summary: step })]);
+		expect(open(summaryFirst)).toHaveLength(1);
+		await run(summaryFirst, [meeting(94, { default_summary: step, action_items: done })]);
+		expect(open(summaryFirst)).toEqual([]);
+		expect(new TasksState(summaryFirst.localFile).read().items.map((row) => row.status)).toEqual(["done"]);
+
+		const completedFirst = setup();
+		await run(completedFirst, [meeting(94, { default_summary: step, action_items: done })]);
+		expect(open(completedFirst)).toEqual([]);
 	});
 });

@@ -23,9 +23,10 @@ import {
 	type FathomMeetingPayload,
 	fathomPayloadHash,
 } from "./ingest.ts";
-import { tryProcessLock } from "./process-lock.ts";
+import { tryKernelLock, withKernelLock } from "./process-lock.ts";
 
 const STATE_FILE = "poll-state-v2.json";
+const CHECKPOINT_LOCK_WAIT_MS = 5_000;
 const SOURCE_FIELDS = ["action_items", "default_summary", "transcript", "highlights"] as const;
 
 const emptySource = (value: unknown): boolean =>
@@ -188,13 +189,13 @@ export class FathomFileStore implements FathomIngestStore {
 	}
 
 	/**
-	 * One poll at a time for each account (`poll-<account key>.lock`, 0600). The
-	 * lock belongs to the polling process (`tryProcessLock`): it is free again
-	 * only when that process has exited, never because of its age.
+	 * One poll at a time for each account: a kernel lock on
+	 * `poll-<account key>.lock.sqlite` (see `process-lock.ts`). The operating
+	 * system releases it when the polling process exits, also after a crash.
 	 */
 	async lockAccount(account: string): Promise<() => void> {
 		const stateRoot = join(this.#statePath, "..");
-		const release = tryProcessLock(join(stateRoot, `poll-${fathomAccountKey(account)}.lock`));
+		const release = tryKernelLock(join(stateRoot, `poll-${fathomAccountKey(account)}.lock.sqlite`));
 		if (release === null) throw new Error("Fathom poll already running for this account");
 		return release;
 	}
@@ -203,35 +204,34 @@ export class FathomFileStore implements FathomIngestStore {
 		validateCheckpoint(checkpoint);
 		const stateRoot = join(this.#statePath, "..");
 		mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
-		// Never clear a competing or crash-left lock automatically.
-		const lockPath = `${this.#statePath}.lock`;
-		const lock = openSync(lockPath, "wx", 0o600);
+		// One writer for the shared checkpoint file, for every account. The kernel
+		// lock is released when its holder exits, so a crash never blocks later polls.
 		const temporary = `${this.#statePath}.${randomUUID()}.tmp`;
-		try {
-			const current = existsSync(this.#statePath)
-				? parseFathomFileStoreState(readFileSync(this.#statePath, "utf8"))
-				: { version: 1 as const, accounts: {} };
-			const key = fathomAccountKey(account);
-			const expected = this.#loaded.get(key);
-			if (expected !== undefined && expected !== JSON.stringify(current.accounts[key] ?? emptyCheckpoint()))
-				throw new Error("Fathom checkpoint changed; reload before retrying");
-			const next: FathomPersistedPollState = {
-				version: 1,
-				accounts: { ...current.accounts, [fathomAccountKey(account)]: checkpoint },
-			};
-			const fd = openSync(temporary, "wx", 0o600);
+		withKernelLock(`${this.#statePath}.lock.sqlite`, CHECKPOINT_LOCK_WAIT_MS, "Fathom checkpoint busy", () => {
 			try {
-				writeFileSync(fd, `${JSON.stringify(next, null, 2)}\n`);
-				fsyncSync(fd);
+				const current = existsSync(this.#statePath)
+					? parseFathomFileStoreState(readFileSync(this.#statePath, "utf8"))
+					: { version: 1 as const, accounts: {} };
+				const key = fathomAccountKey(account);
+				const expected = this.#loaded.get(key);
+				if (expected !== undefined && expected !== JSON.stringify(current.accounts[key] ?? emptyCheckpoint()))
+					throw new Error("Fathom checkpoint changed; reload before retrying");
+				const next: FathomPersistedPollState = {
+					version: 1,
+					accounts: { ...current.accounts, [fathomAccountKey(account)]: checkpoint },
+				};
+				const fd = openSync(temporary, "wx", 0o600);
+				try {
+					writeFileSync(fd, `${JSON.stringify(next, null, 2)}\n`);
+					fsyncSync(fd);
+				} finally {
+					closeSync(fd);
+				}
+				renameSync(temporary, this.#statePath);
 			} finally {
-				closeSync(fd);
+				if (existsSync(temporary)) unlinkSync(temporary);
 			}
-			renameSync(temporary, this.#statePath);
-		} finally {
-			if (existsSync(temporary)) unlinkSync(temporary);
-			closeSync(lock);
-			unlinkSync(lockPath);
-		}
+		});
 	}
 }
 

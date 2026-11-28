@@ -39,7 +39,7 @@ describe("FathomFileStore", () => {
 		);
 	});
 
-	it("fails closed on a crash-left checkpoint lock and malformed persisted state", async () => {
+	it("is not blocked by a crash-left checkpoint lock, and fails closed on malformed persisted state", async () => {
 		const root = mkdtempSync(join(tmpdir(), "harnessy-fathom-lock-"));
 		const store = new FathomFileStore({ inboxRoot: root, stateRoot: root });
 		const lock = join(root, `${fathomFileStoreStateFile}.lock`);
@@ -57,7 +57,11 @@ describe("FathomFileStore", () => {
 			child.on("error", reject);
 			child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`exit ${code}`))));
 		});
-		await expect(store.saveCheckpoint("personal", { cursor: null, seen: {}, updatedAt: null })).rejects.toThrow();
+		// The checkpoint now uses a kernel lock (`.lock.sqlite`) that a crash releases,
+		// so a lock file left by an older version's crashed process no longer blocks it.
+		await expect(
+			store.saveCheckpoint("personal", { cursor: null, seen: {}, updatedAt: null }),
+		).resolves.toBeUndefined();
 		expect(readFileSync(lock)).toHaveLength(0);
 		writeFileSync(join(root, fathomFileStoreStateFile), '{"version":1,"accounts":{"x":{"cursor":null}}}');
 		await expect(store.loadCheckpoint("personal")).rejects.toThrow("invalid");

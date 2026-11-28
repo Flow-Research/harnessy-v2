@@ -32,7 +32,15 @@ import {
 	meetingFollowupBatch,
 } from "../tasks/meeting-followups.ts";
 import { type StoredTask, TaskRefused, TasksState } from "../tasks/store.ts";
-import { defaultLocalMeetingFile, defaultQueuePath, enqueueMutation, isLocalMeetingStore } from "../tasks/sync.ts";
+import {
+	defaultLocalMeetingFile,
+	defaultQueuePath,
+	enqueueMutation,
+	isLocalMeetingStore,
+	type QueuedMutation,
+	readQueue,
+	writeQueue,
+} from "../tasks/sync.ts";
 import {
 	type CapturedItemRecord,
 	captureReason,
@@ -91,7 +99,7 @@ export interface FollowupCaptureResult {
 	readonly created: number;
 	/** Of `created`: items kept in the local-only store. */
 	readonly local: number;
-	/** Of `created`: action items that replaced a local summary or transcript item. */
+	/** Shared items that took over a local item (moved or replaced), including a finished earlier move. */
 	readonly replaced: number;
 	readonly existing: number;
 	readonly similar: number;
@@ -121,20 +129,73 @@ const candidateFor = (note: CaptureNote, batch: MeetingFollowupBatch): ReadonlyA
 const readItems = (state: TasksState | null): ReadonlyArray<StoredTask> => (state === null ? [] : state.read().items);
 
 const CLOSED: ReadonlySet<string> = new Set(["done", "dropped"]);
-const REPLACED_NOTE = "Closed before Fathom listed it as an action item.";
+const MOVED_NOTE = "Closed before it moved to the shared task store.";
+const COMPLETED_NOTE = "Marked completed in Fathom.";
 
-/**
- * Remove items from the local-only meeting store. It never syncs, so the
- * whole store is rewritten under its lock with the next revision.
- */
-const removeLocalItems = (local: TasksState, ids: ReadonlySet<string>): void => {
-	if (!isLocalMeetingStore(local.file)) throw new TaskRefused("not_local_meeting_store");
-	local.runExclusive(() => {
-		const store = local.read();
-		const items = store.items.filter((item) => !ids.has(item.id));
-		if (items.length !== store.items.length) local.installSnapshot({ ...store, revision: store.revision + 1, items });
+/** The queued mutation that gives a shared item a closed status: `done` or `dropped`, kept apart. */
+const closeMutation = (id: string, status: string, date: string): QueuedMutation =>
+	status === "dropped"
+		? { op: "outcome", id, outcome: "dropped", owner: null, date }
+		: { op: "resolve", id, note: MOVED_NOTE };
+
+const applyClose = (state: TasksState, id: string, status: string, date: string): void => {
+	if (status === "dropped") state.applyOutcome(id, "dropped", { owner: null, date });
+	else state.resolve(id, MOVED_NOTE);
+};
+
+/** Append several mutations to the queue in one write, so they are replayed together or not at all. */
+const enqueueAll = (queuePath: string, mutations: ReadonlyArray<QueuedMutation>, shared: TasksState): void => {
+	if (mutations.length === 0) return;
+	shared.runExclusive(() => {
+		const queue = readQueue(queuePath);
+		writeQueue(queuePath, { version: 1, items: [...queue.items, ...mutations] });
 	});
 };
+
+/**
+ * Move one local item to the shared store as `target`. Each run works from what
+ * it reads, so a run that stopped part way is finished by the next one:
+ * 1. Under the local store's lock, read the local item again (a user may have
+ *    closed it meanwhile; the CLI takes the same lock). If it is gone, stop.
+ * 2. Queue, in one write, what the shared store still lacks: the ingest of
+ *    `target` and, for a closed local item, its close (`done` or `dropped`).
+ * 3. Write the same to the shared store.
+ * 4. Read the shared item back. Remove the local item only when the shared
+ *    item exists and has the local item's closed status.
+ * Returns the number of queued mutations.
+ */
+const moveToShared = (input: {
+	readonly local: TasksState;
+	readonly shared: TasksState;
+	readonly localId: string;
+	readonly batch: MeetingFollowupBatch;
+	readonly target: MeetingFollowupItem;
+	readonly queuePath: string | null;
+	readonly date: string;
+}): number =>
+	input.local.runExclusive(() => {
+		if (!isLocalMeetingStore(input.local.file)) throw new TaskRefused("not_local_meeting_store");
+		const source = input.local.read().items.find((item) => item.id === input.localId);
+		if (source === undefined) return 0;
+		const before = input.shared.read().items.find((item) => item.id === input.target.id);
+		const closing = CLOSED.has(source.status) && before?.status !== source.status;
+		const pending: QueuedMutation[] = [];
+		if (before === undefined) pending.push({ op: "ingestMeeting", batch: { ...input.batch, items: [input.target] } });
+		if (closing) pending.push(closeMutation(input.target.id, source.status, input.date));
+		if (input.queuePath !== null) enqueueAll(input.queuePath, pending, input.shared);
+		if (before === undefined) applyMeetingFollowupBatch(input.shared, { ...input.batch, items: [input.target] });
+		if (closing) applyClose(input.shared, input.target.id, source.status, input.date);
+		const after = input.shared.read().items.find((item) => item.id === input.target.id);
+		if (after === undefined || (CLOSED.has(source.status) && after.status !== source.status))
+			throw new TaskRefused("move_unverified");
+		const store = input.local.read();
+		input.local.installSnapshot({
+			...store,
+			revision: store.revision + 1,
+			items: store.items.filter((item) => item.id !== input.localId),
+		});
+		return input.queuePath === null ? 0 : pending.length;
+	});
 
 /** Capture the follow-ups of every note that needs it. Errors on one note never stop the others. */
 export const captureFathomFollowups = (
@@ -186,66 +247,80 @@ export const captureFathomFollowups = (
 			const priorIds = new Set((known.notes[note.fingerprint]?.items ?? []).map((item) => item.id));
 			const sharedStored = readItems(shared);
 			const localStored = readItems(local);
-			const stored = [...sharedStored, ...localStored];
-			const ids = new Set(stored.map((item) => item.id));
-			const fingerprints = new Set(stored.flatMap((item) => (item.fingerprint === null ? [] : [item.fingerprint])));
+			const inStore = (items: ReadonlyArray<StoredTask>, item: MeetingFollowupItem) =>
+				items.find((other) => other.id === item.id || other.fingerprint === item.fingerprint);
 			const ofNote = (item: StoredTask) =>
 				(item.source.kind === "meeting" && item.source.path === note.path) || priorIds.has(item.id);
-			const restates = (item: MeetingFollowupItem) => (other: StoredTask) =>
-				sameCommitment(
-					{ text: item.title, owner: item.owner },
-					{ text: other.title, owner: other.owner },
-					similarity,
-					threshold,
-				);
+			const restates = (title: string, owner: string | null) => (other: StoredTask) =>
+				sameCommitment({ text: title, owner }, { text: other.title, owner: other.owner }, similarity, threshold);
 			const sharedOfNote = sharedStored.filter(ofNote);
 			const localOfNote = localStored.filter(ofNote);
-			// A shared item (a Fathom action item) that restates a local summary or
-			// transcript item replaces it: the official item goes to the shared store
-			// with its own fields and id, and keeps the local item's closed status.
-			const replaces = batch.items.map((item, index): StoredTask | undefined =>
-				isLocal(index) ? undefined : localOfNote.find(restates(item)),
-			);
+			// A shared item whose words are already in the local store moves there:
+			// the same id (`syncExtracted` switched on later), or an official action
+			// item that restates a local summary or transcript item.
+			const moves = batch.items.map((item, index): StoredTask | undefined => {
+				if (isLocal(index)) return undefined;
+				const same = inStore(localStored, item);
+				if (same !== undefined) return same;
+				// The shared item exists already: finish an earlier move that stopped part way.
+				if (inStore(sharedStored, item) !== undefined) return localOfNote.find(restates(item.title, item.owner));
+				if (sharedOfNote.some(restates(item.title, item.owner))) return undefined;
+				return localOfNote.find(restates(item.title, item.owner));
+			});
 			const outcome = batch.items.map((item, index): CapturedItemRecord["outcome"] => {
-				if (ids.has(item.id) || fingerprints.has(item.fingerprint)) return "existing";
-				if (replaces[index] !== undefined && !sharedOfNote.some(restates(item))) return "created";
-				return [...sharedOfNote, ...localOfNote].some(restates(item)) ? "similar" : "created";
+				// "existing" means present in this item's own store, not only in the other one.
+				const destination = isLocal(index) ? localStored : sharedStored;
+				if (inStore(destination, item) !== undefined) return "existing";
+				if (moves[index] !== undefined) return "created";
+				if (isLocal(index) && inStore(sharedStored, item) !== undefined) return "existing";
+				return [...sharedOfNote, ...localOfNote].some(restates(item.title, item.owner)) ? "similar" : "created";
 			});
-			if (options.dryRun) return { outcome, replaces };
-			const fresh = (wantLocal: boolean): MeetingFollowupItem[] =>
-				batch.items.filter((_item, index) => outcome[index] === "created" && isLocal(index) === wantLocal);
-			const sharedItems = fresh(false);
-			const closedIds = batch.items.flatMap((item, index) => {
-				const replaced = replaces[index];
-				return outcome[index] === "created" && replaced !== undefined && CLOSED.has(replaced.status)
-					? [item.id]
-					: [];
-			});
+			// Open items that a completed Fathom action item settles.
+			const completed = note.actionItems.filter((item) => item.completed && item.source === "action_items");
+			const settles = (items: ReadonlyArray<StoredTask>) =>
+				items.filter(
+					(item) => !CLOSED.has(item.status) && completed.some((done) => restates(done.text, done.owner)(item)),
+				);
+			const settledLocal = settles(localOfNote);
+			const settledShared = settles(sharedOfNote);
+			if (options.dryRun) return { outcome, moves };
+			const queue = options.syncConfig === undefined ? null : queuePath;
+			const plain = (wantLocal: boolean): MeetingFollowupItem[] =>
+				batch.items.filter(
+					(_item, index) =>
+						outcome[index] === "created" && moves[index] === undefined && isLocal(index) === wantLocal,
+				);
+			const sharedItems = plain(false);
 			if (sharedItems.length > 0) {
 				const sharedBatch: MeetingFollowupBatch = { ...batch, items: sharedItems };
 				// Queue before the local write. A replay of an id the VPS already has changes nothing.
-				if (options.syncConfig !== undefined) {
-					enqueueMutation(queuePath, { op: "ingestMeeting", batch: sharedBatch }, shared);
+				if (queue !== null) {
+					enqueueMutation(queue, { op: "ingestMeeting", batch: sharedBatch }, shared);
 					queued += 1;
-					for (const id of closedIds) {
-						enqueueMutation(queuePath, { op: "resolve", id, note: REPLACED_NOTE }, shared);
-						queued += 1;
-					}
 				}
 				applyMeetingFollowupBatch(shared, sharedBatch);
-				for (const id of closedIds) shared.resolve(id, REPLACED_NOTE);
 			}
-			const localItems = fresh(true);
+			const localItems = plain(true);
 			if (localItems.length > 0) applyMeetingFollowupBatch(local, { ...batch, items: localItems });
-			// Remove each replaced local item once its shared item exists (also on a retry).
-			const replacedIds = new Set(
-				batch.items.flatMap((_item, index) => {
-					const replaced = replaces[index];
-					return replaced !== undefined && outcome[index] !== "similar" ? [replaced.id] : [];
-				}),
-			);
-			if (replacedIds.size > 0) removeLocalItems(local, replacedIds);
-			return { outcome, replaces };
+			const date = now.slice(0, 10);
+			batch.items.forEach((target, index) => {
+				const source = moves[index];
+				if (source !== undefined)
+					queued += moveToShared({ local, shared, localId: source.id, batch, target, queuePath: queue, date });
+			});
+			for (const item of settledLocal) local.resolve(item.id, COMPLETED_NOTE);
+			if (settledShared.length > 0) {
+				if (queue !== null) {
+					enqueueAll(
+						queue,
+						settledShared.map((item) => ({ op: "resolve" as const, id: item.id, note: COMPLETED_NOTE })),
+						shared,
+					);
+					queued += settledShared.length;
+				}
+				for (const item of settledShared) shared.resolve(item.id, COMPLETED_NOTE);
+			}
+			return { outcome, moves };
 		});
 		const items: CapturedItemRecord[] = Result.isSuccess(attempt)
 			? batch.items.map((item, index) => {
@@ -260,9 +335,7 @@ export const captureFathomFollowups = (
 						line: item.line,
 						outcome: attempt.success.outcome[index]!,
 						store: isLocal(index) ? "local" : "shared",
-						...(attempt.success.replaces[index] !== undefined && attempt.success.outcome[index] !== "similar"
-							? { replaced: attempt.success.replaces[index]!.id }
-							: {}),
+						...(attempt.success.moves[index] === undefined ? {} : { replaced: attempt.success.moves[index]!.id }),
 					};
 				})
 			: [];
@@ -283,7 +356,7 @@ export const captureFathomFollowups = (
 		if (Result.isFailure(attempt)) failed += 1;
 		created += count("created");
 		localCreated += items.filter((item) => item.outcome === "created" && item.store === "local").length;
-		replacedCount += items.filter((item) => item.outcome === "created" && item.replaced !== undefined).length;
+		replacedCount += items.filter((item) => item.replaced !== undefined).length;
 		existing += count("existing");
 		similar += count("similar");
 		outcomes.push({

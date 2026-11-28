@@ -1,95 +1,158 @@
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { hostname, tmpdir } from "node:os";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
+import { pathToFileURL } from "node:url";
 
 import { afterEach, describe, expect, it } from "vitest";
 
 import { updateMeetingCaptureState } from "../src/jarvis/fathom/capture-state.ts";
-import { FathomFileStore } from "../src/jarvis/fathom/file-store.ts";
-import { readLockOwner, tryProcessLock } from "../src/jarvis/fathom/process-lock.ts";
+import { FathomFileStore, fathomAccountKey } from "../src/jarvis/fathom/file-store.ts";
+import { tryKernelLock } from "../src/jarvis/fathom/process-lock.ts";
 
 const roots: string[] = [];
 afterEach(() => {
 	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 const scratch = () => {
-	const root = mkdtempSync(join(tmpdir(), "harnessy-process-lock-"));
+	const root = mkdtempSync(join(tmpdir(), "harnessy-kernel-lock-"));
 	roots.push(root);
 	return root;
 };
-const longAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-/** The process id of a child that has already exited. */
-const exitedPid = (): number => {
-	const child = spawnSync(process.execPath, ["-e", ""]);
-	if (child.pid === undefined) throw new Error("no child pid");
-	return child.pid;
+const lockModule = pathToFileURL(join(import.meta.dirname, "..", "src", "jarvis", "fathom", "process-lock.ts")).href;
+const childArgs = (code: string) => [
+	"--experimental-strip-types",
+	"--no-warnings",
+	"--input-type=module",
+	"-e",
+	`import { tryKernelLock } from ${JSON.stringify(lockModule)};\n${code}`,
+];
+
+/** A child takes the lock and then dies the given way without releasing it. */
+const dieHolding = (lockPath: string, how: "exit" | "SIGKILL") => {
+	const result = spawnSync(
+		process.execPath,
+		childArgs(
+			`const release = tryKernelLock(${JSON.stringify(lockPath)});
+if (release === null) process.exit(3);
+${how === "exit" ? "process.exit(0);" : 'process.kill(process.pid, "SIGKILL");'}`,
+		),
+		{ encoding: "utf8", timeout: 20_000 },
+	);
+	if (how === "exit") expect(result.status, result.stderr).toBe(0);
+	else expect(result.signal, result.stderr).toBe("SIGKILL");
 };
-const writeOwner = (path: string, pid: number, token: string, host = hostname()) =>
-	writeFileSync(path, `${JSON.stringify({ pid, host, token, takenAt: longAgo.toISOString() })}\n`);
 
-describe("process-owned lock", () => {
-	it("never takes over a lock of a live process, however old it is", () => {
-		const lock = join(scratch(), "poll.lock");
-		const release = tryProcessLock(lock);
+describe("kernel lock", () => {
+	it("refuses a second holder in the same process however long the first holds it", () => {
+		const lock = join(scratch(), "poll.lock.sqlite");
+		const release = tryKernelLock(lock);
 		expect(release).not.toBeNull();
-		// A paused holder: the file is a day old, and its process is still running.
-		utimesSync(lock, longAgo, longAgo);
-		expect(tryProcessLock(lock)).toBeNull();
+		expect(tryKernelLock(lock)).toBeNull();
 		release!();
-		expect(existsSync(lock)).toBe(false);
+		const again = tryKernelLock(lock);
+		expect(again).not.toBeNull();
+		again!();
 	});
 
-	it("takes over the lock of an exited process", () => {
-		const lock = join(scratch(), "poll.lock");
-		writeOwner(lock, exitedPid(), "dead-owner");
-		const release = tryProcessLock(lock);
-		expect(release).not.toBeNull();
-		expect(readLockOwner(lock)).toMatchObject({ pid: process.pid });
-		release!();
+	it("is free at once after the holder exits or is killed, with no cleanup", () => {
+		const lock = join(scratch(), "poll.lock.sqlite");
+		for (const how of ["exit", "SIGKILL"] as const) {
+			dieHolding(lock, how);
+			const release = tryKernelLock(lock);
+			expect(release, how).not.toBeNull();
+			release!();
+		}
 	});
 
-	it("never takes over a lock from another host", () => {
-		const lock = join(scratch(), "poll.lock");
-		writeOwner(lock, exitedPid(), "remote-owner", "another-host.invalid");
-		expect(tryProcessLock(lock)).toBeNull();
-	});
-
-	it("lets an old holder's release leave a newer lock in place", () => {
-		const lock = join(scratch(), "poll.lock");
-		const oldRelease = tryProcessLock(lock);
-		expect(oldRelease).not.toBeNull();
-		// Another process replaced the lock (as if it judged the old holder exited).
-		writeOwner(lock, process.pid, "newer-owner");
-		oldRelease!();
-		expect(readLockOwner(lock)?.token).toBe("newer-owner");
-	});
-
-	it("treats an unreadable lock as busy while it is new and as left over when it is old", () => {
-		const lock = join(scratch(), "poll.lock");
-		writeFileSync(lock, "");
-		expect(tryProcessLock(lock)).toBeNull();
-		utimesSync(lock, longAgo, longAgo);
-		const release = tryProcessLock(lock);
+	it("keeps the lock while a live child holds it, and gives it up when the child is stopped", async () => {
+		const lock = join(scratch(), "poll.lock.sqlite");
+		const child = spawn(
+			process.execPath,
+			childArgs(`const release = tryKernelLock(${JSON.stringify(lock)});
+// Keep the handle reachable: a collected handle closes and frees the lock.
+globalThis.heldLock = release;
+process.stdout.write(release === null ? "busy\\n" : "held\\n");
+setInterval(() => {}, 1000);`),
+			{ stdio: ["ignore", "pipe", "pipe"] },
+		);
+		const first = await new Promise<string>((resolve) =>
+			child.stdout.once("data", (chunk: Buffer) => resolve(String(chunk))),
+		);
+		expect(first.trim()).toBe("held");
+		expect(tryKernelLock(lock)).toBeNull();
+		// As launchd does on a restart: stop the owning process, then start a new one.
+		child.kill("SIGTERM");
+		await new Promise((resolve) => child.once("exit", resolve));
+		const release = tryKernelLock(lock);
 		expect(release).not.toBeNull();
 		release!();
 	});
 
-	it("serialises the Fathom account lock and the capture state lock by process", async () => {
+	it("never lets two processes hold the lock at the same time", async () => {
 		const root = scratch();
+		const lock = join(root, "contended.lock.sqlite");
+		const log = join(root, "intervals.log");
+		writeFileSync(log, "");
+		const worker = `import { appendFileSync } from "node:fs";
+const spin = (ms) => { const end = Date.now() + ms; while (Date.now() < end) {} };
+for (let round = 0; round < 6; round += 1) {
+  const release = tryKernelLock(${JSON.stringify(lock)}, 20000);
+  if (release === null) process.exit(4);
+  const start = process.hrtime.bigint();
+  spin(15);
+  const end = process.hrtime.bigint();
+  appendFileSync(${JSON.stringify(log)}, start + " " + end + "\\n");
+  release();
+}`;
+		const children = Array.from({ length: 4 }, () =>
+			spawn(process.execPath, childArgs(worker), { stdio: ["ignore", "ignore", "pipe"] }),
+		);
+		const codes = await Promise.all(
+			children.map((child) => new Promise<number | null>((resolve) => child.once("exit", resolve))),
+		);
+		expect(codes).toEqual([0, 0, 0, 0]);
+		const intervals = readFileSync(log, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => line.split(" ").map((value) => BigInt(value)) as [bigint, bigint])
+			.sort((a, b) => (a[0] < b[0] ? -1 : 1));
+		expect(intervals).toHaveLength(24);
+		for (let index = 1; index < intervals.length; index += 1)
+			expect(intervals[index]![0] >= intervals[index - 1]![1]).toBe(true);
+	}, 60_000);
+
+	it("recovers the account and checkpoint locks after a process is killed while it holds them", async () => {
+		const root = scratch();
+		const state = join(root, "poll-state-v2.json");
+		// A poll killed inside its checkpoint write and inside its account page.
+		dieHolding(`${state}.lock.sqlite`, "SIGKILL");
+		dieHolding(join(root, `poll-${fathomAccountKey("research")}.lock.sqlite`), "SIGKILL");
+		writeFileSync(`${state}.orphan.tmp`, "partial");
 		const store = new FathomFileStore({ inboxRoot: join(root, "inbox"), stateRoot: root });
 		const release = await store.lockAccount("research");
-		await expect(store.lockAccount("research")).rejects.toThrow("already running");
+		for (const account of ["research", "personal"]) {
+			await store.loadCheckpoint(account);
+			await store.saveCheckpoint(account, {
+				cursor: null,
+				windowCreatedAfter: null,
+				seen: { [`${account}-1`]: "a".repeat(64) },
+				updatedAt: "2026-11-28T18:00:00.000Z",
+			});
+		}
 		release();
-		(await store.lockAccount("research"))();
+		const saved = JSON.parse(readFileSync(state, "utf8"));
+		expect(Object.keys(saved.accounts).sort()).toEqual(
+			[fathomAccountKey("personal"), fathomAccountKey("research")].sort(),
+		);
+		await expect(store.lockAccount("research").then((free) => free())).resolves.toBeUndefined();
+	});
 
+	it("recovers the capture state lock after its holder is killed", () => {
+		const root = scratch();
 		const state = join(root, "meeting-capture-state-v1.json");
-		writeOwner(`${state}.lock`, process.pid, "paused-holder");
-		utimesSync(`${state}.lock`, longAgo, longAgo);
-		expect(() => updateMeetingCaptureState(state, {}, new Date())).toThrow("capture_state_busy");
-		writeOwner(`${state}.lock`, exitedPid(), "exited-holder");
+		dieHolding(`${state}.lock.sqlite`, "SIGKILL");
 		expect(updateMeetingCaptureState(state, {}, new Date()).notes).toEqual({});
-		expect(existsSync(`${state}.lock`)).toBe(false);
 	});
 });

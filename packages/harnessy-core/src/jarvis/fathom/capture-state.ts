@@ -13,19 +13,18 @@ import {
 	closeSync,
 	existsSync,
 	fsyncSync,
-	mkdirSync,
 	openSync,
 	readFileSync,
 	renameSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 
 import * as Result from "effect/Result";
 
 import type { MeetingItemSource } from "./followup-extract.ts";
-import { tryProcessLock } from "./process-lock.ts";
+import { withKernelLock } from "./process-lock.ts";
 
 export const MEETING_CAPTURE_STATE_FILE = "meeting-capture-state-v1.json";
 /** Records older than this are dropped when the file is written. */
@@ -132,30 +131,17 @@ const parseState = (path: string): ParsedState => {
  */
 export const readMeetingCaptureState = (path: string): MeetingCaptureState => parseState(path).state;
 
-const sleepSync = (ms: number): void => {
+const _sleepSync = (ms: number): void => {
 	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 };
 
 /**
- * Hold `<path>.lock` while `run` reads, merges and writes. The lock belongs to
- * this process (`tryProcessLock`); another process waits up to 5 seconds.
+ * Hold the state's kernel lock (`<path>.lock.sqlite`, see `process-lock.ts`)
+ * while `run` reads, merges and writes. Another process waits up to 5 seconds.
+ * A holder that crashes releases it.
  */
-const withStateLock = <A>(path: string, run: () => A): A => {
-	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-	const lockPath = `${path}.lock`;
-	const deadline = Date.now() + LOCK_WAIT_MS;
-	let release = tryProcessLock(lockPath);
-	while (release === null) {
-		if (Date.now() > deadline) throw new Error("capture_state_busy");
-		sleepSync(50);
-		release = tryProcessLock(lockPath);
-	}
-	try {
-		return run();
-	} finally {
-		release();
-	}
-};
+const withStateLock = <A>(path: string, run: () => A): A =>
+	withKernelLock(`${path}.lock.sqlite`, LOCK_WAIT_MS, "capture_state_busy", run);
 
 const writeAtomic = (path: string, text: string): void => {
 	const temporary = `${path}.${randomUUID()}.tmp`;
