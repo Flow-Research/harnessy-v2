@@ -86,7 +86,10 @@
   an occurrence are merged in one place with a fixed precedence: a closure
   suppresses the occurrence, a rejection opposed by a link or acceptance is a
   conflict, opposing relations are a conflict, and otherwise a link is
-  verified. Event, series and copy keys come from the verified identity, so a
+  verified. The same merge settles the schedule: Julian's own (organizer)
+  copy decides the current start and cancellation; without it, copies that
+  disagree on the start give a conflict; a decline on an attendee copy stays
+  local to that copy. Event, series and copy keys come from the verified identity, so a
   decision survives a change of folder. A task marker shared by several actions
   gives only candidates until an action marker or an accepted decision picks one. Action descriptors
   come from the owner-only `actions.json` in the state folder, for manual and

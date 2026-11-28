@@ -1,14 +1,5 @@
 import type { Availability, CalendarSignal, PriorityProviders } from "../tasks/priority-evidence.ts";
-import {
-	collectEvidence,
-	type EvidenceState,
-	isEligible,
-	keyDecisions,
-	mergeEvidence,
-	NO_TASKS,
-	subjectOf,
-	type TaskLookup,
-} from "./match.ts";
+import { type EvidenceState, keyDecisions, mergeOccurrence, NO_TASKS, subjectOf, type TaskLookup } from "./match.ts";
 import type { LinkDecision, ObservationStore, StoredEvent } from "./observations.ts";
 
 // The engine's own provider types from `tasks/priority-evidence.ts`.
@@ -51,21 +42,17 @@ export function calendarEvidence(options: CalendarProviderOptions, actionId: str
 	const byGroup = new Map<string, CalendarSignal>();
 	let candidate = false;
 	let conflict = false;
-	// All copies of one meeting occurrence are merged in one place, before any
-	// signal is chosen (`mergeEvidence`). A signal then comes from the earliest
-	// eligible copy, so neither copy nor account order changes the result.
+	// All copies of one meeting occurrence are merged in one place
+	// (`mergeOccurrence`): link evidence, then the schedule, where Julian's own
+	// copy decides the start and cancellation. Copy and account order do not matter.
 	const occurrences = new Map<string, StoredEvent[]>();
 	for (const event of store.events)
 		occurrences.set(event.copyGroup, [...(occurrences.get(event.copyGroup) ?? []), event]);
 	for (const [copyGroup, copies] of occurrences) {
-		const merged = mergeEvidence(copies.map((event) => collectEvidence(event, subject, decisions)));
-		if (merged.state === "candidate") candidate = true;
-		if (merged.state === "conflict") conflict = true;
-		if (merged.state !== "verified" || !merged.relation) continue;
-		const first = copies
-			.filter((event) => isEligible(event, at))
-			.sort((x, y) => Date.parse(x.start) - Date.parse(y.start))[0];
-		if (first) byGroup.set(copyGroup, { start: first.start, relation: merged.relation });
+		const { resolution, signal } = mergeOccurrence(copies, subject, decisions, at);
+		if (resolution.state === "candidate") candidate = true;
+		if (resolution.state === "conflict") conflict = true;
+		if (signal) byGroup.set(copyGroup, signal);
 	}
 	const signals = [...byGroup.values()].sort(
 		(a, b) => Date.parse(a.start) - Date.parse(b.start) || (a.relation < b.relation ? -1 : 1),

@@ -109,13 +109,13 @@ export type ExplicitRelation = "preparation" | "agenda";
  * merge across copies cannot lose them. Both give no signal.
  */
 export interface LinkResolution {
-	readonly state: Exclude<EvidenceState, "unavailable"> | "closed" | "rejected";
+	readonly state: Exclude<EvidenceState, "unavailable"> | "closed" | "rejected" | "cancelled";
 	readonly relation?: ExplicitRelation;
 }
 
 /** The engine-facing state: closed and rejected occurrences are checked, with no match. */
 export const publicState = (state: LinkResolution["state"]): Exclude<EvidenceState, "unavailable"> =>
-	state === "closed" || state === "rejected" ? "checked_no_match" : state;
+	state === "closed" || state === "rejected" || state === "cancelled" ? "checked_no_match" : state;
 
 /** The facts one copy of an occurrence holds about one action, from opaque data only. */
 export interface CopyEvidence {
@@ -229,4 +229,46 @@ export function isEligible(event: StoredEvent, at: Date): boolean {
 		!event.jarvisBlock &&
 		Date.parse(event.start) >= at.getTime()
 	);
+}
+
+/** One meeting occurrence for one action, after every copy is merged. */
+export interface OccurrenceResult {
+	readonly resolution: LinkResolution;
+	/** Present only when the occurrence gives the engine a signal. */
+	readonly signal?: { readonly start: string; readonly relation: ExplicitRelation };
+}
+
+/**
+ * Merge every copy of one meeting occurrence for one action: link evidence first
+ * (`mergeEvidence`), then the schedule, in one place.
+ * - Julian's own (organizer) copy is authoritative for the current start and for
+ *   cancellation. If it is cancelled, the occurrence is `cancelled` (no signal).
+ *   Two organizer copies that disagree on start or status give `conflict`.
+ * - Without an organizer copy, copies that disagree on the current start or on
+ *   cancellation give `conflict`, because no copy can be trusted over another.
+ * - Attendance is per copy: an attendee copy that Julian declined stays local, and
+ *   the occurrence needs at least one copy that Julian accepted.
+ */
+export function mergeOccurrence(
+	copies: readonly StoredEvent[],
+	subject: LinkSubject,
+	decisions: readonly KeyedDecision[],
+	at: Date,
+): OccurrenceResult {
+	const resolution = mergeEvidence(copies.map((event) => collectEvidence(event, subject, decisions)));
+	if (resolution.state !== "verified" || !resolution.relation) return { resolution };
+	const organizer = copies.filter((event) => event.organizerSelf);
+	const authorities = organizer.length > 0 ? organizer : copies;
+	const schedules = new Set(authorities.map((event) => `${Date.parse(event.start)}|${event.status}`));
+	if (schedules.size > 1) return { resolution: { state: "conflict" } };
+	const authority = authorities[0];
+	if (!authority) return { resolution };
+	if (authority.status === "cancelled") return { resolution: { state: "cancelled" } };
+	const attended = copies.some((event) => event.response === "accepted");
+	const eligible =
+		authority.status === "confirmed" &&
+		attended &&
+		!copies.some((event) => event.jarvisBlock) &&
+		Date.parse(authority.start) >= at.getTime();
+	return eligible ? { resolution, signal: { start: authority.start, relation: resolution.relation } } : { resolution };
 }

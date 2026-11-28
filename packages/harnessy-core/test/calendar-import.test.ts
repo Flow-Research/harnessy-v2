@@ -1148,6 +1148,124 @@ describe("local classification", () => {
 			}
 		expect(cases).toBe(98);
 	});
+	// Review round 11: the organizer copy decides the schedule of an occurrence.
+	const THIRD = "third@example.test";
+	const permutations = <T>(items: readonly T[]): T[][] =>
+		items.length <= 1
+			? [[...items]]
+			: items.flatMap((item, index) =>
+					permutations([...items.slice(0, index), ...items.slice(index + 1)]).map((rest) => [item, ...rest]),
+				);
+	const identities: Record<string, string> = { organizer: OWNER, attendeeA: SECOND, attendeeB: THIRD };
+	const occurrence = (hours: number, extra: Item = {}) =>
+		event(`occ-${hours}`, hours, {
+			iCalUID: "occ@google.test",
+			recurringEventId: "occ",
+			originalStartTime: { dateTime: iso(1) },
+			summary: "Weekly call",
+			...extra,
+		});
+	const asAttendee = (response: string): Item => ({
+		organizer: { self: false },
+		attendees: [{ self: true, responseStatus: response }],
+	});
+	const readAccounts = async (itemsBySlug: Record<string, Item[]>, order: readonly string[]) =>
+		(
+			await importCalendars({
+				accounts: order.map(account),
+				consent: consentFor(Object.fromEntries(order.map((slug) => [slug, identities[slug] ?? OWNER]))),
+				readerFor: (slug) => fakeReader(identities[slug] ?? OWNER, itemsBySlug[slug] ?? []),
+				salt,
+				now: at,
+			})
+		).store;
+	const copyIn = (store: ObservationStore, slug: string) =>
+		store.events.find((stored) => stored.account === accountKey(salt, slug));
+	describe.each(permutations(["organizer", "attendeeA", "attendeeB"]).map((order) => [order.join(", "), order]))(
+		"review round 11 (order %s)",
+		(_label, order) => {
+			it("uses the organizer's moved start, not an earlier attendee copy (150)", async () => {
+				const store = await readAccounts(
+					{
+						organizer: [occurrence(96, { description: "Jarvis-Prep: omega" })],
+						attendeeA: [occurrence(1, asAttendee("accepted"))],
+						attendeeB: [occurrence(1, asAttendee("accepted"))],
+					},
+					order as string[],
+				);
+				expect(await providerFor(store).calendar("omega", at)).toEqual([
+					{ start: iso(96), relation: "preparation" },
+				]);
+			});
+			it("gives no signal when the organizer copy is cancelled, even if attendee copies are confirmed", async () => {
+				const store = await readAccounts(
+					{
+						organizer: [occurrence(1, { status: "cancelled", description: "Jarvis-Prep: omega" })],
+						attendeeA: [occurrence(1, asAttendee("accepted"))],
+						attendeeB: [occurrence(1, asAttendee("accepted"))],
+					},
+					order as string[],
+				);
+				expect(points(await providerFor(store).calendar("omega", at))).toBe(0);
+			});
+		},
+	);
+	it("resolves start, cancellation and attendance across copies like the reference model, in every account order", async () => {
+		type Organizer = { start: number; status: "confirmed" | "cancelled" } | null;
+		type Attendee = { start: number; response: "accepted" | "declined" };
+		const organizers: Organizer[] = [
+			null,
+			...[1, 96].flatMap((start) => (["confirmed", "cancelled"] as const).map((status) => ({ start, status }))),
+		];
+		const attendees: Attendee[] = [1, 96].flatMap((start) =>
+			(["accepted", "declined"] as const).map((response) => ({ start, response })),
+		);
+		// The reference model: the organizer copy decides start and cancellation;
+		// without it, copies must agree on the start; a decline stays local.
+		const expected = (organizer: Organizer, a: Attendee, b: Attendee) => {
+			if (organizer) {
+				if (organizer.status === "cancelled") return 0;
+				return organizer.start === 1 ? 450 : 150;
+			}
+			if (a.start !== b.start) return 0;
+			if (a.response !== "accepted" && b.response !== "accepted") return 0;
+			return a.start === 1 ? 450 : 150;
+		};
+		let cases = 0;
+		for (const organizer of organizers)
+			for (const a of attendees)
+				for (const b of attendees) {
+					const items: Record<string, Item[]> = {
+						attendeeA: [occurrence(a.start, asAttendee(a.response))],
+						attendeeB: [occurrence(b.start, asAttendee(b.response))],
+					};
+					if (organizer)
+						items.organizer = [
+							occurrence(organizer.start, { status: organizer.status, description: "Jarvis-Prep: omega" }),
+						];
+					const slugs = Object.keys(items);
+					for (const order of permutations(slugs)) {
+						const store = await readAccounts(items, order);
+						// The attendee link: a human acceptance that names preparation.
+						const decisions = [
+							{ ...accept("omega", copyIn(store, "attendeeA")?.key ?? ""), relation: "preparation" as const },
+						];
+						const score = points(await providerFor(store, decisions).calendar("omega", at));
+						expect({ organizer, a, b, order, score }).toEqual({
+							organizer,
+							a,
+							b,
+							order,
+							score: expected(organizer, a, b),
+						});
+						if (!organizer && a.start !== b.start)
+							expect(evidenceFor(store, "omega", decisions).state).toBe("conflict");
+						cases++;
+					}
+				}
+		// 16 pairs without an organizer x 2 orders, and 64 with one x 6 orders.
+		expect(cases).toBe(16 * 2 + 64 * 6);
+	});
 	it("ignores a Jarvis-Relation marker in someone else's invite", async () => {
 		const { store } = await importOne([
 			event("outside", 1, {
