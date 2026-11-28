@@ -827,9 +827,45 @@ describe("local classification", () => {
 		]);
 		expect(points(await providerFor(store).calendar("nu", at))).toBe(50);
 		expect(points(await providerFor(store).calendar("xi", at))).toBe(300);
-		expect(points(await providerFor(store).calendar("omicron", at))).toBe(50);
+		// Contradictory declarations are a conflict (0); see the round 7 test.
+		expect(evidenceFor(store, "omicron").state).toBe("conflict");
 		expect(classifyEvent("Weekly call", "Jarvis-Relation: preparation", false)).toBe("agenda");
 		expect(classifyEvent("Weekly call", "FYI only. Jarvis-Relation: preparation", true)).toBe("preparation");
+	});
+	// Review round 7.
+	it.each([
+		["Maya", 50],
+		["Julian", 450],
+	])("FYI only for Julian, then %s must submit the report, scores %i", async (assignee, expected) => {
+		const { store } = await importOne([
+			event("r7a", 1, {
+				summary: "Weekly call",
+				description: `FYI only for Julian. ${assignee} must submit the report before the meeting.\nJarvis-Action: rho`,
+			}),
+		]);
+		expect(points(await providerFor(store).calendar("rho", at))).toBe(expected);
+	});
+	it.each([
+		"No preparation required for attendees, but Julian must submit the report before the meeting.",
+		"No preparation required for attendees; Julian must submit the report before the meeting.",
+		"No preparation required for attendees and Julian must submit the report before the meeting.",
+	])("splits a coordinated instruction with its own subject: %j scores 450", async (text) => {
+		const { store } = await importOne([
+			event("r7b", 1, { summary: "Weekly call", description: `${text}\nJarvis-Action: sigma` }),
+		]);
+		expect(points(await providerFor(store).calendar("sigma", at))).toBe(450);
+	});
+	it.each([
+		["preparation first", "Jarvis-Relation: preparation\nJarvis-Relation: agenda", "conflict", 0],
+		["agenda first", "Jarvis-Relation: agenda\nJarvis-Relation: preparation", "conflict", 0],
+		["repeated preparation", "Jarvis-Relation: preparation\nJarvis-Relation: preparation", "verified", 450],
+		["repeated agenda", "Jarvis-Relation: agenda\njarvis-relation: AGENDA", "verified", 50],
+	])("treats Jarvis-Relation markers (%s) as %s worth %i", async (_label, markers, state, expected) => {
+		const { store } = await importOne([
+			event("r7c", 1, { summary: "Weekly call", description: `${markers}\nJarvis-Action: tau` }),
+		]);
+		expect(evidenceFor(store, "tau").state).toBe(state);
+		expect(points(await providerFor(store).calendar("tau", at))).toBe(expected);
 	});
 	it("ignores a Jarvis-Relation marker in someone else's invite", async () => {
 		const { store } = await importOne([

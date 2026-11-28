@@ -118,7 +118,7 @@ const emptySummary = (account: string, state: AccountSummary["state"], reason?: 
 	events: 0,
 	status: { confirmed: 0, tentative: 0, cancelled: 0 },
 	response: { accepted: 0, tentative: 0, declined: 0, needsAction: 0, unknown: 0 },
-	relation: { preparation: 0, agenda: 0, none: 0 },
+	relation: { preparation: 0, agenda: 0, none: 0, conflict: 0 },
 	flags: {
 		eligible: 0,
 		past: 0,

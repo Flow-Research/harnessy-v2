@@ -149,6 +149,8 @@ export function resolveLink(
 		),
 	);
 	if (named.size > 1) return { state: "conflict" };
+	// Julian declared both relations on the event itself: the link cannot be scored.
+	if ((explicit.length > 0 || accepted.length > 0) && event.relation === "conflict") return { state: "conflict" };
 	if (explicit.length > 0 || accepted.length > 0) {
 		const relation = [...named][0] ?? (event.relation === "preparation" ? "preparation" : "agenda");
 		return { state: "verified", relation };

@@ -5,7 +5,8 @@
  */
 import { actionKey, taskKey } from "./keys.ts";
 
-export type EventRelation = "preparation" | "agenda" | "none";
+/** `conflict`: Julian set contradictory `Jarvis-Relation` values on one event. */
+export type EventRelation = "preparation" | "agenda" | "none" | "conflict";
 
 /** An explicit link written into the event. The value is stored only as a keyed hash. */
 export interface LinkMarker {
@@ -90,10 +91,20 @@ export function normalizeText(text: string): string {
 		.replace(/\b(\w+)n't\b/gu, "$1 not");
 }
 
-/** Sentences and clauses. Each instruction is judged inside its own clause. */
+// A subject followed by a modal or auxiliary: "maya must", "you do not", "we need".
+const SUBJECT_VERB = "(?:must|should|needs?|has|have|will|do|does|can|may)\\b";
+// Coordination that can change the subject: ", but ..." always, and "and" only
+// when a new subject and verb follow ("..., and Julian must ...").
+const COORDINATION = new RegExp(`,?\\s+but\\s+|,?\\s+and\\s+(?=[a-z][\\w-]*\\s+${SUBJECT_VERB})`, "u");
+
+/**
+ * Sentences and clauses. Each instruction is judged inside its own clause, and a
+ * coordinated instruction with its own subject is a clause of its own.
+ */
 export function clausesOf(text: string): string[] {
 	return text
 		.split(/[.!?;\n]+/u)
+		.flatMap((sentence) => sentence.split(COORDINATION))
 		.map((clause) => clause.trim())
 		.filter(Boolean);
 }
@@ -110,10 +121,31 @@ const IMPERATIVE = /^(?:prep|prepare|bring|submit|send|deliver|draft|finali[sz]e
 const NEGATION = /\b(?:no|not|never|without|nothing|none)\b/u;
 const AGENDA_ONLY =
 	/\b(?:agenda\s+(?:mention\s+|item\s+)?only|for\s+(?:your\s+)?information\s+only|fyi\s+only|no\s+action\s+(?:is\s+)?(?:needed|required))\b/u;
-// Who a clause is about. Julian is addressed as "Julian", "you", "I" or "me".
-const FOR_JULIAN = /\b(?:julian|you|your|i|me|my)\b/u;
-const FOR_OTHERS =
-	/(?:^|\b(?:for|by)\s+(?:the\s+)?(?:other\s+)?)(?:attendees|participants|guests|others|everyone\s+else|the\s+rest|the\s+team)\b/u;
+// Who a clause is about. Julian is "Julian", "you", "I", "we" or "everyone";
+// a clause with no stated subject (an imperative or a passive) is for Julian too.
+const JULIAN_WORDS = new Set(["julian", "you", "your", "i", "me", "my", "we", "everyone", "all", "please"]);
+// Words before a verb that are not a person: "preparation is", "it will".
+const NOT_A_PERSON = new Set(["it", "this", "that", "there", "which", "nothing", "no", "prep", "preparation"]);
+const LEADING_SUBJECT = new RegExp(`^([a-z][\\w-]*)\\s+${SUBJECT_VERB}`, "u");
+// An exemption's scope: "FYI only for Julian", "not required for attendees".
+const SCOPE = /\bfor\s+(?:the\s+)?(?:other\s+)?([a-z][\w-]*)/u;
+const SCOPE_IGNORED = new Set(["your", "information", "this", "that", "the", "a", "an", "now"]);
+
+/**
+ * Whether a clause concerns Julian. A named person or group other than Julian
+ * ("Maya must ...", "... for attendees") makes it about someone else.
+ */
+function concernsJulian(clause: string, exemption: boolean): boolean {
+	const subject = LEADING_SUBJECT.exec(clause)?.[1];
+	if (subject !== undefined && !NOT_A_PERSON.has(subject)) return JULIAN_WORDS.has(subject);
+	if (exemption) {
+		const scope = [...clause.matchAll(new RegExp(SCOPE.source, "gu"))]
+			.map((match) => match[1] ?? "")
+			.find((word) => !SCOPE_IGNORED.has(word));
+		if (scope !== undefined) return JULIAN_WORDS.has(scope);
+	}
+	return true;
+}
 
 type ClauseKind = "instruction" | "exemption" | "topic";
 interface Clause {
@@ -124,12 +156,12 @@ interface Clause {
 
 /** Judge one clause by its own negation and subject. */
 export function judgeClause(clause: string): Clause {
-	const forJulian = FOR_JULIAN.test(clause) || !FOR_OTHERS.test(clause);
-	if (AGENDA_ONLY.test(clause)) return { kind: "exemption", forJulian };
-	if (!INSTRUCTION.test(clause)) return { kind: "topic", forJulian };
-	if (NEGATION.test(clause)) return { kind: "exemption", forJulian };
-	if (DIRECTIVE.test(clause) || IMPERATIVE.test(clause)) return { kind: "instruction", forJulian };
-	return { kind: "topic", forJulian };
+	if (AGENDA_ONLY.test(clause)) return { kind: "exemption", forJulian: concernsJulian(clause, true) };
+	if (!INSTRUCTION.test(clause)) return { kind: "topic", forJulian: concernsJulian(clause, false) };
+	if (NEGATION.test(clause)) return { kind: "exemption", forJulian: concernsJulian(clause, true) };
+	if (DIRECTIVE.test(clause) || IMPERATIVE.test(clause))
+		return { kind: "instruction", forJulian: concernsJulian(clause, false) };
+	return { kind: "topic", forJulian: concernsJulian(clause, false) };
 }
 
 // A structured relation set by Julian. It overrides free text.
@@ -137,8 +169,8 @@ const RELATION_MARKER = /(?:^|(?<=[\s>([]))jarvis-relation\s*:\s*(preparation|ag
 
 /**
  * Preparation-needed, agenda mention, or neither. A `Jarvis-Relation:` marker on
- * an event Julian organised decides directly; two different values give the
- * lower relation, agenda. Otherwise each clause is judged on its own:
+ * an event Julian organised decides directly; two different values are
+ * contradictory and give `conflict`, which the matcher scores 0. Otherwise each clause is judged on its own:
  * - an affirmative instruction for Julian, or with no stated subject, gives preparation;
  * - else an exemption for Julian, or with no stated subject, gives agenda. An
  *   exemption scoped to others ("for attendees") cancels nothing;
@@ -151,7 +183,7 @@ export function classifyEvent(title: string, description: string, organizerSelf 
 		[...plainText(raw).matchAll(RELATION_MARKER)].map((match) => (match[1] ?? "").toLowerCase()),
 	);
 	if (organizerSelf && relations.size > 0)
-		return relations.size === 1 && relations.has("preparation") ? "preparation" : "agenda";
+		return relations.size > 1 ? "conflict" : relations.has("preparation") ? "preparation" : "agenda";
 	const text = normalizeText(plainText(raw).replace(RELATION_MARKER, " "));
 	const clauses = clausesOf(text).map((clause) => ({ clause, ...judgeClause(clause) }));
 	if (clauses.some((entry) => entry.kind === "instruction" && entry.forJulian)) return "preparation";

@@ -28,7 +28,8 @@ export const storedEvent = z.strictObject({
 	response: z.enum(["accepted", "tentative", "declined", "needsAction", "unknown"]),
 	organizerSelf: z.boolean(),
 	jarvisBlock: z.boolean(),
-	relation: z.enum(["preparation", "agenda", "none"]),
+	/** `conflict`: contradictory `Jarvis-Relation` markers. Any link to the event is a conflict. */
+	relation: z.enum(["preparation", "agenda", "none", "conflict"]),
 	/** True when the event had more links than are stored. Such an event resolves to `conflict`. */
 	incomplete: z.boolean(),
 	markers: z.array(marker).max(64),
