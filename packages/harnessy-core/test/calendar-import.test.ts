@@ -908,6 +908,132 @@ describe("local classification", () => {
 		expect(evidenceFor(only, "upsilon", decisions).state).toBe("conflict");
 		expect(points(await providerFor(only, decisions).calendar("upsilon", at))).toBe(0);
 	});
+	// Review round 9: relation evidence is gathered per action and occurrence.
+	const SECOND = "second@example.test";
+	const decide = (actionId: string, key: string, relation?: "preparation" | "agenda"): LinkDecision => ({
+		...accept(actionId, key),
+		...(relation ? { relation } : {}),
+	});
+	const twoCopies = async (order: readonly string[], first: Item, second: Item, extra: Item[] = []) => {
+		const { store } = await importCalendars({
+			accounts: order.map(account),
+			consent: consentFor({ organizer: OWNER, attendee: SECOND }),
+			readerFor: (slug) =>
+				slug === "organizer" ? fakeReader(OWNER, [first, ...extra]) : fakeReader(SECOND, [second]),
+			salt,
+			now: at,
+		});
+		const copies = store.events.filter((stored) => stored.start === iso(1));
+		const byAccount = (slug: string) => copies.find((stored) => stored.account === accountKey(salt, slug));
+		return { store, organizerCopy: byAccount("organizer"), attendeeCopy: byAccount("attendee") };
+	};
+	const organizerMeeting = (description = "") => event("meet", 1, { summary: "Weekly call", description });
+	const attendeeMeeting = () =>
+		event("meet", 1, {
+			summary: "Weekly call",
+			organizer: { self: false },
+			attendees: [{ self: true, responseStatus: "accepted" }],
+		});
+	const orders = [
+		["organizer first", ["organizer", "attendee"]],
+		["attendee first", ["attendee", "organizer"]],
+	] as const;
+	describe.each(orders)("review round 9 table (%s)", (_label, order) => {
+		it("conflicting organizer markers and an accepted attendee link give conflict and 0", async () => {
+			const { store, attendeeCopy } = await twoCopies(
+				order,
+				organizerMeeting("Jarvis-Relation: preparation\nJarvis-Relation: agenda\nJarvis-Action: phi"),
+				attendeeMeeting(),
+			);
+			const decisions = [decide("phi", attendeeCopy?.key ?? "")];
+			expect(evidenceFor(store, "phi", decisions).state).toBe("conflict");
+			expect(points(await providerFor(store, decisions).calendar("phi", at))).toBe(0);
+		});
+		it("the same case with a separate preparation meeting scores only that meeting (450)", async () => {
+			const { store, attendeeCopy } = await twoCopies(
+				order,
+				organizerMeeting("Jarvis-Relation: preparation\nJarvis-Relation: agenda\nJarvis-Action: phi"),
+				attendeeMeeting(),
+				[
+					event("later", 5, {
+						summary: "Weekly call",
+						description: "Please prepare the deck.\nJarvis-Action: phi",
+					}),
+				],
+			);
+			const decisions = [decide("phi", attendeeCopy?.key ?? "")];
+			expect(await providerFor(store, decisions).calendar("phi", at)).toEqual([
+				{ start: iso(5), relation: "preparation" },
+			]);
+		});
+		it("opposing decisions on one copy give conflict and 0", async () => {
+			const { store, attendeeCopy } = await twoCopies(order, organizerMeeting(), attendeeMeeting());
+			const key = attendeeCopy?.key ?? "";
+			const decisions = [decide("phi", key, "preparation"), decide("phi", key, "agenda")];
+			expect(evidenceFor(store, "phi", decisions).state).toBe("conflict");
+			expect(points(await providerFor(store, decisions).calendar("phi", at))).toBe(0);
+		});
+		it("the same decisions split across copies give conflict and 0", async () => {
+			const { store, organizerCopy, attendeeCopy } = await twoCopies(order, organizerMeeting(), attendeeMeeting());
+			const decisions = [
+				decide("phi", attendeeCopy?.key ?? "", "preparation"),
+				decide("phi", organizerCopy?.key ?? "", "agenda"),
+			];
+			expect(evidenceFor(store, "phi", decisions).state).toBe("conflict");
+			expect(points(await providerFor(store, decisions).calendar("phi", at))).toBe(0);
+		});
+		it("matching agenda decisions across copies give one agenda signal (50)", async () => {
+			const { store, organizerCopy, attendeeCopy } = await twoCopies(order, organizerMeeting(), attendeeMeeting());
+			const decisions = [
+				decide("phi", attendeeCopy?.key ?? "", "agenda"),
+				decide("phi", organizerCopy?.key ?? "", "agenda"),
+			];
+			expect(await providerFor(store, decisions).calendar("phi", at)).toEqual([
+				{ start: iso(1), relation: "agenda" },
+			]);
+		});
+	});
+	it("gives the same result for every combination of markers and decisions on two copies, in both orders", async () => {
+		type Choice = "preparation" | "agenda" | "none";
+		const choices: Choice[] = ["preparation", "agenda", "none"];
+		const label = { preparation: "Jarvis-Prep", agenda: "Jarvis-Agenda", none: "Jarvis-Action" } as const;
+		// Julian organises both copies, so every marker is explicit evidence.
+		const copy = (choice: Choice) =>
+			event("meet", 1, { summary: "Weekly call", description: `${label[choice]}: chi` });
+		let cases = 0;
+		for (const markerA of choices)
+			for (const markerB of choices)
+				for (const decisionA of choices)
+					for (const decisionB of choices) {
+						const named = new Set([markerA, markerB, decisionA, decisionB].filter((choice) => choice !== "none"));
+						// No named relation: the free text ("Weekly call") reads as agenda.
+						const expected = named.size > 1 ? 0 : named.has("preparation") ? 450 : 50;
+						for (const [, order] of orders) {
+							const { store, organizerCopy, attendeeCopy } = await twoCopies(
+								order,
+								copy(markerA),
+								copy(markerB),
+							);
+							const decisions = [
+								...(decisionA === "none" ? [] : [decide("chi", organizerCopy?.key ?? "", decisionA)]),
+								...(decisionB === "none" ? [] : [decide("chi", attendeeCopy?.key ?? "", decisionB)]),
+							];
+							const signals = await providerFor(store, decisions).calendar("chi", at);
+							expect({ markerA, markerB, decisionA, decisionB, order, points: points(signals) }).toEqual({
+								markerA,
+								markerB,
+								decisionA,
+								decisionB,
+								order,
+								points: expected,
+							});
+							expect(signals === "unavailable" ? 0 : signals.length).toBeLessThanOrEqual(1);
+							if (expected === 0) expect(evidenceFor(store, "chi", decisions).state).toBe("conflict");
+							cases++;
+						}
+					}
+		expect(cases).toBe(162);
+	});
 	it("ignores a Jarvis-Relation marker in someone else's invite", async () => {
 		const { store } = await importOne([
 			event("outside", 1, {
@@ -961,13 +1087,13 @@ describe("matcher states", () => {
 			{ descriptors },
 		);
 		const [both, marked] = store.events as [StoredEvent, StoredEvent];
-		expect(resolveLink(both, subject("cand"), keyDecisions(salt, [accept("cand", both.key)]))).toEqual({
+		expect(resolveLink(both, subject("cand"), keyDecisions(salt, [accept("cand", both.key)]))).toMatchObject({
 			state: "verified",
 			relation: "preparation",
 		});
 		expect(
 			resolveLink(marked, subject("gamma"), keyDecisions(salt, [accept("gamma", marked.key, "reject")])),
-		).toEqual({
+		).toMatchObject({
 			state: "conflict",
 		});
 		const twoRelations = {
@@ -977,7 +1103,7 @@ describe("matcher states", () => {
 				{ kind: "action" as const, key: actionKey(salt, "gamma"), relation: "preparation" as const },
 			],
 		};
-		expect(resolveLink(twoRelations, subject("gamma"), [])).toEqual({ state: "conflict" });
+		expect(resolveLink(twoRelations, subject("gamma"), [])).toMatchObject({ state: "conflict" });
 	});
 	it("keys a recurring series by hashed series and original start; closing one occurrence leaves later ones open", async () => {
 		const series = (id: string, hours: number) =>
@@ -997,7 +1123,7 @@ describe("matcher states", () => {
 		};
 		const keyed = keyDecisions(salt, [accepted]);
 		expect(resolveLink(first, subject("delta"), keyed).state).toBe("checked_no_match");
-		expect(resolveLink(second, subject("delta"), keyed)).toEqual({ state: "verified", relation: "agenda" });
+		expect(resolveLink(second, subject("delta"), keyed)).toMatchObject({ state: "verified", relation: "agenda" });
 		expect(await providerFor(store, [accepted]).calendar("delta", at)).toEqual([
 			{ start: second.start, relation: "agenda" },
 		]);
@@ -1028,7 +1154,10 @@ describe("matcher states", () => {
 		const keyed = keyDecisions(salt, [accepted]);
 		expect(resolveLink(storedOdd, subject("eps"), keyed).state).toBe("checked_no_match");
 		expect(resolveLink(storedMoved, subject("eps"), keyed).state).toBe("checked_no_match");
-		expect(resolveLink(storedOpen, subject("eps"), keyed)).toEqual({ state: "verified", relation: "preparation" });
+		expect(resolveLink(storedOpen, subject("eps"), keyed)).toMatchObject({
+			state: "verified",
+			relation: "preparation",
+		});
 		expect(points(await providerFor(store, [accepted]).calendar("eps", at))).toBe(300);
 	});
 	it("keeps event decisions and occurrence closures when another folder reads the same calendar", async () => {

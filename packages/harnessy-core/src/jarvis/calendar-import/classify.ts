@@ -177,13 +177,27 @@ const RELATION_MARKER = /(?:^|(?<=[\s>([]))jarvis-relation\s*:\s*(preparation|ag
  * - else the topic words decide.
  * This free-text reading is a heuristic.
  */
-export function classifyEvent(title: string, description: string, organizerSelf = false): EventRelation {
+export type DeclaredRelation = "preparation" | "agenda" | "conflict";
+
+/**
+ * The relation Julian declared with `Jarvis-Relation:` markers on an event he
+ * organised: one value, `conflict` for two different values, or null. Markers
+ * in someone else's invite declare nothing.
+ */
+export function declaredRelation(title: string, description: string, organizerSelf: boolean): DeclaredRelation | null {
+	if (!organizerSelf) return null;
 	const raw = withoutMarkers(`${title}\n${description}`);
 	const relations = new Set(
 		[...plainText(raw).matchAll(RELATION_MARKER)].map((match) => (match[1] ?? "").toLowerCase()),
 	);
-	if (organizerSelf && relations.size > 0)
-		return relations.size > 1 ? "conflict" : relations.has("preparation") ? "preparation" : "agenda";
+	if (relations.size === 0) return null;
+	return relations.size > 1 ? "conflict" : relations.has("preparation") ? "preparation" : "agenda";
+}
+
+export function classifyEvent(title: string, description: string, organizerSelf = false): EventRelation {
+	const declared = declaredRelation(title, description, organizerSelf);
+	if (declared !== null) return declared;
+	const raw = withoutMarkers(`${title}\n${description}`);
 	const text = normalizeText(plainText(raw).replace(RELATION_MARKER, " "));
 	const clauses = clausesOf(text).map((clause) => ({ clause, ...judgeClause(clause) }));
 	if (clauses.some((entry) => entry.kind === "instruction" && entry.forJulian)) return "preparation";

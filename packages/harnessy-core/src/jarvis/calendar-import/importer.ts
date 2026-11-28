@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
-import { classifyEvent, isJarvisBlock, MAX_LINKS_PER_EVENT, parseMarkers } from "./classify.ts";
+import { classifyEvent, declaredRelation, isJarvisBlock, MAX_LINKS_PER_EVENT, parseMarkers } from "./classify.ts";
 import type { ConsentRecord } from "./consent.ts";
 import { type CalendarRead, CalendarReadError } from "./gws-reader.ts";
 import { accountLabel, actionKey, identityKey, keyed } from "./keys.ts";
@@ -280,6 +280,7 @@ export async function importCalendars(options: ImportOptions): Promise<ImportRes
 				organizerSelf,
 				jarvisBlock: organizerSelf && isJarvisBlock(title, description),
 				relation: classifyEvent(title, description, organizerSelf),
+				declared: declaredRelation(title, description, organizerSelf),
 				incomplete: markers.length > MAX_LINKS_PER_EVENT || candidates.length > MAX_LINKS_PER_EVENT,
 				markers: markers.slice(0, MAX_LINKS_PER_EVENT),
 				candidates: candidates.slice(0, MAX_LINKS_PER_EVENT).map((actionId) => actionKey(salt, actionId)),

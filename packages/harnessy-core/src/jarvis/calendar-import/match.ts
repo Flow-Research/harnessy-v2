@@ -100,9 +100,16 @@ export interface KeyedDecision extends Omit<LinkDecision, "actionId"> {
 export const keyDecisions = (salt: Buffer, decisions: readonly LinkDecision[]): KeyedDecision[] =>
 	decisions.map(({ actionId, ...rest }) => ({ ...rest, action: actionKey(salt, actionId) }));
 
+export type ExplicitRelation = "preparation" | "agenda";
 export interface LinkResolution {
 	readonly state: Exclude<EvidenceState, "unavailable">;
-	readonly relation?: "preparation" | "agenda";
+	readonly relation?: ExplicitRelation;
+	/**
+	 * Relations named explicitly for this link on this copy: by a marker label,
+	 * an accepted decision or a `Jarvis-Relation` declaration. Free text is not
+	 * explicit. The provider combines these across every copy of the occurrence.
+	 */
+	readonly declared?: readonly ExplicitRelation[];
 }
 
 /** Decide the link between one stored event and one action, from opaque data only. */
@@ -143,17 +150,20 @@ export function resolveLink(
 	const accepted = relevant.filter((decision) => decision.decision === "accept");
 	const rejected = relevant.some((decision) => decision.decision === "reject");
 	if (rejected && (explicit.length > 0 || accepted.length > 0)) return { state: "conflict" };
-	const named = new Set(
-		[...explicit.map((marker) => marker.relation), ...accepted.map((decision) => decision.relation)].filter(
-			(relation) => relation !== undefined,
-		),
-	);
-	if (named.size > 1) return { state: "conflict" };
+	const linked = explicit.length > 0 || accepted.length > 0;
 	// Julian declared both relations on the event itself: the link cannot be scored.
-	if ((explicit.length > 0 || accepted.length > 0) && event.relation === "conflict") return { state: "conflict" };
-	if (explicit.length > 0 || accepted.length > 0) {
+	if (linked && event.declared === "conflict") return { state: "conflict" };
+	const named = new Set<ExplicitRelation>(
+		[
+			...explicit.map((marker) => marker.relation),
+			...accepted.map((decision) => decision.relation),
+			event.declared === "preparation" || event.declared === "agenda" ? event.declared : undefined,
+		].filter((relation) => relation !== undefined),
+	);
+	if (named.size > 1) return { state: "conflict", declared: [...named] };
+	if (linked) {
 		const relation = [...named][0] ?? (event.relation === "preparation" ? "preparation" : "agenda");
-		return { state: "verified", relation };
+		return { state: "verified", relation, declared: [...named] };
 	}
 	if (rejected) return { state: "checked_no_match" };
 	const sharedMarked = event.markers.some(

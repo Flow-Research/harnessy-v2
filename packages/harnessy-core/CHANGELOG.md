@@ -78,7 +78,11 @@
   and ", but" or "and" before a new subject starts a new clause. A
   `Jarvis-Relation: preparation|agenda` marker on an event Julian organised
   overrides the free text; contradictory values are a conflict worth 0, and
-  that conflict holds for every copy of the meeting occurrence. Event, series and copy keys come from the verified identity, so a
+  that conflict holds for every copy of the meeting occurrence. The provider
+  gathers all explicit relation evidence (markers, `Jarvis-Relation`
+  declarations and accepted decisions) from every copy of an occurrence before
+  it chooses a signal: both relations give a conflict worth 0, and matching
+  evidence gives one signal, whatever the copy or account order. Event, series and copy keys come from the verified identity, so a
   decision survives a change of folder. A task marker shared by several actions
   gives only candidates until an action marker or an accepted decision picks one. Action descriptors
   come from the owner-only `actions.json` in the state folder, for manual and
