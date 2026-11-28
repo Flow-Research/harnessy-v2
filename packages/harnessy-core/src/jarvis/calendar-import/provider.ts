@@ -50,10 +50,22 @@ export function calendarEvidence(options: CalendarProviderOptions, actionId: str
 	const byGroup = new Map<string, CalendarSignal>();
 	let candidate = false;
 	let conflict = false;
-	for (const event of store.events) {
-		const link = resolveLink(event, subject, decisions);
+	const links = store.events.map((event) => ({ event, link: resolveLink(event, subject, decisions) }));
+	// A conflict belongs to the meeting occurrence, not to one copy of it. An
+	// accepted link on another copy says which action the meeting concerns, not
+	// whether it needs preparation, so no copy of that occurrence gives a signal.
+	const conflicted = new Set(
+		links
+			.filter(({ event, link }) => link.state === "conflict" || event.relation === "conflict")
+			.map(({ event }) => event.copyGroup),
+	);
+	for (const { event, link } of links) {
 		if (link.state === "candidate") candidate = true;
 		if (link.state === "conflict") conflict = true;
+		if (link.state === "verified" && conflicted.has(event.copyGroup)) {
+			conflict = true;
+			continue;
+		}
 		if (link.state !== "verified" || !isEligible(event, at) || !link.relation) continue;
 		const signal = { start: event.start, relation: link.relation };
 		const held = byGroup.get(event.copyGroup);

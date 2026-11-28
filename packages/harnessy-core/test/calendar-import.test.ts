@@ -867,6 +867,47 @@ describe("local classification", () => {
 		expect(evidenceFor(store, "tau").state).toBe(state);
 		expect(points(await providerFor(store).calendar("tau", at))).toBe(expected);
 	});
+	// Review round 8: a relation conflict belongs to the meeting occurrence.
+	it.each([
+		["organizer account first", ["organizer", "attendee"]],
+		["attendee account first", ["attendee", "organizer"]],
+	])("keeps a relation conflict across meeting copies (%s)", async (_label, order) => {
+		const ATTENDEE = "attendee@example.test";
+		const organizerCopy = event("shared", 1, {
+			summary: "Weekly call",
+			description: "Jarvis-Relation: preparation\nJarvis-Relation: agenda\nJarvis-Action: upsilon",
+		});
+		const attendeeCopy = event("shared", 1, {
+			summary: "Weekly call",
+			organizer: { self: false },
+			attendees: [{ self: true, responseStatus: "accepted" }],
+		});
+		const separate = event("separate", 5, {
+			summary: "Weekly call",
+			description: "Please prepare the deck.\nJarvis-Action: upsilon",
+		});
+		const { store } = await importCalendars({
+			accounts: order.map(account),
+			consent: consentFor({ organizer: OWNER, attendee: ATTENDEE }),
+			readerFor: (slug) =>
+				slug === "organizer" ? fakeReader(OWNER, [organizerCopy, separate]) : fakeReader(ATTENDEE, [attendeeCopy]),
+			salt,
+			now: at,
+		});
+		const copies = store.events.filter((stored) => stored.start === iso(1));
+		expect(copies).toHaveLength(2);
+		expect(new Set(copies.map((stored) => stored.copyGroup)).size).toBe(1);
+		const attendeeStored = copies.find((stored) => !stored.organizerSelf);
+		// The accepted link names the action but does not resolve the relation conflict.
+		const decisions = [accept("upsilon", attendeeStored?.key ?? "")];
+		const signals = await providerFor(store, decisions).calendar("upsilon", at);
+		expect(signals).toEqual([{ start: iso(5), relation: "preparation" }]);
+		expect(points(signals)).toBe(450);
+		// Without the separate meeting, the occurrence gives no signal and reports a conflict.
+		const only = { ...store, events: store.events.filter((stored) => stored.start === iso(1)) };
+		expect(evidenceFor(only, "upsilon", decisions).state).toBe("conflict");
+		expect(points(await providerFor(only, decisions).calendar("upsilon", at))).toBe(0);
+	});
 	it("ignores a Jarvis-Relation marker in someone else's invite", async () => {
 		const { store } = await importOne([
 			event("outside", 1, {

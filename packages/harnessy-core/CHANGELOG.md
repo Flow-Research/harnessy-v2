@@ -77,7 +77,8 @@
   people cancels nothing. A named person other than Julian is not Julian,
   and ", but" or "and" before a new subject starts a new clause. A
   `Jarvis-Relation: preparation|agenda` marker on an event Julian organised
-  overrides the free text; contradictory values are a conflict worth 0. Event, series and copy keys come from the verified identity, so a
+  overrides the free text; contradictory values are a conflict worth 0, and
+  that conflict holds for every copy of the meeting occurrence. Event, series and copy keys come from the verified identity, so a
   decision survives a change of folder. A task marker shared by several actions
   gives only candidates until an action marker or an accepted decision picks one. Action descriptors
   come from the owner-only `actions.json` in the state folder, for manual and
