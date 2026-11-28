@@ -12,7 +12,7 @@
  * Within one process, a second connection to the same file is also refused, so
  * a paused holder in the same process keeps the lock.
  */
-import { closeSync, constants, mkdirSync, openSync } from "node:fs";
+import { closeSync, constants, lstatSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -30,7 +30,16 @@ const isBusy = (error: unknown): boolean => /\b(?:busy|locked)\b/iu.test(String(
  */
 export const tryKernelLock = (lockPath: string, waitMs = 0): ReleaseLock | null => {
 	mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-	closeSync(openSync(lockPath, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600));
+	// Create the lock file only when it is missing. Never open and close an
+	// existing one: closing any descriptor of a file drops this process's POSIX
+	// locks on it, including a lock SQLite holds for another call here.
+	const created = Result.try(() =>
+		closeSync(
+			openSync(lockPath, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600),
+		),
+	);
+	if (Result.isFailure(created) && (created.failure as NodeJS.ErrnoException).code !== "EEXIST") throw created.failure;
+	if (!lstatSync(lockPath).isFile()) throw new Error("lock file is not a regular file");
 	const database = new DatabaseSync(lockPath, { allowExtension: false });
 	const taken = Result.try(() => {
 		database.exec(`PRAGMA busy_timeout=${Math.max(0, Math.trunc(waitMs))}`);

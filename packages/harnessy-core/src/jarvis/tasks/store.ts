@@ -11,6 +11,7 @@ import {
 	closeSync,
 	constants,
 	fstatSync,
+	lstatSync,
 	mkdirSync,
 	openSync,
 	readFileSync,
@@ -914,7 +915,21 @@ export class TasksState {
 		const lockPath = `${this.file}.lock`;
 		const prepared = Result.try(() => {
 			mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
-			closeSync(openSync(lockPath, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600));
+			// Create the lock file only when it is missing. Never open and close an
+			// existing one here: closing any descriptor of a file drops this
+			// process's POSIX locks on it, including the lock SQLite holds.
+			const created = Result.try(() =>
+				closeSync(
+					openSync(
+						lockPath,
+						constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+						0o600,
+					),
+				),
+			);
+			if (Result.isFailure(created) && (created.failure as NodeJS.ErrnoException).code !== "EEXIST")
+				throw created.failure;
+			if (!lstatSync(lockPath).isFile()) throw new Error("lock file is not a regular file");
 			return new DatabaseSync(lockPath, { allowExtension: false });
 		});
 		if (Result.isFailure(prepared)) throw new TaskRefused("unwritable");

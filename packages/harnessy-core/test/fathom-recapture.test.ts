@@ -850,7 +850,7 @@ describe("Fathom poll follow-up capture and recapture", () => {
 		}
 	});
 
-	it("refuses to sync the local store under another spelling or a link, with zero requests (R3 finding 2)", async () => {
+	it("refuses to sync the local store under another spelling or a symbolic link, with zero requests (R3 finding 2)", async () => {
 		const env = setup();
 		const server = fakeTaskServer(env.root);
 		await run(env, threeSources(), { sync: server });
@@ -859,10 +859,8 @@ describe("Fathom poll follow-up capture and recapture", () => {
 		const caseInsensitive = existsSync(upper);
 		const alias = join(env.root, "alias.json");
 		symlinkSync(env.localFile, alias);
-		const hard = join(env.root, "hard.json");
-		linkSync(env.localFile, hard);
 		const requests = server.requests.length;
-		for (const spelling of [upper, alias, hard]) {
+		for (const spelling of [upper, alias]) {
 			expect(isLocalMeetingStore(spelling), spelling).toBe(true);
 			await expect(
 				syncTasks({ tasksFile: spelling, config: env.syncConfig, transport: server.transport }),
@@ -1032,5 +1030,150 @@ describe("Fathom poll follow-up capture and recapture", () => {
 		const completedFirst = setup();
 		await run(completedFirst, [meeting(94, { default_summary: step, action_items: done })]);
 		expect(open(completedFirst)).toEqual([]);
+	});
+
+	it("moves one local item to one official item and ingests the other, in both orders (R4 finding 2)", async () => {
+		const step = nextSteps(["  - **Ada:** Draft the pilot budget."]);
+		const may = { description: "Draft the pilot budget for May", assignee: { name: "Ada" }, completed: false };
+		const june = { description: "Draft the pilot budget for June", assignee: { name: "Ada" }, completed: false };
+		for (const order of [
+			[may, june],
+			[june, may],
+		]) {
+			const env = setup();
+			const server = fakeTaskServer(env.root);
+			await run(env, [meeting(95, { default_summary: step })], { sync: server });
+			const official = meeting(95, { default_summary: step, action_items: order });
+			const second = await run(env, [official], { sync: server });
+			const label = order[0]!.description;
+			expect(second.followups, label).toMatchObject({ failed: 0, created: 2, replaced: 1 });
+			const want = [june.description, may.description];
+			expect(titles(env.tasksFile).sort(), label).toEqual(want);
+			expect(
+				server.store
+					.read()
+					.items.map((row) => row.title)
+					.sort(),
+				label,
+			).toEqual(want);
+			expect(
+				server.store
+					.read()
+					.items.map((row) => row.id)
+					.sort(),
+				label,
+			).toEqual(
+				new TasksState(env.tasksFile)
+					.read()
+					.items.map((row) => row.id)
+					.sort(),
+			);
+			expect(titles(env.localFile), label).toEqual([]);
+			const third = await run(env, [official], { sync: server });
+			expect(third.followups, label).toMatchObject({ captured: 0, unchanged: 1 });
+		}
+	});
+
+	it("closes only the completed occurrence of a repeated action item (R4 finding 3)", async () => {
+		const env = setup();
+		const server = fakeTaskServer(env.root);
+		const form = (completed: boolean) => ({ description: "Send the form", assignee: { name: "Ada" }, completed });
+		await run(env, [meeting(96, { action_items: [form(false), form(false)] })], { sync: server });
+		const ids = new TasksState(env.tasksFile).read().items.map((row) => row.id);
+		expect(ids).toHaveLength(2);
+		const second = await run(env, [meeting(96, { action_items: [form(false), form(true)] })], { sync: server });
+		expect(second.followups).toMatchObject({ failed: 0 });
+		const status = (rows: ReadonlyArray<{ id: string; status: string }>) =>
+			ids.map((id) => rows.find((row) => row.id === id)?.status);
+		expect(status(new TasksState(env.tasksFile).read().items)).toEqual(["todo", "done"]);
+		expect(status(server.store.read().items)).toEqual(["todo", "done"]);
+	});
+
+	it("moves local items when only the syncExtracted flag changes (R4 finding 4)", async () => {
+		const env = setup();
+		const server = fakeTaskServer(env.root);
+		const payload = meeting(97, { default_summary: nextSteps(["  - **Ada:** Book the launch venue."]) });
+		await run(env, [payload], { sync: server });
+		const local = new TasksState(env.localFile);
+		const item = local.read().items[0]!;
+		local.resolve(item.id, "booked");
+		const second = await run(env, [payload], { sync: server, syncExtracted: true });
+		expect(second.followups).toMatchObject({ failed: 0, captured: 1, replaced: 1 });
+		expect(second.followups!.outcomes[0]!.reason).toBe("sync");
+		const rows = (file: string) => new TasksState(file).read().items.map((row) => [row.id, row.status]);
+		expect(rows(env.tasksFile)).toEqual([[item.id, "done"]]);
+		expect(server.store.read().items.map((row) => [row.id, row.status])).toEqual([[item.id, "done"]]);
+		expect(titles(env.localFile)).toEqual([]);
+		const third = await run(env, [payload], { sync: server, syncExtracted: true });
+		expect(third.followups).toMatchObject({ captured: 0, unchanged: 1 });
+	});
+
+	it("starts no request when the credential arrives after the deadline (R4 finding 5)", async () => {
+		const env = setup();
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		let fetches = 0;
+		try {
+			const result = await runConfiguredFathomPoll({
+				config: env.config,
+				paths: env.paths,
+				inboxRoot: env.inboxRoot,
+				stateRoot: env.stateRoot,
+				sourceRoot: env.sourceRoot,
+				createdAfter: "2026-11-25T00:00:00.000Z",
+				now: NOW,
+				pageTimeoutMs: 50,
+				followups: { tasksFile: env.tasksFile, clock: () => NOW },
+				readApiKey: () => new Promise((resolve) => setTimeout(() => resolve("synthetic"), 200)),
+				// A fetch that rejects on an aborted signal, as the platform fetch does.
+				fetch: async (_input, init) => {
+					fetches += 1;
+					if (init?.signal?.aborted) throw new DOMException("aborted", "AbortError");
+					return new Response(JSON.stringify({ items: [], next_cursor: null }));
+				},
+			});
+			expect(result.results[0]!.failure).toMatchObject({ code: "provider", retryable: true });
+			await new Promise((resolve) => setTimeout(resolve, 400));
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+		expect(fetches).toBe(0);
+		expect(unhandled).toEqual([]);
+	});
+
+	it("refuses a hard-linked task file in the same or another folder, with zero requests (R4 finding 6)", async () => {
+		const env = setup();
+		const server = fakeTaskServer(env.root);
+		await run(env, threeSources(), { sync: server });
+		const canonical = new TasksState(env.localFile);
+		const before = canonical.read();
+		const id = before.items[0]!.id;
+		const elsewhere = join(env.root, "elsewhere");
+		mkdirSync(elsewhere);
+		const links = [join(env.root, "hard.json"), join(elsewhere, "tasks.json")];
+		for (const link of links) linkSync(env.localFile, link);
+		const requests = server.requests.length;
+		for (const link of links) {
+			const resolve = () =>
+				applyMutation({
+					tasksFile: link,
+					config: env.syncConfig,
+					transport: server.transport,
+					mutation: { op: "resolve", id, note: null },
+					applyLocal: (state) => state.resolve(id, null),
+				});
+			await expect(resolve(), link).rejects.toThrow("linked_task_file");
+			// A second command through the same name is refused too.
+			await expect(
+				syncTasks({ tasksFile: link, config: env.syncConfig, transport: server.transport }),
+				link,
+			).rejects.toThrow("linked_task_file");
+			await expect(resolve(), link).rejects.toThrow("linked_task_file");
+		}
+		expect(server.requests.length).toBe(requests);
+		expect(canonical.read()).toEqual(before);
+		expect(canonical.read().items.find((row) => row.id === id)?.status).toBe("todo");
+		for (const link of links) expect(statSync(link).ino).toBe(statSync(env.localFile).ino);
 	});
 });

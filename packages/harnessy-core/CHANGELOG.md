@@ -35,8 +35,9 @@
   on this machine in `tasks.meeting-local.json` beside the task store: they
   are never queued for the task VPS. `syncTasks` refuses that file
   (`local_meeting_store`), and `applyMutation` changes it only locally. Both
-  recognise it by name without case, by real path and by file identity, so
-  another spelling or a link is refused too.
+  recognise it by name without case and by real path. Sync, mutation and
+  capture refuse a task file with more than one hard link
+  (`linked_task_file`).
   `harnessy jarvis tasks followup list --local-meetings` and
   `followup resolve --local-meetings` read and close these items without a
   request. `--sync-extracted` (off by default) sends them like action items.
@@ -45,7 +46,10 @@
   `--sync-extracted` switched on later, a local item moves with its id. A
   move works from what it reads, so a stopped move is finished by the next
   poll, and the local item is removed only after the shared copy is read
-  back. A completed Fathom action item closes a matching open follow-up.
+  back. Each local item moves to one action item at most. A completed Fathom
+  action item closes the item with its own id, or one unambiguous matching
+  summary or transcript item. Switching `--sync-extracted` on moves the local
+  items of a note even when the note did not change.
   Extracted item ids include the owner, so a step reassigned from Ada to
   Sam is a new item; two different full names never match. Action
   items are queued before the local write, so a stop between the two writes
@@ -61,7 +65,10 @@
   `BEGIN EXCLUSIVE` locks, as in the task store: the operating system
   releases them when the holder exits, also after a crash. One Fathom page,
   response body included, is limited to 120 seconds; at the limit the page
-  fails as retryable, writes nothing, and releases the lock, and keeps the stored
+  fails as retryable, writes nothing, and releases the lock; no request
+  starts after the limit. A lock file is created only when it is missing and
+  is never opened outside SQLite, so a second call in the holding process
+  cannot drop the lock (also for the task store lock), and keeps the stored
   transcript, summary and highlights when a later listing leaves them out.
   The provider window is 72 hours or the recapture window, when longer. A
   meeting whose title changes keeps its first note. Per-note state, with

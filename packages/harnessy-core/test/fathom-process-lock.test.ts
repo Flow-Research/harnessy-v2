@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { updateMeetingCaptureState } from "../src/jarvis/fathom/capture-state.ts";
 import { FathomFileStore, fathomAccountKey } from "../src/jarvis/fathom/file-store.ts";
 import { tryKernelLock } from "../src/jarvis/fathom/process-lock.ts";
+import { TasksState } from "../src/jarvis/tasks/store.ts";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -44,7 +45,42 @@ ${how === "exit" ? "process.exit(0);" : 'process.kill(process.pid, "SIGKILL");'}
 	else expect(result.signal, result.stderr).toBe("SIGKILL");
 };
 
+const storeModule = pathToFileURL(join(import.meta.dirname, "..", "src", "jarvis", "tasks", "store.ts")).href;
+/** Ask a separate process whether it can take the lock now: "held" or "busy". */
+const otherProcess = (code: string): string =>
+	spawnSync(process.execPath, childArgs(code), { encoding: "utf8", timeout: 20_000 }).stdout.trim();
+const otherKernelLock = (lockPath: string) =>
+	otherProcess(`const release = tryKernelLock(${JSON.stringify(lockPath)});
+process.stdout.write(release === null ? "busy" : "held");`);
+const otherTaskLock = (tasksFile: string) =>
+	otherProcess(`const { TasksState } = await import(${JSON.stringify(storeModule)});
+try { new TasksState(${JSON.stringify(tasksFile)}, undefined, 0).runExclusive(() => undefined); process.stdout.write("held"); }
+catch (error) { process.stdout.write(String(error?.code ?? error)); }`);
+
 describe("kernel lock", () => {
+	it("keeps a held lock from another process after a second call in the holder's process (R4 finding 1)", () => {
+		const lock = join(scratch(), "poll.lock.sqlite");
+		const release = tryKernelLock(lock);
+		expect(release).not.toBeNull();
+		expect(otherKernelLock(lock)).toBe("busy");
+		// A second call in the same process is refused, and must not drop A's kernel lock.
+		expect(tryKernelLock(lock)).toBeNull();
+		expect(otherKernelLock(lock)).toBe("busy");
+		release!();
+		expect(otherKernelLock(lock)).toBe("held");
+	});
+
+	it("keeps the task store lock from another process after a second store call in the holder's process (R4 finding 1)", () => {
+		const tasksFile = join(scratch(), "tasks.json");
+		const holder = new TasksState(tasksFile, undefined, 0);
+		holder.runExclusive(() => {
+			expect(otherTaskLock(tasksFile)).toBe("tasks_busy");
+			expect(() => new TasksState(tasksFile, undefined, 0).runExclusive(() => undefined)).toThrow("tasks_busy");
+			expect(otherTaskLock(tasksFile)).toBe("tasks_busy");
+		});
+		expect(otherTaskLock(tasksFile)).toBe("held");
+	});
+
 	it("refuses a second holder in the same process however long the first holds it", () => {
 		const lock = join(scratch(), "poll.lock.sqlite");
 		const release = tryKernelLock(lock);

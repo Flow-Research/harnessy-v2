@@ -16,6 +16,8 @@ export const FATHOM_PAGE_TIMEOUT_MS = 120_000;
 /** `work`, or a rejection as soon as `signal` aborts (also when `work` ignores the signal). */
 const untilAborted = <A>(work: Promise<A>, signal: AbortSignal | undefined): Promise<A> => {
 	if (signal === undefined) return work;
+	// Observe `work` in every case, so a rejection after the deadline is never unhandled.
+	work.catch(() => undefined);
 	if (signal.aborted) return Promise.reject(new FathomProviderError("Fathom request timed out", { retryable: true }));
 	return new Promise<A>((resolve, reject) => {
 		const onAbort = () => reject(new FathomProviderError("Fathom request timed out", { retryable: true }));
@@ -377,6 +379,8 @@ export const createFathomHttpProvider = (options: {
 				throw new FathomProviderError("credential account mismatch", { retryable: false });
 			const apiKey = await options.credentials.readApiKey();
 			if (apiKey.trim().length === 0) throw new FathomProviderError("Fathom API key is empty", { retryable: false });
+			// The page may have ended while the key was read: start no request after the deadline.
+			if (signal?.aborted === true) throw new FathomProviderError("Fathom request timed out", { retryable: true });
 			const url = new URL("meetings", baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`);
 			url.searchParams.set("limit", String(boundedLimit(limit)));
 			url.searchParams.set("include_transcript", "true");
