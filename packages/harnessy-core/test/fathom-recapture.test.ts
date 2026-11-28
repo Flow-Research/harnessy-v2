@@ -1307,4 +1307,102 @@ describe("Fathom poll follow-up capture and recapture", () => {
 			["Sam", "b".repeat(64)],
 		]);
 	});
+
+	it("never gives a closed June item's status to May, in every arrival pattern (R6 finding 1)", async () => {
+		const step = nextSteps(["  - **Ada:** Draft the pilot budget for June."]);
+		const action = (month: string, completed = false) => ({
+			description: `Draft the pilot budget for ${month}`,
+			assignee: { name: "Ada" },
+			completed,
+		});
+		const statuses = (items: ReadonlyArray<{ title: string; status: string }>) =>
+			Object.fromEntries(items.map((row) => [row.title.slice(-4), row.status]));
+		const patterns: ReadonlyArray<{
+			readonly label: string;
+			readonly polls: ReadonlyArray<ReturnType<typeof action>[]>;
+		}> = [
+			{ label: "May, then May and June", polls: [[action("May")], [action("May"), action("June")]] },
+			{ label: "June, then May and June", polls: [[action("June")], [action("May"), action("June")]] },
+			{ label: "completed June and open May", polls: [[action("June", true), action("May")]] },
+			{ label: "open May and completed June", polls: [[action("May"), action("June", true)]] },
+		];
+		for (const { label, polls } of patterns) {
+			const env = setup();
+			const server = fakeTaskServer(env.root);
+			await run(env, [meeting(102, { default_summary: step })], { sync: server });
+			const local = new TasksState(env.localFile);
+			local.resolve(local.read().items[0]!.id, "drafted");
+			for (const items of polls) {
+				const result = await run(env, [meeting(102, { default_summary: step, action_items: items })], {
+					sync: server,
+				});
+				expect(result.followups, label).toMatchObject({ failed: 0 });
+			}
+			const completedJune = label.includes("completed");
+			// June stays done (moved to the shared store, or kept local when it was completed in Fathom); May stays open.
+			const want = completedJune ? { " May": "todo" } : { " May": "todo", June: "done" };
+			expect(statuses(new TasksState(env.tasksFile).read().items), label).toEqual(want);
+			expect(statuses(server.store.read().items), label).toEqual(want);
+			expect(statuses(new TasksState(env.localFile).read().items), label).toEqual(
+				completedJune ? { June: "done" } : {},
+			);
+		}
+	});
+
+	it("keeps a closed status with the same named owner, not an unassigned copy, in both orders (R6 finding 2)", async () => {
+		const step = nextSteps(["  - **Ada:** Send the form."]);
+		const ada = { description: "Send the form", assignee: { name: "Ada" }, completed: false };
+		const nobody = { description: "Send the form", completed: false };
+		for (const order of [
+			[ada, nobody],
+			[nobody, ada],
+		]) {
+			const env = setup();
+			const server = fakeTaskServer(env.root);
+			await run(env, [meeting(103, { default_summary: step })], { sync: server });
+			const local = new TasksState(env.localFile);
+			local.resolve(local.read().items[0]!.id, "sent");
+			const result = await run(env, [meeting(103, { default_summary: step, action_items: order })], {
+				sync: server,
+			});
+			const label = order[0] === ada ? "Ada first" : "unassigned first";
+			expect(result.followups, label).toMatchObject({ failed: 0, created: 2, replaced: 1 });
+			const byOwner = (items: ReadonlyArray<{ owner: string | null; status: string }>) =>
+				Object.fromEntries(items.map((row) => [row.owner ?? "nobody", row.status]));
+			expect(byOwner(new TasksState(env.tasksFile).read().items), label).toEqual({ Ada: "done", nobody: "todo" });
+			expect(byOwner(server.store.read().items), label).toEqual({ Ada: "done", nobody: "todo" });
+		}
+	});
+
+	it("lets one shared summary row stand for one official item only, in both storage modes (R6 finding 3)", async () => {
+		const step = nextSteps(["  - **Ada:** Draft the pilot budget."]);
+		const may = { description: "Draft the pilot budget for May", assignee: { name: "Ada" }, completed: false };
+		const june = { description: "Draft the pilot budget for June", assignee: { name: "Ada" }, completed: false };
+		for (const syncExtracted of [true, false]) {
+			const label = syncExtracted ? "summary in the shared store" : "summary in the local store";
+			const env = setup();
+			const server = fakeTaskServer(env.root);
+			await run(env, [meeting(104, { default_summary: step })], { sync: server, syncExtracted });
+			const official = meeting(104, { default_summary: step, action_items: [may, june] });
+			const second = await run(env, [official], { sync: server, syncExtracted });
+			expect(second.followups, label).toMatchObject({ failed: 0, created: 2, similar: 0, replaced: 1 });
+			const open = (items: ReadonlyArray<{ id: string; title: string; status: string }>) =>
+				items
+					.filter((row) => row.status === "todo")
+					.map((row) => row.title)
+					.sort();
+			const want = [june.description, may.description];
+			expect(open(new TasksState(env.tasksFile).read().items), label).toEqual(want);
+			expect(open(server.store.read().items), label).toEqual(want);
+			// The summary row is superseded: dropped on the server in shared mode, removed locally in local mode.
+			const generic = server.store.read().items.filter((row) => row.title === "Draft the pilot budget");
+			expect(
+				generic.map((row) => row.status),
+				label,
+			).toEqual(syncExtracted ? ["dropped"] : []);
+			expect(titles(env.localFile), label).toEqual([]);
+			const third = await run(env, [official], { sync: server, syncExtracted });
+			expect(third.followups, label).toMatchObject({ captured: 0, unchanged: 1 });
+		}
+	});
 });

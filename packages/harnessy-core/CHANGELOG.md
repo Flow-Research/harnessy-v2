@@ -49,7 +49,10 @@
   back. One allocation step gives each stored item to one action item at
   most: identity first, then the same owner and title, then an approximate
   match; a closed item that several action items match approximately stays
-  pending. A completed Fathom action item closes the item with its own id, or
+  pending. A status moves only with the same title and the same named owner,
+  or when the pair is the only choice both ways; titles that name different
+  months or numbers never match. A shared summary or transcript row counts
+  for one action item, which supersedes it (the row is dropped). A completed Fathom action item closes the item with its own id, or
   one unambiguous matching summary or transcript item. Action items keep
   their own ids and never count as restating each other, and the store
   ingest never merges a meeting item with its own id into another row by

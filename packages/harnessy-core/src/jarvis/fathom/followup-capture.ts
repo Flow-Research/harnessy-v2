@@ -156,51 +156,79 @@ const enqueueAll = (queuePath: string, mutations: ReadonlyArray<QueuedMutation>,
 };
 
 /**
- * Move one local item to the shared store as `target`. Each run works from what
- * it reads, so a run that stopped part way is finished by the next one:
- * 1. Under the local store's lock, read the local item again (a user may have
- *    closed it meanwhile; the CLI takes the same lock). If it is gone, stop.
+ * Move one item to the shared store as `target`: a local item, or a shared
+ * summary or transcript row that an official action item supersedes. Each run
+ * works from what it reads, so a run that stopped part way is finished by the
+ * next one:
+ * 1. Under the source store's lock, read the source item again (a user may have
+ *    closed it meanwhile; the CLI takes the same lock).
  * 2. Queue, in one write, what the shared store still lacks: the ingest of
- *    `target` and, for a closed local item, its close (`done` or `dropped`).
+ *    `target`, for a closed source its close (`done` or `dropped`), and for an
+ *    open shared source its drop (the official item takes its place).
  * 3. Write the same to the shared store.
- * 4. Read the shared item back. Remove the local item only when the shared
- *    item exists and has the local item's closed status.
+ * 4. Read the shared item back. Remove a local source only when the shared
+ *    item exists and has the source's closed status.
  * Returns the number of queued mutations.
  */
 const moveToShared = (input: {
-	readonly local: TasksState;
+	readonly from: TasksState;
 	readonly shared: TasksState;
-	readonly localId: string;
+	readonly sourceId: string;
 	readonly batch: MeetingFollowupBatch;
 	readonly target: MeetingFollowupItem;
 	readonly queuePath: string | null;
 	readonly date: string;
 }): number =>
-	input.local.runExclusive(() => {
-		if (!isLocalMeetingStore(input.local.file)) throw new TaskRefused("not_local_meeting_store");
-		// A local item that is gone (moved by another run) leaves nothing to close,
+	input.from.runExclusive(() => {
+		const fromLocal = input.from !== input.shared;
+		if (fromLocal && !isLocalMeetingStore(input.from.file)) throw new TaskRefused("not_local_meeting_store");
+		// A source that is gone (moved by another run) leaves nothing to close,
 		// but the official item must still exist in the shared store.
-		const source = input.local.read().items.find((item) => item.id === input.localId);
+		const source = input.from.read().items.find((item) => item.id === input.sourceId);
 		const before = input.shared.read().items.find((item) => item.id === input.target.id);
 		const closing = source !== undefined && CLOSED.has(source.status) && before?.status !== source.status;
+		const superseding = !fromLocal && source !== undefined && !CLOSED.has(source.status);
 		const pending: QueuedMutation[] = [];
 		if (before === undefined) pending.push({ op: "ingestMeeting", batch: { ...input.batch, items: [input.target] } });
 		if (closing) pending.push(closeMutation(input.target.id, source.status, input.date));
+		if (superseding)
+			pending.push({ op: "outcome", id: input.sourceId, outcome: "dropped", owner: null, date: input.date });
 		if (input.queuePath !== null) enqueueAll(input.queuePath, pending, input.shared);
 		if (before === undefined) applyMeetingFollowupBatch(input.shared, { ...input.batch, items: [input.target] });
 		if (closing) applyClose(input.shared, input.target.id, source.status, input.date);
+		if (superseding) input.shared.applyOutcome(input.sourceId, "dropped", { owner: null, date: input.date });
 		const after = input.shared.read().items.find((item) => item.id === input.target.id);
 		if (after === undefined || (source !== undefined && CLOSED.has(source.status) && after.status !== source.status))
 			throw new TaskRefused("move_unverified");
-		if (source === undefined) return input.queuePath === null ? 0 : pending.length;
-		const store = input.local.read();
-		input.local.installSnapshot({
+		const count = input.queuePath === null ? 0 : pending.length;
+		if (source === undefined || !fromLocal) return count;
+		const store = input.from.read();
+		input.from.installSnapshot({
 			...store,
 			revision: store.revision + 1,
-			items: store.items.filter((item) => item.id !== input.localId),
+			items: store.items.filter((item) => item.id !== input.sourceId),
 		});
-		return input.queuePath === null ? 0 : pending.length;
+		return count;
 	});
+
+const MONTH =
+	/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)(?:uary|ruary|ch|il|e|y|ust|t|tember|ober|ember)?\b/gu;
+const NUMBER = /\b\d+(?:[.,]\d+)?\b/gu;
+/** True when both titles name months, or both name numbers, and they differ: "for May" never matches "for June". */
+const explicitConflict = (a: string, b: string): boolean =>
+	[MONTH, NUMBER].some((pattern) => {
+		const left = new Set([...a.toLowerCase().matchAll(pattern)].map((match) => match[1] ?? match[0]));
+		const right = new Set([...b.toLowerCase().matchAll(pattern)].map((match) => match[1] ?? match[0]));
+		return (
+			left.size > 0 && right.size > 0 && (left.size !== right.size || [...left].some((word) => !right.has(word)))
+		);
+	});
+
+/** Both owners are named and the same name (case and spacing aside). */
+const sameKnownOwner = (a: string | null, b: string | null): boolean =>
+	a !== null &&
+	b !== null &&
+	a.trim().replace(/\s+/gu, " ").toLowerCase() === b.trim().replace(/\s+/gu, " ").toLowerCase();
 
 /**
  * The batch items the note's completed action items would be if they were open.
@@ -278,7 +306,8 @@ export const captureFathomFollowups = (
 				items.find((other) => other.id === item.id || other.fingerprint === item.fingerprint);
 			const ofNote = (item: StoredTask) =>
 				(item.source.kind === "meeting" && item.source.path === note.path) || priorIds.has(item.id);
-			const restates = (title: string, owner: string | null) => (other: StoredTask) =>
+			const matches = (title: string, owner: string | null) => (other: StoredTask) =>
+				!explicitConflict(title, other.title) &&
 				sameCommitment({ text: title, owner }, { text: other.title, owner: other.owner }, similarity, threshold);
 			const sharedOfNote = sharedStored.filter(ofNote);
 			const localOfNote = localStored.filter(ofNote);
@@ -292,16 +321,16 @@ export const captureFathomFollowups = (
 				...completed.map((item) => item.id),
 				...(prior?.items ?? []).filter((item) => item.source === "action_items").map((item) => item.id),
 			]);
-			const comparable = (index: number) =>
-				official(index) ? sharedOfNote.filter((item) => !officialIds.has(item.id)) : sharedOfNote;
 			const openIds = new Set(batch.items.map((item) => item.id));
 			const extracted = new Set(
 				(prior?.items ?? []).filter((item) => item.source !== "action_items").map((item) => item.id),
 			);
+			// Summary or transcript rows already in the shared store (`syncExtracted`).
+			const sharedExtracted = sharedOfNote.filter((item) => !officialIds.has(item.id));
 			// One allocation step. Claimants are the shared batch items (each may take a
-			// local item to move) and the completed action items (each may take an open
-			// item to close). Each stored item goes to one claimant at most. Identity
-			// matches go first, then exact owner-and-title matches, then approximate ones.
+			// local item to move, and an official item may take a shared summary or
+			// transcript row to supersede) and the completed action items (each may take
+			// an item to close). Each stored item goes to one claimant at most.
 			type Claimant =
 				| { readonly kind: "move"; readonly index: number; readonly item: MeetingFollowupItem }
 				| { readonly kind: "close"; readonly item: MeetingFollowupItem };
@@ -313,12 +342,11 @@ export const captureFathomFollowups = (
 			];
 			const pool = (claimant: Claimant): ReadonlyArray<StoredTask> =>
 				claimant.kind === "move"
-					? localOfNote
+					? official(claimant.index)
+						? [...localOfNote, ...sharedExtracted]
+						: localOfNote
 					: [...sharedOfNote, ...localOfNote].filter(
-							(item) =>
-								!CLOSED.has(item.status) &&
-								!openIds.has(item.id) &&
-								(extracted.has(item.id) || localOfNote.includes(item)),
+							(item) => !openIds.has(item.id) && (extracted.has(item.id) || localOfNote.includes(item)),
 						);
 			const assigned = new Map<Claimant, StoredTask>();
 			const taken = new Set<string>();
@@ -327,14 +355,13 @@ export const captureFathomFollowups = (
 				taken.add(item.id);
 			};
 			const free = (claimant: Claimant) => (item: StoredTask) => !assigned.has(claimant) && !taken.has(item.id);
-			// 1. Identity: the same id or fingerprint (a move under `syncExtracted`, or the completed occurrence itself).
+			// 1. Identity: the same id or fingerprint (a move under `syncExtracted`, or the
+			// completed occurrence itself, also when its row is closed already).
 			for (const claimant of claimants) {
 				const sources =
 					claimant.kind === "move"
 						? localStored
-						: [...sharedOfNote, ...localOfNote].filter(
-								(item) => !CLOSED.has(item.status) && !openIds.has(item.id),
-							);
+						: [...sharedOfNote, ...localOfNote].filter((item) => !openIds.has(item.id));
 				const own = sources.find(
 					(item) =>
 						free(claimant)(item) &&
@@ -342,38 +369,51 @@ export const captureFathomFollowups = (
 				);
 				if (own !== undefined) give(claimant, own);
 			}
-			// A new official item that restates a comparable shared item is "similar", and takes no local item.
+			// A new summary or transcript item that restates a shared item is "similar", and takes no local item.
 			const similarShared = (claimant: Claimant) =>
 				claimant.kind === "move" &&
+				!official(claimant.index) &&
 				inStore(sharedStored, claimant.item) === undefined &&
-				comparable(claimant.index).some(restates(claimant.item.title, claimant.item.owner));
-			// 2. Exact: the same normalised title and a compatible owner.
-			const exact = (claimant: Claimant) => (item: StoredTask) =>
-				normaliseTaskText(item.title) === normaliseTaskText(claimant.item.title) &&
-				ownersCompatible(item.owner, claimant.item.owner);
-			for (const claimant of claimants) {
-				if (similarShared(claimant)) continue;
-				const hit = pool(claimant).find((item) => free(claimant)(item) && exact(claimant)(item));
-				if (hit !== undefined) give(claimant, hit);
-			}
-			// 3. Approximate. A close needs exactly one matching open item. A closed local
-			// item whose status several claimants could take stays where it is (pending).
-			const approximate = (claimant: Claimant) => (item: StoredTask) =>
-				free(claimant)(item) && restates(claimant.item.title, claimant.item.owner)(item);
-			const waiting = claimants.filter((claimant) => !assigned.has(claimant) && !similarShared(claimant));
-			for (const claimant of waiting) {
-				const hits = pool(claimant).filter(approximate(claimant));
-				if (claimant.kind === "close") {
-					if (hits.length === 1) give(claimant, hits[0]!);
-					continue;
+				sharedOfNote.some(matches(claimant.item.title, claimant.item.owner));
+			const sameTitle = (claimant: Claimant) => (item: StoredTask) =>
+				normaliseTaskText(item.title) === normaliseTaskText(claimant.item.title);
+			const tiers: ReadonlyArray<{
+				readonly safe: boolean;
+				readonly fits: (claimant: Claimant) => (item: StoredTask) => boolean;
+			}> = [
+				// 2. The same title and the same named owner: a sure match.
+				{
+					safe: true,
+					fits: (claimant) => (item) =>
+						sameTitle(claimant)(item) && sameKnownOwner(item.owner, claimant.item.owner),
+				},
+				// 3. The same title, and an owner that is missing or shortened.
+				{
+					safe: false,
+					fits: (claimant) => (item) =>
+						sameTitle(claimant)(item) && ownersCompatible(item.owner, claimant.item.owner),
+				},
+				// 4. Approximate wording, never across different months or numbers.
+				{ safe: false, fits: (claimant) => matches(claimant.item.title, claimant.item.owner) },
+			];
+			// A status transfer (a closed source, or a close) outside a sure match needs the
+			// pair to be the only choice both ways; otherwise the item stays pending.
+			const transfers = (claimant: Claimant, item: StoredTask) =>
+				claimant.kind === "close" || CLOSED.has(item.status);
+			for (const tier of tiers) {
+				const waiting = claimants.filter((claimant) => !assigned.has(claimant) && !similarShared(claimant));
+				const hits = (claimant: Claimant) =>
+					pool(claimant).filter((item) => free(claimant)(item) && tier.fits(claimant)(item));
+				const rivals = (item: StoredTask) =>
+					waiting.filter((other) => !assigned.has(other) && pool(other).includes(item) && tier.fits(other)(item));
+				for (const claimant of waiting) {
+					const found = hits(claimant);
+					const hit = found.find(
+						(item) =>
+							tier.safe || !transfers(claimant, item) || (found.length === 1 && rivals(item).length === 1),
+					);
+					if (hit !== undefined) give(claimant, hit);
 				}
-				const hit = hits.find(
-					(item) =>
-						!CLOSED.has(item.status) ||
-						waiting.filter((other) => other.kind === "move" && !assigned.has(other) && approximate(other)(item))
-							.length === 1,
-				);
-				if (hit !== undefined) give(claimant, hit);
 			}
 			const moves = batch.items.map((_item, index): StoredTask | undefined => {
 				const claimant = claimants.find((other) => other.kind === "move" && other.index === index);
@@ -385,12 +425,16 @@ export const captureFathomFollowups = (
 				if (inStore(destination, item) !== undefined) return "existing";
 				if (moves[index] !== undefined) return "created";
 				if (isLocal(index) && inStore(sharedStored, item) !== undefined) return "existing";
-				// A shared item compares with shared items only: a local item it restates went to some shared item or waits.
-				const compared = isLocal(index) ? [...sharedOfNote, ...localOfNote] : comparable(index);
-				return compared.some(restates(item.title, item.owner)) ? "similar" : "created";
+				// An official item keeps its own id: it is never "similar" to another item.
+				if (official(index) && !isLocal(index)) return "created";
+				const compared = isLocal(index) ? [...sharedOfNote, ...localOfNote] : sharedOfNote;
+				return compared.some(matches(item.title, item.owner)) ? "similar" : "created";
 			});
 			const settled = new Set(
-				claimants.flatMap((claimant) => (claimant.kind === "close" ? [assigned.get(claimant)?.id ?? ""] : [])),
+				claimants.flatMap((claimant) => {
+					const item = claimant.kind === "close" ? assigned.get(claimant) : undefined;
+					return item === undefined || CLOSED.has(item.status) ? [] : [item.id];
+				}),
 			);
 			const settledLocal = localOfNote.filter((item) => settled.has(item.id));
 			const settledShared = sharedOfNote.filter((item) => settled.has(item.id));
@@ -416,8 +460,9 @@ export const captureFathomFollowups = (
 			const date = now.slice(0, 10);
 			batch.items.forEach((target, index) => {
 				const source = moves[index];
-				if (source !== undefined)
-					queued += moveToShared({ local, shared, localId: source.id, batch, target, queuePath: queue, date });
+				if (source === undefined) return;
+				const from = localOfNote.includes(source) || inStore(localStored, target) === source ? local : shared;
+				queued += moveToShared({ from, shared, sourceId: source.id, batch, target, queuePath: queue, date });
 			});
 			for (const item of settledLocal) local.resolve(item.id, COMPLETED_NOTE);
 			if (settledShared.length > 0) {
