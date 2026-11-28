@@ -101,25 +101,46 @@ export const keyDecisions = (salt: Buffer, decisions: readonly LinkDecision[]): 
 	decisions.map(({ actionId, ...rest }) => ({ ...rest, action: actionKey(salt, actionId) }));
 
 export type ExplicitRelation = "preparation" | "agenda";
+
+/**
+ * The outcome of merging all evidence for one action and one meeting occurrence.
+ * `closed` (a closed occurrence of an accepted series) and `rejected` (a human
+ * rejection with nothing opposing it) are distinct from `checked_no_match`, so a
+ * merge across copies cannot lose them. Both give no signal.
+ */
 export interface LinkResolution {
-	readonly state: Exclude<EvidenceState, "unavailable">;
+	readonly state: Exclude<EvidenceState, "unavailable"> | "closed" | "rejected";
 	readonly relation?: ExplicitRelation;
-	/**
-	 * Relations named explicitly for this link on this copy: by a marker label,
-	 * an accepted decision or a `Jarvis-Relation` declaration. Free text is not
-	 * explicit. The provider combines these across every copy of the occurrence.
-	 */
-	readonly declared?: readonly ExplicitRelation[];
 }
 
-/** Decide the link between one stored event and one action, from opaque data only. */
-export function resolveLink(
+/** The engine-facing state: closed and rejected occurrences are checked, with no match. */
+export const publicState = (state: LinkResolution["state"]): Exclude<EvidenceState, "unavailable"> =>
+	state === "closed" || state === "rejected" ? "checked_no_match" : state;
+
+/** The facts one copy of an occurrence holds about one action, from opaque data only. */
+export interface CopyEvidence {
+	/** More links than are stored: one of the dropped links could contradict the rest. */
+	readonly incomplete: boolean;
+	/** An explicit link: a marker on Julian's own event, or an accepted decision. */
+	readonly linked: boolean;
+	readonly rejected: boolean;
+	readonly closed: boolean;
+	/** Relations named explicitly: marker labels, accepted decisions and `Jarvis-Relation`. */
+	readonly relations: readonly ExplicitRelation[];
+	/** Contradictory `Jarvis-Relation` declarations on the event. */
+	readonly declaredConflict: boolean;
+	/** A proposal only: a marker in someone else's invite, a shared task marker, or a heuristic match. */
+	readonly candidate: boolean;
+	/** The free-text reading says preparation. Used only when no relation is named. */
+	readonly freeTextPreparation: boolean;
+}
+
+/** Collect what one stored copy says about one action. Nothing is decided here. */
+export function collectEvidence(
 	event: StoredEvent,
 	subject: LinkSubject,
 	decisions: readonly KeyedDecision[],
-): LinkResolution {
-	// Some links were not stored, and one of them could contradict the rest.
-	if (event.incomplete) return { state: "conflict" };
+): CopyEvidence {
 	const marked = event.markers.filter((marker) =>
 		marker.kind === "action" ? marker.key === subject.action : subject.tasks.includes(marker.key),
 	);
@@ -136,42 +157,68 @@ export function resolveLink(
 					event.occurrence !== null &&
 					decision.target.key === event.series)),
 	);
-	// A closed occurrence of an accepted series is done. Later occurrences stay open.
-	if (
-		event.occurrence !== null &&
-		relevant.some(
-			(decision) =>
-				decision.decision === "accept" &&
-				decision.target.kind === "series" &&
-				decision.closedOccurrences.some((closed) => Date.parse(closed) === Date.parse(event.occurrence ?? "")),
-		)
-	)
-		return { state: "checked_no_match" };
 	const accepted = relevant.filter((decision) => decision.decision === "accept");
-	const rejected = relevant.some((decision) => decision.decision === "reject");
-	if (rejected && (explicit.length > 0 || accepted.length > 0)) return { state: "conflict" };
-	const linked = explicit.length > 0 || accepted.length > 0;
-	// Julian declared both relations on the event itself: the link cannot be scored.
-	if (linked && event.declared === "conflict") return { state: "conflict" };
-	const named = new Set<ExplicitRelation>(
-		[
+	const sharedMarked = event.markers.some(
+		(marker) => marker.kind === "task" && subject.sharedTasks.includes(marker.key),
+	);
+	return {
+		incomplete: event.incomplete,
+		linked: explicit.length > 0 || accepted.length > 0,
+		rejected: relevant.some((decision) => decision.decision === "reject"),
+		// A closed occurrence of an accepted series is done. Later occurrences stay open.
+		closed:
+			event.occurrence !== null &&
+			accepted.some(
+				(decision) =>
+					decision.target.kind === "series" &&
+					decision.closedOccurrences.some((closed) => Date.parse(closed) === Date.parse(event.occurrence ?? "")),
+			),
+		relations: [
 			...explicit.map((marker) => marker.relation),
 			...accepted.map((decision) => decision.relation),
 			event.declared === "preparation" || event.declared === "agenda" ? event.declared : undefined,
 		].filter((relation) => relation !== undefined),
-	);
-	if (named.size > 1) return { state: "conflict", declared: [...named] };
+		declaredConflict: event.declared === "conflict",
+		candidate: marked.length > 0 || sharedMarked || event.candidates.includes(subject.action),
+		freeTextPreparation: event.relation === "preparation",
+	};
+}
+
+/**
+ * Merge the evidence of every copy of one occurrence, with this precedence:
+ * 1. a closure suppresses the occurrence;
+ * 2. incomplete stored links give a conflict;
+ * 3. a rejection opposed by any explicit link or acceptance gives a conflict;
+ * 4. a link with contradictory declarations, or both relations named, gives a conflict;
+ * 5. otherwise an explicit link is verified, and matching relations give one relation;
+ * 6. otherwise a rejection, a candidate, or no match.
+ * The union of the copies' evidence decides, so copy and account order do not matter.
+ */
+export function mergeEvidence(copies: readonly CopyEvidence[]): LinkResolution {
+	const any = (pick: (copy: CopyEvidence) => boolean) => copies.some(pick);
+	if (any((copy) => copy.closed)) return { state: "closed" };
+	if (any((copy) => copy.incomplete)) return { state: "conflict" };
+	const linked = any((copy) => copy.linked);
+	const rejected = any((copy) => copy.rejected);
+	if (rejected && linked) return { state: "conflict" };
 	if (linked) {
-		const relation = [...named][0] ?? (event.relation === "preparation" ? "preparation" : "agenda");
-		return { state: "verified", relation, declared: [...named] };
+		if (any((copy) => copy.declaredConflict)) return { state: "conflict" };
+		const named = new Set(copies.flatMap((copy) => copy.relations));
+		if (named.size > 1) return { state: "conflict" };
+		const relation = [...named][0] ?? (any((copy) => copy.freeTextPreparation) ? "preparation" : "agenda");
+		return { state: "verified", relation };
 	}
-	if (rejected) return { state: "checked_no_match" };
-	const sharedMarked = event.markers.some(
-		(marker) => marker.kind === "task" && subject.sharedTasks.includes(marker.key),
-	);
-	return marked.length > 0 || sharedMarked || event.candidates.includes(subject.action)
-		? { state: "candidate" }
-		: { state: "checked_no_match" };
+	if (rejected) return { state: "rejected" };
+	return any((copy) => copy.candidate) ? { state: "candidate" } : { state: "checked_no_match" };
+}
+
+/** Decide the link between one stored copy and one action: the single-copy merge. */
+export function resolveLink(
+	event: StoredEvent,
+	subject: LinkSubject,
+	decisions: readonly KeyedDecision[],
+): LinkResolution {
+	return mergeEvidence([collectEvidence(event, subject, decisions)]);
 }
 
 /** An event can feed the engine only when it is confirmed, accepted by Julian, not a Jarvis block, and not past. */

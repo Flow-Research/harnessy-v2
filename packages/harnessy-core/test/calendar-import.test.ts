@@ -1034,6 +1034,120 @@ describe("local classification", () => {
 					}
 		expect(cases).toBe(162);
 	});
+	// Review round 10: one merge of all evidence per action and occurrence.
+	const seriesMeeting = (hours: number, extra: Item = {}) =>
+		event(`rec-${hours}`, hours, {
+			iCalUID: "rec@google.test",
+			recurringEventId: "rec",
+			originalStartTime: { dateTime: iso(hours) },
+			summary: "Weekly call",
+			...extra,
+		});
+	const attendeeSide = { organizer: { self: false }, attendees: [{ self: true, responseStatus: "accepted" }] };
+	describe.each(orders)("review round 10 (%s)", (_label, order) => {
+		const read = async (organizerItems: Item[], attendeeItems: Item[]) =>
+			(
+				await importCalendars({
+					accounts: order.map(account),
+					consent: consentFor({ organizer: OWNER, attendee: SECOND }),
+					readerFor: (slug) =>
+						slug === "organizer" ? fakeReader(OWNER, organizerItems) : fakeReader(SECOND, attendeeItems),
+					salt,
+					now: at,
+				})
+			).store;
+		const copyOf = (store: ObservationStore, slug: string, hours: number) =>
+			store.events.find((stored) => stored.account === accountKey(salt, slug) && stored.start === iso(hours));
+		it.each(["organizer", "attendee"])(
+			"a rejection on the %s copy opposes the organizer's explicit link: conflict, 0",
+			async (rejectedOn) => {
+				const store = await read(
+					[seriesMeeting(1, { description: "Jarvis-Prep: psi" })],
+					[seriesMeeting(1, attendeeSide)],
+				);
+				const decisions = [accept("psi", copyOf(store, rejectedOn, 1)?.key ?? "", "reject")];
+				expect(evidenceFor(store, "psi", decisions).state).toBe("conflict");
+				expect(points(await providerFor(store, decisions).calendar("psi", at))).toBe(0);
+			},
+		);
+		it("a series closure suppresses the occurrence on every copy, and the later occurrence stays eligible", async () => {
+			const store = await read(
+				[
+					seriesMeeting(1, { description: "Please prepare the deck." }),
+					seriesMeeting(5, { description: "Please prepare the deck." }),
+				],
+				[seriesMeeting(1, attendeeSide)],
+			);
+			const organizerFirst = copyOf(store, "organizer", 1);
+			const decisions: LinkDecision[] = [
+				{
+					...accept("psi", ""),
+					target: { kind: "series", key: organizerFirst?.series ?? "" },
+					closedOccurrences: [iso(1)],
+				},
+				accept("psi", copyOf(store, "attendee", 1)?.key ?? ""),
+			];
+			expect(await providerFor(store, decisions).calendar("psi", at)).toEqual([
+				{ start: iso(5), relation: "preparation" },
+			]);
+		});
+	});
+	it("merges two copies exactly like one copy holding the union of their evidence", async () => {
+		type Choice = "link" | "accept" | "reject" | "close" | "prep" | "agenda" | "none";
+		const choices: Choice[] = ["link", "accept", "reject", "close", "prep", "agenda", "none"];
+		const markerOf = {
+			link: "Jarvis-Action: zeta",
+			prep: "Jarvis-Prep: zeta",
+			agenda: "Jarvis-Agenda: zeta",
+		} as const;
+		const markers = (picks: Choice[]) =>
+			picks.flatMap((pick) => (pick in markerOf ? [markerOf[pick as keyof typeof markerOf]] : [])).join("\n");
+		const decisionsFor = (picks: Choice[], stored: StoredEvent | undefined): LinkDecision[] =>
+			picks.flatMap((pick): LinkDecision[] => {
+				const key = stored?.key ?? "";
+				if (pick === "accept") return [accept("zeta", key)];
+				if (pick === "reject") return [accept("zeta", key, "reject")];
+				if (pick === "close")
+					return [
+						{
+							...accept("zeta", ""),
+							target: { kind: "series", key: stored?.series ?? "" },
+							closedOccurrences: [stored?.occurrence ?? ""],
+						},
+					];
+				return [];
+			});
+		const outcome = async (store: ObservationStore, decisions: LinkDecision[]) => ({
+			state: evidenceFor(store, "zeta", decisions).state,
+			points: points(await providerFor(store, decisions).calendar("zeta", at)),
+		});
+		let cases = 0;
+		for (const a of choices)
+			for (const b of choices) {
+				// The reference: one copy that holds the evidence of both.
+				const single = await importOne([seriesMeeting(1, { description: markers([a, b]) })]);
+				const reference = await outcome(single.store, decisionsFor([a, b], single.store.events[0]));
+				for (const [, order] of orders) {
+					const { store } = await importCalendars({
+						accounts: order.map(account),
+						consent: consentFor({ organizer: OWNER, attendee: SECOND }),
+						readerFor: (slug) =>
+							slug === "organizer"
+								? fakeReader(OWNER, [seriesMeeting(1, { description: markers([a]) })])
+								: fakeReader(SECOND, [seriesMeeting(1, { description: markers([b]) })]),
+						salt,
+						now: at,
+					});
+					const copyA = store.events.find((stored) => stored.account === accountKey(salt, "organizer"));
+					const copyB = store.events.find((stored) => stored.account === accountKey(salt, "attendee"));
+					expect(new Set(store.events.map((stored) => stored.copyGroup)).size).toBe(1);
+					const merged = await outcome(store, [...decisionsFor([a], copyA), ...decisionsFor([b], copyB)]);
+					expect({ a, b, order, ...merged }).toEqual({ a, b, order, ...reference });
+					cases++;
+				}
+			}
+		expect(cases).toBe(98);
+	});
 	it("ignores a Jarvis-Relation marker in someone else's invite", async () => {
 		const { store } = await importOne([
 			event("outside", 1, {
@@ -1122,7 +1236,7 @@ describe("matcher states", () => {
 			closedOccurrences: [first.occurrence ?? ""],
 		};
 		const keyed = keyDecisions(salt, [accepted]);
-		expect(resolveLink(first, subject("delta"), keyed).state).toBe("checked_no_match");
+		expect(resolveLink(first, subject("delta"), keyed).state).toBe("closed");
 		expect(resolveLink(second, subject("delta"), keyed)).toMatchObject({ state: "verified", relation: "agenda" });
 		expect(await providerFor(store, [accepted]).calendar("delta", at)).toEqual([
 			{ start: second.start, relation: "agenda" },
@@ -1153,7 +1267,7 @@ describe("matcher states", () => {
 		};
 		const keyed = keyDecisions(salt, [accepted]);
 		expect(resolveLink(storedOdd, subject("eps"), keyed).state).toBe("checked_no_match");
-		expect(resolveLink(storedMoved, subject("eps"), keyed).state).toBe("checked_no_match");
+		expect(resolveLink(storedMoved, subject("eps"), keyed).state).toBe("closed");
 		expect(resolveLink(storedOpen, subject("eps"), keyed)).toMatchObject({
 			state: "verified",
 			relation: "preparation",

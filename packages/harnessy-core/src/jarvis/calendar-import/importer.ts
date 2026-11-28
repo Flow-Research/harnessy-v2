@@ -12,6 +12,7 @@ import {
 	type KeyedDecision,
 	keyDecisions,
 	type LinkSubject,
+	publicState,
 	resolveLink,
 	subjectOf,
 	type TaskLookup,
@@ -353,7 +354,7 @@ function summarise(
 		])
 			if (!subjects.has(key)) subjects.set(key, { action: key, tasks: [], sharedTasks: [] });
 		const linked = [...subjects.values()]
-			.map((subject) => resolveLink(event, subject, lookups.decisions).state)
+			.map((subject) => publicState(resolveLink(event, subject, lookups.decisions).state))
 			.filter((state) => state !== "checked_no_match");
 		if (linked.length === 0) links.checked_no_match++;
 		for (const state of linked) links[state]++;

@@ -1,14 +1,15 @@
 import type { Availability, CalendarSignal, PriorityProviders } from "../tasks/priority-evidence.ts";
 import {
+	collectEvidence,
 	type EvidenceState,
 	isEligible,
 	keyDecisions,
+	mergeEvidence,
 	NO_TASKS,
-	resolveLink,
 	subjectOf,
 	type TaskLookup,
 } from "./match.ts";
-import type { LinkDecision, ObservationStore } from "./observations.ts";
+import type { LinkDecision, ObservationStore, StoredEvent } from "./observations.ts";
 
 // The engine's own provider types from `tasks/priority-evidence.ts`.
 export type { Availability, CalendarSignal };
@@ -50,42 +51,21 @@ export function calendarEvidence(options: CalendarProviderOptions, actionId: str
 	const byGroup = new Map<string, CalendarSignal>();
 	let candidate = false;
 	let conflict = false;
-	const links = store.events.map((event) => ({ event, link: resolveLink(event, subject, decisions) }));
-	for (const { link } of links) {
-		if (link.state === "candidate") candidate = true;
-		if (link.state === "conflict") conflict = true;
-	}
-	// Gather the explicit relation evidence for this action per meeting occurrence
-	// (copy group), from every copy, before any signal is chosen. Copy and account
-	// order cannot change the result:
-	// - a conflict on any copy, or both relations named anywhere, suppresses the occurrence;
-	// - one named relation applies to every copy, so matching evidence gives one signal;
-	// - with no named relation, the free-text reading decides, preferring preparation.
-	const groups = new Map<string, typeof links>();
-	for (const entry of links) {
-		if (entry.link.state !== "verified" && entry.link.state !== "conflict") continue;
-		groups.set(entry.event.copyGroup, [...(groups.get(entry.event.copyGroup) ?? []), entry]);
-	}
-	for (const [copyGroup, copies] of groups) {
-		const named = new Set(copies.flatMap(({ link }) => link.declared ?? []));
-		for (const { event } of links)
-			if (event.copyGroup === copyGroup && (event.declared === "preparation" || event.declared === "agenda"))
-				named.add(event.declared);
-		const contradicted =
-			copies.some(({ link }) => link.state === "conflict") ||
-			links.some(({ event }) => event.copyGroup === copyGroup && event.declared === "conflict") ||
-			named.size > 1;
-		if (contradicted) {
-			conflict = true;
-			continue;
-		}
-		const eligible = copies.filter(({ event, link }) => link.state === "verified" && isEligible(event, at));
-		// The earliest eligible copy, so the account order cannot change the start.
-		const first = [...eligible].sort((x, y) => Date.parse(x.event.start) - Date.parse(y.event.start))[0];
-		if (!first) continue;
-		const relation =
-			[...named][0] ?? (eligible.some(({ link }) => link.relation === "preparation") ? "preparation" : "agenda");
-		byGroup.set(copyGroup, { start: first.event.start, relation });
+	// All copies of one meeting occurrence are merged in one place, before any
+	// signal is chosen (`mergeEvidence`). A signal then comes from the earliest
+	// eligible copy, so neither copy nor account order changes the result.
+	const occurrences = new Map<string, StoredEvent[]>();
+	for (const event of store.events)
+		occurrences.set(event.copyGroup, [...(occurrences.get(event.copyGroup) ?? []), event]);
+	for (const [copyGroup, copies] of occurrences) {
+		const merged = mergeEvidence(copies.map((event) => collectEvidence(event, subject, decisions)));
+		if (merged.state === "candidate") candidate = true;
+		if (merged.state === "conflict") conflict = true;
+		if (merged.state !== "verified" || !merged.relation) continue;
+		const first = copies
+			.filter((event) => isEligible(event, at))
+			.sort((x, y) => Date.parse(x.start) - Date.parse(y.start))[0];
+		if (first) byGroup.set(copyGroup, { start: first.start, relation: merged.relation });
 	}
 	const signals = [...byGroup.values()].sort(
 		(a, b) => Date.parse(a.start) - Date.parse(b.start) || (a.relation < b.relation ? -1 : 1),
