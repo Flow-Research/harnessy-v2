@@ -42,6 +42,12 @@ export const storedEvent = z.strictObject({
 	markers: z.array(marker).max(64),
 	/** Keyed hashes of the action IDs that the local heuristic proposed. */
 	candidates: z.array(key).max(64),
+	/**
+	 * A sparse cancellation that matched no meeting: neither its series in the same
+	 * calendar nor this event in the previous import. It could cancel any meeting
+	 * its account does not show live, so the provider withholds those signals.
+	 */
+	unresolved: z.boolean().default(false),
 });
 export type StoredEvent = z.infer<typeof storedEvent>;
 

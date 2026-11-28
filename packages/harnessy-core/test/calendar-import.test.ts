@@ -1340,7 +1340,7 @@ describe("local classification", () => {
 					{ start: iso(49), relation: "preparation" },
 				]);
 			});
-			it("gives conflict when a sparse cancellation of unknown organizer opposes a confirmed copy", async () => {
+			it("withholds a confirmed copy that an unresolved sparse cancellation could cancel", async () => {
 				const store = await readAccounts(
 					{
 						organizer: [
@@ -1356,7 +1356,8 @@ describe("local classification", () => {
 					},
 					order as string[],
 				);
-				expect(new Set(store.events.map((stored) => stored.copyGroup)).size).toBe(1);
+				// Event IDs are per calendar: the record is unresolved, not matched by bare ID.
+				expect(store.events.filter((stored) => stored.unresolved)).toHaveLength(1);
 				const decisions = [accept("kappa", linkOn(store, "attendeeA", 1))];
 				expect(evidenceFor(store, "kappa", decisions).state).toBe("conflict");
 				expect(points(await providerFor(store, decisions).calendar("kappa", at))).toBe(0);
@@ -1382,6 +1383,84 @@ describe("local classification", () => {
 			});
 		},
 	);
+	// Review round 13: sparse cancellations across successive imports.
+	describe.each([
+		["forward", ["organizer", "attendeeA", "attendeeB"]],
+		["reversed", ["attendeeB", "attendeeA", "organizer"]],
+	] as const)("review round 13 (second import %s)", (_label, secondOrder) => {
+		const firstOrder = ["organizer", "attendeeA", "attendeeB"];
+		const importTwice = async (first: Record<string, Item[]>, second: Record<string, Item[]>) => {
+			const run = (items: Record<string, Item[]>, order: readonly string[], previous?: ObservationStore) =>
+				importCalendars({
+					accounts: order.map(account),
+					consent: consentFor(Object.fromEntries(order.map((slug) => [slug, identities[slug] ?? OWNER]))),
+					readerFor: (slug) => fakeReader(identities[slug] ?? OWNER, items[slug] ?? []),
+					salt,
+					now: at,
+					...(previous ? { previous } : {}),
+				});
+			const one = await run(first, firstOrder);
+			return (await run(second, [...secondOrder], one.store)).store;
+		};
+		const attendeeKey = (store: ObservationStore, slug: string) =>
+			store.events.find((stored) => stored.account === accountKey(salt, slug) && stored.status !== "cancelled")
+				?.key ?? "";
+		it("matches an organizer's sparse cancellation through the previous import, though IDs differ per calendar", async () => {
+			const meeting = (id: string, extra: Item = {}) =>
+				event(id, 1, { iCalUID: "shared@google.test", summary: "Weekly call", ...extra });
+			const attendees = {
+				attendeeA: [meeting("a-local", asAttendee("accepted"))],
+				attendeeB: [meeting("b-local", asAttendee("accepted"))],
+			};
+			const store = await importTwice(
+				{ organizer: [meeting("org-local", { description: "Jarvis-Prep: lambda" })], ...attendees },
+				{ organizer: [{ id: "org-local", status: "cancelled" }], ...attendees },
+			);
+			const cancellation = store.events.find((stored) => stored.status === "cancelled");
+			expect(cancellation).toMatchObject({ organizerSelf: true, unresolved: false, start: null });
+			expect(new Set(store.events.map((stored) => stored.copyGroup)).size).toBe(1);
+			const decisions = [accept("lambda", attendeeKey(store, "attendeeA"))];
+			expect(evidenceFor(store, "lambda", decisions).state).toBe("checked_no_match");
+			expect(points(await providerFor(store, decisions).calendar("lambda", at))).toBe(0);
+		});
+		it("never attaches a cancellation by a bare event ID shared by two calendars' different meetings", async () => {
+			// Two calendars use the local ID "dup" for different meetings. A third
+			// calendar, never seen before, returns a sparse cancellation "dup".
+			const store = await importTwice(
+				{
+					attendeeA: [event("dup", 1, { iCalUID: "first@google.test", ...asAttendee("accepted") })],
+					attendeeB: [event("dup", 1, { iCalUID: "second@google.test", ...asAttendee("accepted") })],
+				},
+				{
+					organizer: [{ id: "dup", status: "cancelled" }],
+					attendeeA: [event("dup", 1, { iCalUID: "first@google.test", ...asAttendee("accepted") })],
+					attendeeB: [event("dup", 1, { iCalUID: "second@google.test", ...asAttendee("accepted") })],
+				},
+			);
+			expect(store.events.filter((stored) => stored.unresolved)).toHaveLength(1);
+			for (const slug of ["attendeeA", "attendeeB"]) {
+				const decisions = [accept("lambda", attendeeKey(store, slug))];
+				expect({ slug, state: evidenceFor(store, "lambda", decisions).state }).toEqual({ slug, state: "conflict" });
+				expect(points(await providerFor(store, decisions).calendar("lambda", at))).toBe(0);
+			}
+		});
+		it("scores again once the ambiguous cancellation is gone, and leaves a meeting its account shows live", async () => {
+			const store = await importTwice(
+				{},
+				{
+					organizer: [
+						{ id: "gone", status: "cancelled" },
+						event("live", 1, { description: "Jarvis-Prep: lambda" }),
+					],
+				},
+			);
+			expect(await providerFor(store).calendar("lambda", at)).toEqual([{ start: iso(1), relation: "preparation" }]);
+			const cleared = await importTwice({}, { attendeeA: [event("x", 1, { ...asAttendee("accepted") })] });
+			const decisions = [accept("lambda", attendeeKey(cleared, "attendeeA"))];
+			// "Planning" names no preparation, so the restored signal is an agenda mention.
+			expect(points(await providerFor(cleared, decisions).calendar("lambda", at))).toBe(50);
+		});
+	});
 	it("treats observations stored before version 3 as unavailable until the next import", async () => {
 		const { store } = await importOne([event("old", 1, { description: "Jarvis-Prep: kappa" })]);
 		expect(points(await providerFor(store).calendar("kappa", at))).toBe(450);

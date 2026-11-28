@@ -95,7 +95,11 @@
   sparse cancellation without times is kept as opaque cancellation evidence
   and matched to its series. Attendance needs a confirmed copy that Julian
   accepted. Stored observations are version 3; an older store is read but
-  gives `unavailable` until the next import replaces it. Event, series and copy keys come from the verified identity, so a
+  gives `unavailable` until the next import replaces it. Event IDs are per
+  calendar, so a sparse cancellation is matched only to its series in the
+  same calendar or, through the previous import, to the same identity-scoped
+  event key; otherwise it is stored as unresolved and the provider withholds
+  every verified link it could cancel (conflict, 0 points). Event, series and copy keys come from the verified identity, so a
   decision survives a change of folder. A task marker shared by several actions
   gives only candidates until an action marker or an accepted decision picks one. Action descriptors
   come from the owner-only `actions.json` in the state folder, for manual and

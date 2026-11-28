@@ -54,6 +54,12 @@ export interface ImportOptions {
 	readonly decisions?: readonly LinkDecision[];
 	readonly descriptors?: readonly ActionDescriptor[];
 	readonly previousFingerprint?: string;
+	/**
+	 * The previous stored observations (version 3, same salt). A sparse
+	 * cancellation is matched to its meeting through this store's
+	 * identity-scoped event key, never through a bare event ID.
+	 */
+	readonly previous?: ObservationStore;
 	readonly now: Date;
 }
 
@@ -263,27 +269,27 @@ export async function importCalendars(options: ImportOptions): Promise<ImportRes
 		accounts.push({ account, state: "read" });
 		summaries.push(emptySummary(account, "read"));
 	}
-	// Raw calendar IDs stay in these maps, in memory, for the length of this call.
-	// An event or series ID maps to its stable calendar UID, first within one
-	// identity, then across identities (Google keeps the IDs of a shared event).
+	// Raw calendar IDs stay in this map, in memory, for the length of this call.
+	// Google scopes event IDs to one calendar, so an event or series ID maps to
+	// its calendar UID only within the same identity, never across accounts.
 	const uidWithin = new Map<string, string>();
-	const uidAcross = new Map<string, string>();
+	const known = new Map(
+		(options.previous?.version === STORE_VERSION ? options.previous.events : []).map((stored) => [
+			stored.key,
+			stored,
+		]),
+	);
 	// Whether Julian organises a series, per identity, for sparse cancellations.
 	const organisedSeries = new Map<string, boolean>();
 	for (const { identity, items } of reads)
 		for (const item of items) {
 			const uid = text(item.iCalUID);
 			const recurring = text(item.recurringEventId);
-			for (const id of [text(item.id), recurring])
-				if (uid && id) {
-					uidWithin.set(`${identity}\u0000${id}`, uid);
-					if (!uidAcross.has(id)) uidAcross.set(id, uid);
-				}
+			for (const id of [text(item.id), recurring]) if (uid && id) uidWithin.set(`${identity}\u0000${id}`, uid);
 			if (recurring && record(item.organizer).self === true)
 				organisedSeries.set(`${identity}\u0000${recurring}`, true);
 		}
-	const uidOf = (identity: string, id: string) =>
-		id ? (uidWithin.get(`${identity}\u0000${id}`) ?? uidAcross.get(id)) : undefined;
+	const uidOf = (identity: string, id: string) => (id ? uidWithin.get(`${identity}\u0000${id}`) : undefined);
 	for (const { index, account, identity, items } of reads) {
 		const accountEvents: StoredEvent[] = [];
 		let copies = 0;
@@ -302,28 +308,39 @@ export async function importCalendars(options: ImportOptions): Promise<ImportRes
 			// Text stays in these two locals and is gone when the loop turns.
 			const title = text(item.summary);
 			const description = text(item.description);
+			const key = keyed(salt, "event", identity, id);
+			// A sparse cancellation is matched, in this order, to its series in the
+			// same calendar, or to the same event of this identity in the previous
+			// import. Otherwise it is unresolved: the provider withholds every signal
+			// that it could belong to.
+			const sameCalendarUid = text(item.iCalUID) || uidOf(identity, recurring) || uidOf(identity, id);
+			const remembered = sparse && !sameCalendarUid ? known.get(key) : undefined;
+			const unresolved = sparse && !sameCalendarUid && !remembered;
 			const organizerSelf =
 				record(item.organizer).self === true ||
-				(sparse && recurring !== "" && organisedSeries.get(`${identity}\u0000${recurring}`) === true);
+				(sparse && recurring !== "" && organisedSeries.get(`${identity}\u0000${recurring}`) === true) ||
+				remembered?.organizerSelf === true;
 			const markers = parseMarkers(`${title}\n${description}`, salt);
 			const candidates = heuristicCandidates(title, description, descriptors);
 			// One meeting seen through several accounts shares one copy group: the
 			// stable calendar UID, plus the original start for a recurring occurrence.
 			// A one-time meeting keeps its group when it moves.
-			const uid = text(item.iCalUID) || uidOf(identity, recurring) || uidOf(identity, id) || `${identity}:${id}`;
-			const copyGroup = recurring
-				? keyed(salt, "ical", uid, "occurrence", original?.iso ?? start?.iso ?? `event:${id}`)
-				: keyed(salt, "ical", uid, "once");
+			const uid = sameCalendarUid || `${identity}:${id}`;
+			const copyGroup =
+				remembered?.copyGroup ??
+				(recurring
+					? keyed(salt, "ical", uid, "occurrence", original?.iso ?? start?.iso ?? `event:${id}`)
+					: keyed(salt, "ical", uid, "once"));
 			if (groups.has(copyGroup)) copies++;
 			groups.add(copyGroup);
 			// Event and series keys come from the verified primary identity, not the
 			// folder, so a decision still applies when another folder reads the same calendar.
 			accountEvents.push({
-				key: keyed(salt, "event", identity, id),
+				key,
 				account,
 				copyGroup,
 				series: recurring ? keyed(salt, "series", identity, recurring) : null,
-				occurrence: original?.iso ?? null,
+				occurrence: original?.iso ?? remembered?.occurrence ?? null,
 				start: start?.iso ?? null,
 				end: end?.iso ?? null,
 				allDay: start?.allDay ?? false,
@@ -336,6 +353,7 @@ export async function importCalendars(options: ImportOptions): Promise<ImportRes
 				incomplete: markers.length > MAX_LINKS_PER_EVENT || candidates.length > MAX_LINKS_PER_EVENT,
 				markers: markers.slice(0, MAX_LINKS_PER_EVENT),
 				candidates: candidates.slice(0, MAX_LINKS_PER_EVENT).map((actionId) => actionKey(salt, actionId)),
+				unresolved,
 			});
 		}
 		events.push(...accountEvents);

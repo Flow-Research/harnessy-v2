@@ -51,10 +51,29 @@ export function calendarEvidence(options: CalendarProviderOptions, actionId: str
 	const occurrences = new Map<string, StoredEvent[]>();
 	for (const event of store.events)
 		occurrences.set(event.copyGroup, [...(occurrences.get(event.copyGroup) ?? []), event]);
+	// An unresolved sparse cancellation could cancel any meeting that its account
+	// does not show live (for a recurring one, at the same original start). Such a
+	// meeting's identity is ambiguous, so its link is withheld as a conflict.
+	const unresolved = store.events.filter((event) => event.unresolved);
+	const ambiguous = (copies: readonly StoredEvent[]) =>
+		unresolved.some(
+			(cancellation) =>
+				!copies.some((event) => event.account === cancellation.account) &&
+				(cancellation.occurrence === null ||
+					copies.some(
+						(event) =>
+							Date.parse(event.occurrence ?? event.start ?? "") === Date.parse(cancellation.occurrence ?? ""),
+					)),
+		);
 	for (const [copyGroup, copies] of occurrences) {
+		if (copies.every((event) => event.unresolved)) continue;
 		const { resolution, signal } = mergeOccurrence(copies, subject, decisions, at);
 		if (resolution.state === "candidate") candidate = true;
 		if (resolution.state === "conflict") conflict = true;
+		if (resolution.state === "verified" && ambiguous(copies)) {
+			conflict = true;
+			continue;
+		}
 		if (signal) byGroup.set(copyGroup, signal);
 	}
 	const signals = [...byGroup.values()].sort(

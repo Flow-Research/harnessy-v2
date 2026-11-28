@@ -88,8 +88,9 @@ export async function runCalendarImport(options: CalendarImportRunOptions): Prom
 	// A refresh therefore keeps the candidates of a manual import.
 	const descriptors = readDescriptors(options.descriptorsPath ?? paths.actions);
 	// A damaged or oversized earlier store must not block the next run; it is replaced below.
-	const previous = Result.try(() => readObservations(paths.observations)?.fingerprint);
-	const previousFingerprint = Result.isSuccess(previous) ? previous.success : undefined;
+	const previous = Result.try(() => readObservations(paths.observations));
+	const previousStore = Result.isSuccess(previous) ? previous.success : undefined;
+	const previousFingerprint = previousStore?.fingerprint;
 	// Every consented account, plus folders without consent so they are reported as refused.
 	const present = gwsAccounts(options.home, salt);
 	const known = new Set(present.map((account) => account.key));
@@ -115,6 +116,8 @@ export async function runCalendarImport(options: CalendarImportRunOptions): Prom
 		decisions: readDecisions(paths.decisions),
 		descriptors,
 		...(previousFingerprint ? { previousFingerprint } : {}),
+		// A dry run uses a throwaway salt when none exists, so earlier keys would not match.
+		...(previousStore && existingSalt !== undefined ? { previous: previousStore } : {}),
 		now: options.now ?? new Date(),
 	});
 	if (!options.dryRun)
