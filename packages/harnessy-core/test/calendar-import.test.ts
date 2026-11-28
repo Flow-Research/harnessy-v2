@@ -32,7 +32,12 @@ import {
 	type TaskLookup,
 	tasksFromDescriptors,
 } from "../src/jarvis/calendar-import/match.ts";
-import type { LinkDecision, ObservationStore, StoredEvent } from "../src/jarvis/calendar-import/observations.ts";
+import {
+	type LinkDecision,
+	type ObservationStore,
+	observationStore,
+	type StoredEvent,
+} from "../src/jarvis/calendar-import/observations.ts";
 import {
 	OWNER_FILE_MAX_BYTES,
 	readOrCreateSalt,
@@ -116,7 +121,11 @@ const fakeReader =
 		assertReadOnlyCall(args);
 		calls.push([...args]);
 		if (args[1] === "calendars") return { id: identity };
-		return { items };
+		// Honour the list options as Google does: without showDeleted, cancelled
+		// events are left out; singleEvents must expand recurring series.
+		const params = JSON.parse(args[4] ?? "{}") as { showDeleted?: boolean; singleEvents?: boolean };
+		if (params.singleEvents !== true) throw new Error("expected expanded events");
+		return { items: params.showDeleted === true ? items : items.filter((item) => item.status !== "cancelled") };
 	};
 
 const importOne = async (
@@ -1265,6 +1274,137 @@ describe("local classification", () => {
 				}
 		// 16 pairs without an organizer x 2 orders, and 64 with one x 6 orders.
 		expect(cases).toBe(16 * 2 + 64 * 6);
+	});
+	// Review round 12: one-time UID groups, cancellation records, live attendance.
+	describe.each(permutations(["organizer", "attendeeA", "attendeeB"]).map((order) => [order.join(", "), order]))(
+		"review round 12 (order %s)",
+		(_label, order) => {
+			const once = (hours: number, extra: Item = {}) =>
+				event(`once-${hours}`, hours, { iCalUID: "once@google.test", summary: "Weekly call", ...extra });
+			const linkOn = (store: ObservationStore, slug: string, hours: number) =>
+				store.events.find((stored) => stored.account === accountKey(salt, slug) && stored.start === iso(hours))
+					?.key ?? "";
+			it("groups a moved one-time meeting by its UID: one signal at the organizer's start (150)", async () => {
+				const store = await readAccounts(
+					{
+						organizer: [once(96, { description: "Jarvis-Prep: kappa" })],
+						attendeeA: [once(1, asAttendee("accepted"))],
+						attendeeB: [once(1, asAttendee("accepted"))],
+					},
+					order as string[],
+				);
+				expect(new Set(store.events.map((stored) => stored.copyGroup)).size).toBe(1);
+				const decisions = [accept("kappa", linkOn(store, "attendeeA", 1))];
+				const signals = await providerFor(store, decisions).calendar("kappa", at);
+				expect(signals).toEqual([{ start: iso(96), relation: "preparation" }]);
+				expect(points(signals)).toBe(150);
+			});
+			it("receives an organizer cancellation of a one-time meeting and suppresses stale copies", async () => {
+				const store = await readAccounts(
+					{
+						organizer: [once(1, { status: "cancelled", description: "Jarvis-Prep: kappa" })],
+						attendeeA: [once(1, asAttendee("accepted"))],
+						attendeeB: [once(1, asAttendee("accepted"))],
+					},
+					order as string[],
+				);
+				const decisions = [accept("kappa", linkOn(store, "attendeeA", 1), "accept")];
+				expect(points(await providerFor(store, decisions).calendar("kappa", at))).toBe(0);
+			});
+			it("keeps a sparse organizer cancellation and leaves the later occurrence eligible", async () => {
+				const sparse: Item = {
+					id: "occ_1",
+					status: "cancelled",
+					recurringEventId: "occ",
+					originalStartTime: { dateTime: iso(1) },
+				};
+				const later = event("occ_49", 49, {
+					iCalUID: "occ@google.test",
+					recurringEventId: "occ",
+					originalStartTime: { dateTime: iso(49) },
+					summary: "Weekly call",
+					description: "Jarvis-Prep: kappa",
+				});
+				const store = await readAccounts(
+					{
+						organizer: [sparse, later],
+						attendeeA: [occurrence(1, asAttendee("accepted"))],
+						attendeeB: [occurrence(1, asAttendee("accepted"))],
+					},
+					order as string[],
+				);
+				const kept = store.events.find((stored) => stored.start === null);
+				expect(kept).toMatchObject({ status: "cancelled", organizerSelf: true, end: null });
+				const decisions = [accept("kappa", linkOn(store, "attendeeA", 1))];
+				expect(await providerFor(store, decisions).calendar("kappa", at)).toEqual([
+					{ start: iso(49), relation: "preparation" },
+				]);
+			});
+			it("gives conflict when a sparse cancellation of unknown organizer opposes a confirmed copy", async () => {
+				const store = await readAccounts(
+					{
+						organizer: [
+							{
+								id: "occ_1",
+								status: "cancelled",
+								recurringEventId: "occ",
+								originalStartTime: { dateTime: iso(1) },
+							},
+						],
+						attendeeA: [occurrence(1, asAttendee("accepted"))],
+						attendeeB: [occurrence(1, asAttendee("accepted"))],
+					},
+					order as string[],
+				);
+				expect(new Set(store.events.map((stored) => stored.copyGroup)).size).toBe(1);
+				const decisions = [accept("kappa", linkOn(store, "attendeeA", 1))];
+				expect(evidenceFor(store, "kappa", decisions).state).toBe("conflict");
+				expect(points(await providerFor(store, decisions).calendar("kappa", at))).toBe(0);
+			});
+			it.each([
+				["cancelled attendee copies cannot supply attendance", "cancelled", 0],
+				["a confirmed accepted attendee copy does", "confirmed", 450],
+			] as const)("with the organizer copy declined, %s", async (_case, attendeeStatus, expected) => {
+				const store = await readAccounts(
+					{
+						organizer: [
+							occurrence(1, {
+								description: "Jarvis-Prep: kappa",
+								attendees: [{ self: true, responseStatus: "declined" }],
+							}),
+						],
+						attendeeA: [occurrence(1, { ...asAttendee("accepted"), status: attendeeStatus })],
+						attendeeB: [occurrence(1, { ...asAttendee("accepted"), status: "cancelled" })],
+					},
+					order as string[],
+				);
+				expect(points(await providerFor(store).calendar("kappa", at))).toBe(expected);
+			});
+		},
+	);
+	it("treats observations stored before version 3 as unavailable until the next import", async () => {
+		const { store } = await importOne([event("old", 1, { description: "Jarvis-Prep: kappa" })]);
+		expect(points(await providerFor(store).calendar("kappa", at))).toBe(450);
+		const old = { ...store, version: 2 as const };
+		expect(observationStore.parse(old).version).toBe(2);
+		expect(await providerFor(old).calendar("kappa", at)).toBe("unavailable");
+	});
+	it("asks for cancellation records with a read-only list call and no extra fields", async () => {
+		const calls: string[][] = [];
+		await importCalendars({
+			accounts: [account("work")],
+			consent: consentFor({ work: OWNER }),
+			readerFor: () => fakeReader(OWNER, [], calls),
+			salt,
+			now: at,
+		});
+		const list = calls.find((call) => call[1] === "events");
+		expect(list?.slice(0, 4)).toEqual(["calendar", "events", "list", "--params"]);
+		const params = JSON.parse(list?.[4] ?? "{}") as Record<string, unknown>;
+		expect(params).toMatchObject({ showDeleted: true, singleEvents: true, calendarId: "primary" });
+		expect(params.fields).toBe(
+			"nextPageToken,items(id,iCalUID,status,summary,description,start,end,recurringEventId,originalStartTime,organizer/self,attendees(self,responseStatus),eventType)",
+		);
 	});
 	it("ignores a Jarvis-Relation marker in someone else's invite", async () => {
 		const { store } = await importOne([

@@ -17,12 +17,17 @@ const marker = z.strictObject({
 export const storedEvent = z.strictObject({
 	key,
 	account: key,
-	/** Same meeting and occurrence seen through more than one account. The provider keeps one signal per group. */
+	/**
+	 * Same meeting and occurrence seen through more than one account: the calendar
+	 * UID, plus the original start for a recurring occurrence. The provider merges
+	 * each group once.
+	 */
 	copyGroup: key,
 	series: key.nullable(),
 	occurrence: instant.nullable(),
-	start: instant,
-	end: instant,
+	/** Null only for a sparse cancellation record, which Google may send without times. */
+	start: instant.nullable(),
+	end: instant.nullable(),
 	allDay: z.boolean(),
 	status: z.enum(["confirmed", "tentative", "cancelled"]),
 	response: z.enum(["accepted", "tentative", "declined", "needsAction", "unknown"]),
@@ -58,8 +63,14 @@ export const storedAccount = z.strictObject({
 });
 export type StoredAccount = z.infer<typeof storedAccount>;
 
+/**
+ * Version 3 groups one-time copies by calendar UID and stores cancellations.
+ * A version 2 file is still read, so the next import can replace it, but the
+ * provider treats it as unavailable: its copy groups cannot be trusted.
+ */
+export const STORE_VERSION = 3;
 export const observationStore = z.strictObject({
-	version: z.literal(2),
+	version: z.union([z.literal(2), z.literal(STORE_VERSION)]),
 	importedAt: instant,
 	window: z.strictObject({ from: instant, to: instant }),
 	fingerprint: key,

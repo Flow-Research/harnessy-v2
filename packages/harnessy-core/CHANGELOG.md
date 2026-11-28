@@ -89,7 +89,13 @@
   verified. The same merge settles the schedule: Julian's own (organizer)
   copy decides the current start and cancellation; without it, copies that
   disagree on the start give a conflict; a decline on an attendee copy stays
-  local to that copy. Event, series and copy keys come from the verified identity, so a
+  local to that copy. One-time copies are grouped by their stable calendar UID,
+  so a moved meeting keeps one group; recurring occurrences add the original
+  start. The list call asks for cancellation records (`showDeleted`), and a
+  sparse cancellation without times is kept as opaque cancellation evidence
+  and matched to its series. Attendance needs a confirmed copy that Julian
+  accepted. Stored observations are version 3; an older store is read but
+  gives `unavailable` until the next import replaces it. Event, series and copy keys come from the verified identity, so a
   decision survives a change of folder. A task marker shared by several actions
   gives only candidates until an action marker or an accepted decision picks one. Action descriptors
   come from the owner-only `actions.json` in the state folder, for manual and

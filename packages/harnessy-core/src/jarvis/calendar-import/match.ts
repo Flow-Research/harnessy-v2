@@ -227,6 +227,7 @@ export function isEligible(event: StoredEvent, at: Date): boolean {
 		event.status === "confirmed" &&
 		event.response === "accepted" &&
 		!event.jarvisBlock &&
+		event.start !== null &&
 		Date.parse(event.start) >= at.getTime()
 	);
 }
@@ -242,12 +243,12 @@ export interface OccurrenceResult {
  * Merge every copy of one meeting occurrence for one action: link evidence first
  * (`mergeEvidence`), then the schedule, in one place.
  * - Julian's own (organizer) copy is authoritative for the current start and for
- *   cancellation. If it is cancelled, the occurrence is `cancelled` (no signal).
- *   Two organizer copies that disagree on start or status give `conflict`.
+ *   cancellation. If it is cancelled (also as a sparse record), the occurrence is
+ *   `cancelled` (no signal). Organizer copies that disagree give `conflict`.
  * - Without an organizer copy, copies that disagree on the current start or on
  *   cancellation give `conflict`, because no copy can be trusted over another.
- * - Attendance is per copy: an attendee copy that Julian declined stays local, and
- *   the occurrence needs at least one copy that Julian accepted.
+ * - Attendance needs a confirmed copy that Julian accepted. A cancelled copy never
+ *   supplies it, and a decline on one copy stays local to that copy.
  */
 export function mergeOccurrence(
 	copies: readonly StoredEvent[],
@@ -259,12 +260,19 @@ export function mergeOccurrence(
 	if (resolution.state !== "verified" || !resolution.relation) return { resolution };
 	const organizer = copies.filter((event) => event.organizerSelf);
 	const authorities = organizer.length > 0 ? organizer : copies;
-	const schedules = new Set(authorities.map((event) => `${Date.parse(event.start)}|${event.status}`));
+	// Cancellation: the authorities must agree. A sparse cancellation record has no
+	// times, so it is compared on status only.
+	const cancelled = authorities.filter((event) => event.status === "cancelled");
+	if (cancelled.length === authorities.length) return { resolution: { state: "cancelled" } };
+	if (cancelled.length > 0) return { resolution: { state: "conflict" } };
+	// Schedule: the live authorities must agree on the current start.
+	const schedules = new Set(authorities.map((event) => `${Date.parse(event.start ?? "")}|${event.status}`));
 	if (schedules.size > 1) return { resolution: { state: "conflict" } };
 	const authority = authorities[0];
-	if (!authority) return { resolution };
-	if (authority.status === "cancelled") return { resolution: { state: "cancelled" } };
-	const attended = copies.some((event) => event.response === "accepted");
+	if (!authority?.start) return { resolution };
+	// Attendance: a live (confirmed) copy that Julian accepted. A cancelled copy
+	// never supplies attendance, and a decline on one copy stays local to it.
+	const attended = copies.some((event) => event.status === "confirmed" && event.response === "accepted");
 	const eligible =
 		authority.status === "confirmed" &&
 		attended &&

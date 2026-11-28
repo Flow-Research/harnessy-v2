@@ -18,7 +18,14 @@ import {
 	type TaskLookup,
 	tasksFromDescriptors,
 } from "./match.ts";
-import type { AccountReason, LinkDecision, ObservationStore, StoredAccount, StoredEvent } from "./observations.ts";
+import {
+	type AccountReason,
+	type LinkDecision,
+	type ObservationStore,
+	STORE_VERSION,
+	type StoredAccount,
+	type StoredEvent,
+} from "./observations.ts";
 
 const hour = 3_600_000;
 /** The engine scores events up to 168 h ahead. One day back keeps a stable window across a day boundary. */
@@ -149,7 +156,9 @@ async function readEvents(read: CalendarRead, from: string, to: string): Promise
 				calendarId: "primary",
 				singleEvents: true,
 				orderBy: "startTime",
-				showDeleted: false,
+				// Cancelled occurrences must arrive, or a stale copy elsewhere would still score.
+				// Google may return them sparse (ID, series ID, original start, status).
+				showDeleted: true,
 				timeMin: from,
 				timeMax: to,
 				maxResults: PAGE_SIZE,
@@ -178,6 +187,14 @@ export async function importCalendars(options: ImportOptions): Promise<ImportRes
 	const to = new Date(now.getTime() + IMPORT_WINDOW.aheadHours * hour).toISOString();
 	const identities = new Set<string>();
 	const groups = new Set<string>();
+	// Successful reads, built into events only after every account is read, so a
+	// sparse cancellation can be matched with its series in any account.
+	const reads: {
+		readonly index: number;
+		readonly account: string;
+		readonly identity: string;
+		readonly items: Record<string, unknown>[];
+	}[] = [];
 	const accounts: StoredAccount[] = [];
 	const events: StoredEvent[] = [];
 	const summaries: AccountSummary[] = [];
@@ -242,40 +259,74 @@ export async function importCalendars(options: ImportOptions): Promise<ImportRes
 			refuse(outcome.success);
 			continue;
 		}
-		const items = outcome.success;
-		// Not null here: an unbound account was refused above, and a mismatch stopped the read.
-		const identity = consent.identity;
+		reads.push({ index: accounts.length, account, identity: consent.identity, items: outcome.success });
+		accounts.push({ account, state: "read" });
+		summaries.push(emptySummary(account, "read"));
+	}
+	// Raw calendar IDs stay in these maps, in memory, for the length of this call.
+	// An event or series ID maps to its stable calendar UID, first within one
+	// identity, then across identities (Google keeps the IDs of a shared event).
+	const uidWithin = new Map<string, string>();
+	const uidAcross = new Map<string, string>();
+	// Whether Julian organises a series, per identity, for sparse cancellations.
+	const organisedSeries = new Map<string, boolean>();
+	for (const { identity, items } of reads)
+		for (const item of items) {
+			const uid = text(item.iCalUID);
+			const recurring = text(item.recurringEventId);
+			for (const id of [text(item.id), recurring])
+				if (uid && id) {
+					uidWithin.set(`${identity}\u0000${id}`, uid);
+					if (!uidAcross.has(id)) uidAcross.set(id, uid);
+				}
+			if (recurring && record(item.organizer).self === true)
+				organisedSeries.set(`${identity}\u0000${recurring}`, true);
+		}
+	const uidOf = (identity: string, id: string) =>
+		id ? (uidWithin.get(`${identity}\u0000${id}`) ?? uidAcross.get(id)) : undefined;
+	for (const { index, account, identity, items } of reads) {
 		const accountEvents: StoredEvent[] = [];
 		let copies = 0;
 		for (const item of items) {
 			const id = text(item.id);
+			const status = text(item.status);
+			if (!id || (status !== "confirmed" && status !== "tentative" && status !== "cancelled")) continue;
 			const start = instantOf(item.start);
 			const end = instantOf(item.end);
-			const status = text(item.status);
-			if (!id || !start || !end || (status !== "confirmed" && status !== "tentative" && status !== "cancelled"))
-				continue;
+			const recurring = text(item.recurringEventId);
+			const original = recurring ? instantOf(item.originalStartTime) : undefined;
+			// A cancellation may come without its times. It is kept as opaque
+			// cancellation evidence; every other event needs a start and an end.
+			const sparse = !start || !end;
+			if (sparse && status !== "cancelled") continue;
 			// Text stays in these two locals and is gone when the loop turns.
 			const title = text(item.summary);
 			const description = text(item.description);
-			const organizerSelf = record(item.organizer).self === true;
+			const organizerSelf =
+				record(item.organizer).self === true ||
+				(sparse && recurring !== "" && organisedSeries.get(`${identity}\u0000${recurring}`) === true);
 			const markers = parseMarkers(`${title}\n${description}`, salt);
 			const candidates = heuristicCandidates(title, description, descriptors);
-			const recurring = text(item.recurringEventId);
-			const original = recurring ? instantOf(item.originalStartTime) : undefined;
-			// Event, series and copy keys come from the verified primary identity, not the
-			// folder, so a decision still applies when another folder reads the same calendar.
-			const copyGroup = keyed(salt, "ical", text(item.iCalUID) || `${identity}:${id}`, original?.iso ?? start.iso);
+			// One meeting seen through several accounts shares one copy group: the
+			// stable calendar UID, plus the original start for a recurring occurrence.
+			// A one-time meeting keeps its group when it moves.
+			const uid = text(item.iCalUID) || uidOf(identity, recurring) || uidOf(identity, id) || `${identity}:${id}`;
+			const copyGroup = recurring
+				? keyed(salt, "ical", uid, "occurrence", original?.iso ?? start?.iso ?? `event:${id}`)
+				: keyed(salt, "ical", uid, "once");
 			if (groups.has(copyGroup)) copies++;
 			groups.add(copyGroup);
+			// Event and series keys come from the verified primary identity, not the
+			// folder, so a decision still applies when another folder reads the same calendar.
 			accountEvents.push({
 				key: keyed(salt, "event", identity, id),
 				account,
 				copyGroup,
 				series: recurring ? keyed(salt, "series", identity, recurring) : null,
 				occurrence: original?.iso ?? null,
-				start: start.iso,
-				end: end.iso,
-				allDay: start.allDay,
+				start: start?.iso ?? null,
+				end: end?.iso ?? null,
+				allDay: start?.allDay ?? false,
 				status,
 				response: responseOf(item, organizerSelf),
 				organizerSelf,
@@ -287,9 +338,8 @@ export async function importCalendars(options: ImportOptions): Promise<ImportRes
 				candidates: candidates.slice(0, MAX_LINKS_PER_EVENT).map((actionId) => actionKey(salt, actionId)),
 			});
 		}
-		accounts.push({ account, state: "read" });
 		events.push(...accountEvents);
-		summaries.push(summarise(account, accountEvents, copies, { salt, decisions, descriptors, taskLookup }, now));
+		summaries[index] = summarise(account, accountEvents, copies, { salt, decisions, descriptors, taskLookup }, now);
 	}
 	for (const { index, account, identity } of failed) {
 		if (!identities.has(identity)) continue;
@@ -299,7 +349,7 @@ export async function importCalendars(options: ImportOptions): Promise<ImportRes
 	const body = { accounts, events };
 	const fingerprint = createHash("sha256").update(JSON.stringify(body)).digest("hex");
 	return {
-		store: { version: 2, importedAt: now.toISOString(), window: { from, to }, fingerprint, ...body },
+		store: { version: STORE_VERSION, importedAt: now.toISOString(), window: { from, to }, fingerprint, ...body },
 		changed: fingerprint !== options.previousFingerprint,
 		accounts: summaries,
 	};
@@ -339,7 +389,7 @@ function summarise(
 		response[event.response]++;
 		relation[event.relation]++;
 		if (isEligible(event, now)) flags.eligible++;
-		if (Date.parse(event.start) < now.getTime()) flags.past++;
+		if (event.start !== null && Date.parse(event.start) < now.getTime()) flags.past++;
 		if (event.allDay) flags.allDay++;
 		if (event.series) flags.recurring++;
 		if (event.organizerSelf) flags.organizerSelf++;

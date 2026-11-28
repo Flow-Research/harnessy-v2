@@ -1,6 +1,6 @@
 import type { Availability, CalendarSignal, PriorityProviders } from "../tasks/priority-evidence.ts";
 import { type EvidenceState, keyDecisions, mergeOccurrence, NO_TASKS, subjectOf, type TaskLookup } from "./match.ts";
-import type { LinkDecision, ObservationStore, StoredEvent } from "./observations.ts";
+import { type LinkDecision, type ObservationStore, STORE_VERSION, type StoredEvent } from "./observations.ts";
 
 // The engine's own provider types from `tasks/priority-evidence.ts`.
 export type { Availability, CalendarSignal };
@@ -35,6 +35,9 @@ export function calendarEvidence(options: CalendarProviderOptions, actionId: str
 	const age = store ? at.getTime() - Date.parse(store.importedAt) : Number.NaN;
 	if (!store || !(age >= 0 && age <= (options.maxAgeMs ?? OBSERVATIONS_MAX_AGE_MS)))
 		return { state: "unavailable", signals: [] };
+	// A store written before version 3 groups one-time copies by start and lacks
+	// cancellations. It cannot prove anything until the next import replaces it.
+	if (store.version !== STORE_VERSION) return { state: "unavailable", signals: [] };
 	// No account read means nothing was checked, even when no account failed.
 	if (!store.accounts.some((account) => account.state === "read")) return { state: "unavailable", signals: [] };
 	const subject = subjectOf(options.salt, actionId, options.taskLookup ?? NO_TASKS);
