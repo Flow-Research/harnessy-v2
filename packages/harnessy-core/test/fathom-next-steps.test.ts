@@ -176,28 +176,84 @@ describe("extractNextSteps: owner forms", () => {
 
 	it("knows which short texts are names", () => {
 		for (const name of [
-			"Ada",
-			"Ada Obi",
-			"Ada O.",
-			"Ada (Acme)",
-			"Ada (Ward 4)",
-			"Ada & Sam",
-			"Ada and Sam Eze",
-			"All",
-			"Design Team",
+			"Ireti",
+			"Ireti Bassey",
+			"Ireti B.",
+			"B. Ireti Bassey",
+			"Ireti (Lagos office)",
+			"Ireti (Floor 2)",
+			"Ireti + Uche",
+			"Ireti / Uche Bassey",
+			"Everyone",
+			"Finance Team",
+			// A day or a month with a second name is a person.
+			"Sunday Adeyemi",
+			"May Okafor",
+			"April Jones",
+			"Friday Okon & June Eze",
+			"Jan Wit",
 		])
 			expect(isOwnerName(name), name).toBe(true);
 		for (const text of [
-			"Timeline",
-			"Follow-up",
-			"Fri, 6 Nov",
-			"Speaker 1",
-			"the team",
-			"Ada &",
-			"Next",
-			"Ada to send it",
+			"Deadlines",
+			"Follow-ups",
+			"Tue, 8 Dec",
+			"Room 4",
+			"our team",
+			"Ireti +",
+			"& Uche",
+			// A day or a month alone, also on one side of "&".
+			"Friday",
+			"May",
+			"Sept",
+			"Ireti & Friday",
+			"May Timeline",
+			// Label words in any place.
+			"Housekeeping",
+			"Open Items",
+			"Parking Lot",
+			"Hiring Reminders",
+			"Outstanding",
+			"Team Wins",
+			"Admin",
+			"General Logistics",
+			// Initials alone name nobody.
+			"T. B. D.",
+			"N. A.",
+			"Ireti to call them",
 		])
 			expect(isOwnerName(text), text).toBe(false);
+	});
+
+	it("always reads a known name as an owner", () => {
+		const known = new Set(["may", "ops desk", "room 4 crew"]);
+		for (const name of ["May", " may ", "Ops  Desk", "Room 4 Crew"])
+			expect(isOwnerName(name, false, known), name).toBe(true);
+		expect(isOwnerName("June", false, known)).toBe(false);
+		const summary = [
+			"### Next Steps",
+			"- **May:**",
+			"    - Send the rota.",
+			"- Room 4 Crew: Move the desks.",
+			"- **June:**",
+			"    - Order the paper.",
+			"- **Hiring:**",
+			"    - Call the two people.",
+		].join("\n");
+		const read = (knownNames?: ReadonlyArray<string>) =>
+			extractNextSteps(summary, MONDAY, { knownNames }).map((step) => [step.owner, step.text]);
+		expect(read()).toEqual([
+			[null, "Send the rota."],
+			[null, "Room 4 Crew: Move the desks."],
+			[null, "Order the paper."],
+			[null, "Call the two people."],
+		]);
+		expect(read(["May", "Room 4 Crew", ""])).toEqual([
+			["May", "Send the rota."],
+			["Room 4 Crew", "Move the desks."],
+			[null, "Order the paper."],
+			[null, "Call the two people."],
+		]);
 	});
 });
 
@@ -476,12 +532,19 @@ describe("dueFromPhrase", () => {
 		// At a meeting on that same day of the week, "EOD" or "today" means that day. Without them: 7 days later.
 		expect(due("Send it by EOD Friday", "2026-12-04")).toBe("2026-12-04");
 		expect(due("Send it by COB Friday", "2026-12-04")).toBe("2026-12-04");
+		// "EOD" after the day name is the same.
+		expect(due("Send it by Wednesday EOD", "2026-12-02")).toBe("2026-12-02");
+		expect(due("Send it by Wednesday, end of day", "2026-12-02")).toBe("2026-12-02");
+		expect(due("Send it on Wednesday COB", "2026-12-02")).toBe("2026-12-02");
+		expect(due("Send it by Wednesday evening", "2026-12-02")).toBe("2026-12-09");
+		expect(due("Send it by Thursday EOD", "2026-12-02")).toBe("2026-12-03");
 		expect(due("Send it by end of day Friday", "2026-12-04")).toBe("2026-12-04");
 		expect(due("Send it today, by Friday", "2026-12-04")).toBe("2026-12-04");
 		expect(due("Send it by Friday", "2026-12-04")).toBe("2026-12-11");
 		expect(due("Send it by EOD Friday", "2026-12-03")).toBe("2026-12-04");
 		// A day and a month next to the day of the week give the date, and the two must agree.
-		expect(dueFromPhrase("Send it by Wed 9 Dec.", MONDAY)).toEqual({ due: "2026-12-09", dueText: "by Wed 9 Dec" });
+		expect(dueFromPhrase("Send it by Tue 8 Dec.", MONDAY)).toEqual({ due: "2026-12-08", dueText: "by Tue 8 Dec" });
+		expect(due("Send it by Wed 9 Dec")).toBe("2026-12-09");
 		expect(due("Send it by Wednesday, December 9th")).toBe("2026-12-09");
 		expect(due("Send it on Wednesday the 9th of December")).toBe("2026-12-09");
 		expect(due("Send it by Tue 9 Dec")).toBeNull();
@@ -490,7 +553,19 @@ describe("dueFromPhrase", () => {
 		expect(due("Send it Dec 9 (Wednesday)")).toBe("2026-12-09");
 		expect(due("Send it Dec 9 (Thursday)")).toBeNull();
 		// A negation in the clause, or "after" before the date: not a deadline.
-		expect(due("Do not send it on Friday")).toBeNull();
+		expect(due("Do not post the minutes on Thursday")).toBeNull();
+		// "after" earlier in the same clause: the day belongs to the other thing.
+		expect(due("Send the notes after the review on Friday")).toBeNull();
+		expect(due("Call the bank after the audit, on Dec 9")).toBe("2026-12-09");
+		expect(due("After the audit, send the notes by Friday")).toBe("2026-12-04");
+		expect(due("Meet again after lunch tomorrow")).toBeNull();
+		// Two days joined by "or".
+		expect(due("Send it by Friday or Monday")).toBeNull();
+		expect(due("Send it on Tuesday or on Thursday")).toBeNull();
+		expect(due("Send it by Dec 3 or Dec 4")).toBeNull();
+		expect(due("Send it tomorrow or next week")).toBeNull();
+		expect(due("Send it by Friday or sooner")).toBe("2026-12-04");
+		expect(due("Send the plan or the draft by Friday")).toBe("2026-12-04");
 		expect(due("Don't publish before Dec 5")).toBeNull();
 		expect(due("Publish not before Dec 5")).toBeNull();
 		expect(due("Publish after Dec 5")).toBeNull();
@@ -525,10 +600,11 @@ describe("dueFromPhrase", () => {
 		expect(due("Prepare next week's agenda")).toBeNull();
 		expect(due("Send it by the end of the week after next")).toBeNull();
 		// A day of the week next to "next week" is that day of next week.
-		expect(dueFromPhrase("Send the plan next week (Thursday).", MONDAY)).toEqual({
-			due: "2026-12-10",
-			dueText: "next week (Thursday",
+		expect(dueFromPhrase("Send the plan next week (Wednesday).", MONDAY)).toEqual({
+			due: "2026-12-09",
+			dueText: "next week (Wednesday",
 		});
+		expect(due("Send the plan next week (Thursday)")).toBe("2026-12-10");
 		expect(due("Send the plan next week on Thursday")).toBe("2026-12-10");
 		expect(due("Meet Tuesday next week")).toBe("2026-12-08");
 		expect(due("Meet Tuesday, next week")).toBe("2026-12-08");

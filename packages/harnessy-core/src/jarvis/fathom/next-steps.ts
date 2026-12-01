@@ -152,11 +152,22 @@ const LABEL_WORDS = new Set(
 		"summary context agenda topic topics open pending immediate short-term long-term ongoing general other " +
 		"misc option problem solution scope process rationale challenge precedent phase step stage milestone " +
 		"priority before after during then also today tomorrow week month date due by on " +
-		"monday tuesday wednesday thursday friday saturday sunday mon tue tues wed thu thur thurs fri sat sun " +
-		"january february march april may june july august september october november december " +
-		"jan feb mar apr jun jul aug sep sept oct nov dec " +
+		"housekeeping reminder reminders logistics hiring outstanding wins miscellaneous others admin " +
+		"followups follow-ups items parking lot " +
 		"plan plans budget target targets completion roadmap overview background deliverable deliverables " +
 		"dependency dependencies question questions pricing"
+	).split(" "),
+);
+/**
+ * Names of days and months. Many are also first names ("Sunday Adeyemi", "May
+ * Okafor", "April Jones"), so one of them with a second name is an owner. One
+ * of them alone ("Friday:") is a label.
+ */
+const DATE_WORDS = new Set(
+	(
+		"monday tuesday wednesday thursday friday saturday sunday mon tue tues wed thu thur thurs fri sat sun " +
+		"january february march april may june july august september october november december " +
+		"jan feb mar apr jun jul aug sep sept oct nov dec"
 	).split(" "),
 );
 /** Verbs that start an instruction ("Talk to the team"). They are not an owner before "to" or "will". */
@@ -190,12 +201,18 @@ const isThing = (word: string): boolean =>
 const JOINERS = new Set(["&", "and", "+", "/"]);
 const NAME_WORD = /^\p{Lu}[\p{L}\p{M}.'’-]*$/u;
 
+/** A name as `fathom.known_names` and the owner test compare it: trimmed, lower case, single spaces. */
+const nameKey = (value: string): string => value.trim().replace(/\s+/gu, " ").toLowerCase();
+
 /**
- * True for a short text that reads as one or more names: "Ada", "Ada Obi",
- * "Ada (Acme)", "Ada & Sam", "All", "Design Team". A text with a digit, a
- * lower-case word or a label word ("Timeline") is not a name.
+ * True for a short text that reads as one or more names: "Ngozi", "Ngozi
+ * Eze", "Ngozi (Acme)", "Ngozi & Femi", "All", "Design Team". Not a name: a
+ * text with a digit, a lower-case word, a possessive or a label word
+ * ("Timeline", "Open Items"); a day or a month alone ("Friday"); initials
+ * alone ("T. B. D."). A name in `known` (see `nameKey`) is always a name.
  */
-export const isOwnerName = (value: string, noVerbs = false): boolean => {
+export const isOwnerName = (value: string, noVerbs = false, known?: ReadonlySet<string>): boolean => {
+	if (known?.has(nameKey(value)) === true && value.length <= TASK_OWNER_MAX) return true;
 	const text = value
 		.replace(/\([^()]{1,40}\)/gu, " ")
 		.replace(/\s+/gu, " ")
@@ -203,22 +220,28 @@ export const isOwnerName = (value: string, noVerbs = false): boolean => {
 	if (text.length === 0 || value.length > TASK_OWNER_MAX || /\p{N}/u.test(text)) return false;
 	const words = text.split(" ").map((word) => word.replace(/,$/u, ""));
 	if (words.length > 7) return false;
-	let expectName = true;
+	// The words of the name that is being read: one name for each side of "&" or "and".
+	let part: string[] = [];
+	const isName = (): boolean =>
+		part.length > 0 &&
+		// Initials alone name nobody, and a day or a month alone is a label.
+		!part.every((word) => /^\p{Lu}\.$/u.test(word)) &&
+		!(part.length === 1 && DATE_WORDS.has(part[0]!.toLowerCase().replace(/[.'’]+$/u, "")));
 	for (const word of words) {
 		if (JOINERS.has(word)) {
-			if (expectName) return false;
-			expectName = true;
+			if (!isName()) return false;
+			part = [];
 			continue;
 		}
-		// A possessive is part of a phrase about a thing ("Ada's team"), not a name.
+		// A possessive is part of a phrase about a thing ("Ngozi's team"), not a name.
 		if (!NAME_WORD.test(word) || /['’]s$/iu.test(word)) return false;
 		const lower = word.toLowerCase().replace(/[.'’]+$/u, "");
 		// A label word in any place makes the text a label ("Project Timeline"). An initial ("A.") is not a word.
 		if (!/^\p{Lu}\.$/u.test(word) && LABEL_WORDS.has(lower)) return false;
-		if (expectName && noVerbs && (INSTRUCTION_VERBS.has(lower) || isThing(word))) return false;
-		expectName = false;
+		if (part.length === 0 && noVerbs && (INSTRUCTION_VERBS.has(lower) || isThing(word))) return false;
+		part.push(word);
 	}
-	return !expectName;
+	return isName();
 };
 
 const NAME = "\\p{Lu}[\\p{L}\\p{M}.'’-]*";
@@ -233,9 +256,9 @@ const OWNER_VERB = new RegExp(`^(${NAMES}(?:(?: ?[&+/] ?| and )${NAMES}){0,2}) (
  * than one that waits on a person who does not exist. The text is
  * single-spaced. Only its start is read: an owner has at most 64 characters.
  */
-const ownerByVerb = (text: string): string | null => {
+const ownerByVerb = (text: string, known?: ReadonlySet<string>): string | null => {
 	const found = OWNER_VERB.exec(text.slice(0, 256));
-	return found !== null && INSTRUCTION_VERBS.has(found[2]!) && isOwnerName(found[1]!, true) ? found[1]! : null;
+	return found !== null && INSTRUCTION_VERBS.has(found[2]!) && isOwnerName(found[1]!, true, known) ? found[1]! : null;
 };
 
 const boundedOwner = (owner: string | null): string | null => (owner === null ? null : owner.slice(0, TASK_OWNER_MAX));
@@ -336,9 +359,19 @@ const DATE_AFTER_WEEKDAY = new RegExp(
 	"iu",
 );
 /** A word that turns a date into "not on this day", in the clause before the date. */
-const NEGATION = /\b(?:not|never|don['’]?t|cannot|can['’]t|won['’]t|shouldn['’]t|no earlier than)\b/iu;
-/** Directly before a date: the work is after that day, so the day is not a deadline. */
-const AFTER_LEAD = /\b(?:after|until after|no earlier than) (?:the )?$/iu;
+/**
+ * A word that turns a date into "not on this day" or "later than this day", in
+ * the clause before the date: "do not send on Friday", "after the review on
+ * Friday", "no earlier than Dec 5".
+ */
+const NEGATION = /\b(?:not|never|don['’]?t|cannot|can['’]t|won['’]t|shouldn['’]t|no earlier than|after)\b/iu;
+/** "EOD" after the day name: "by Wednesday EOD". */
+const END_OF_DAY_AFTER = /^,? (?:eod|cob|end of day)\b/iu;
+/** A second day after "or": "by Friday or Monday", "on Dec 5 or 6". The text names two days, so none is taken. */
+const OR_ANOTHER_DAY = new RegExp(
+	`^,? or (?:by |on |this |next |the )?(?:${WEEKDAY}|${MONTH}|tomorrow|today|week|\\d)`,
+	"iu",
+);
 
 const isRealDay = (day: string): boolean => {
 	if (!TASK_DAY.test(day)) return false;
@@ -360,7 +393,8 @@ const daysBetween = (from: string, to: string): number =>
  *
  * Known phrases: an ISO date; "today"; "tomorrow"; "by", "on" or "this" with a
  * weekday (the next such day after the meeting; the meeting's own weekday is 7
- * days later, or the same day with "EOD", "COB", "end of day" or "today");
+ * days later, or the same day with "EOD", "COB" or "end of day" before or
+ * after the day name, or with "today");
  * "next week" (the Monday after the meeting, or the named day of that week:
  * "next week (Thursday)"); "end of week" and "EOW" (the Friday of the
  * meeting's week); "<month> <day>" and "by <day> <month>", with an optional
@@ -368,9 +402,8 @@ const daysBetween = (from: string, to: string): number =>
  * about six months). A day of the week next to a day and a month must agree
  * with it ("by Wed 9 Dec"), and then the day and month give the date.
  *
- * No date when the clause has a negation before the phrase ("do not send on
- * Friday") or when "after", "until after" or "no earlier than" is directly
- * before it ("after Dec 5").
+ * No date when the clause has a negation or the word "after" before the
+ * phrase, and when "or" joins the phrase to a second day.
  */
 export const dueFromPhrase = (
 	input: string,
@@ -391,7 +424,7 @@ export const dueFromPhrase = (
 		const clause = before.slice(
 			Math.max(before.lastIndexOf("."), before.lastIndexOf(";"), before.lastIndexOf(",")) + 1,
 		);
-		if (day === null || NEGATION.test(clause) || AFTER_LEAD.test(before)) unresolved = true;
+		if (day === null || NEGATION.test(clause) || OR_ANOTHER_DAY.test(text.slice(end, end + 40))) unresolved = true;
 		else
 			found.push({
 				day,
@@ -458,7 +491,8 @@ export const dueFromPhrase = (
 					}
 				}
 				// The meeting's own weekday is next week, but "by EOD Friday" at a Friday meeting is that day.
-				const sameDay = match[1] !== undefined || /\btoday\b/iu.test(text);
+				const sameDay =
+					match[1] !== undefined || END_OF_DAY_AFTER.test(text.slice(end, end + 16)) || /\btoday\b/iu.test(text);
 				add(start, end, taskDayAfter(today, (target - weekday + 7) % 7 || (sameDay ? 0 : 7)));
 			}
 		for (const match of text.matchAll(TOMORROW)) add(...whole(match), taskDayAfter(today, 1));
@@ -502,6 +536,11 @@ export const dueFromPhrase = (
 	return { due: first.day, dueText: first.phrase };
 };
 
+export interface NextStepsOptions {
+	/** Names that are always an owner, also when they read as a label or a date (`fathom.known_names`). */
+	readonly knownNames?: ReadonlyArray<string>;
+}
+
 type Section =
 	| { readonly kind: "heading"; readonly level: number }
 	| { readonly kind: "bold" }
@@ -517,7 +556,12 @@ type Section =
  * a line with more than 2,000 characters is skipped, and one section is read
  * for 400 lines. What is found before a limit is returned.
  */
-export const extractNextSteps = (markdown: string, meetingDate: string | null): ReadonlyArray<NextStep> => {
+export const extractNextSteps = (
+	markdown: string,
+	meetingDate: string | null,
+	options: NextStepsOptions = {},
+): ReadonlyArray<NextStep> => {
+	const known = new Set((options.knownNames ?? []).map(nameKey).filter((name) => name.length > 0));
 	const steps: NextStep[] = [];
 	const seen = new Map<string, number>();
 	let section = null as Section | null;
@@ -586,16 +630,16 @@ export const extractNextSteps = (markdown: string, meetingDate: string | null): 
 			colon >= 1 && colon <= 64 && text[colon + 1] === " " && colon + 2 < text.length
 				? { name: text.slice(0, colon).trim(), body: text.slice(colon + 2) }
 				: null;
-		if (lead !== null && isOwnerName(lead.name)) return { owner: lead.name, body: lead.body };
+		if (lead !== null && isOwnerName(lead.name, false, known)) return { owner: lead.name, body: lead.body };
 		// A label that is not a name ("Fri, 6 Nov: Ada to send …") stays in the text.
-		const owner = ownerByVerb(text) ?? (lead === null ? null : ownerByVerb(lead.body));
+		const owner = ownerByVerb(text, known) ?? (lead === null ? null : ownerByVerb(lead.body, known));
 		return owner === null ? null : { owner, body: text };
 	};
 	/** `Name:` alone. Null when the text is not a line of that form. */
 	const groupLine = (text: string): { readonly owner: string | null; readonly stem: string } | null => {
 		if (!text.endsWith(":")) return null;
 		const stem = text.slice(0, -1).trim();
-		return { owner: isOwnerName(stem) ? stem : null, stem };
+		return { owner: isOwnerName(stem, false, known) ? stem : null, stem };
 	};
 	const lines = markdown.slice(0, NEXT_STEPS_SUMMARY_CHARS_MAX).split(/\r?\n/u, NEXT_STEPS_SUMMARY_LINES_MAX);
 	for (const [index, raw] of lines.entries()) {
@@ -628,7 +672,8 @@ export const extractNextSteps = (markdown: string, meetingDate: string | null): 
 			if (current.kind === "bullet" || (start.length < raw.length && !bold)) continue;
 			const text = clean(raw);
 			// An owner line: "Ada:", "**Ada:**" or a bold "**Ada Obi**" with no colon.
-			const group = groupLine(text) ?? (bold && isOwnerName(text) ? { owner: text, stem: text } : null);
+			const group =
+				groupLine(text) ?? (bold && isOwnerName(text, false, known) ? { owner: text, stem: text } : null);
 			// A section that a bold line opened ends at the next bold line that is not an owner line.
 			if (current.kind === "bold" && bold && group?.owner == null) {
 				open(null);
