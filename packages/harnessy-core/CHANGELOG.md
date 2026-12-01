@@ -39,6 +39,12 @@
   fails with `service_too_old` when the service does not offer the capability.
   A queued edit, and each change queued after it, stays in the queue while
   the sync sends the earlier changes and reports `heldBack`.
+- A task write with no sync set up reports `mode: "local"` (it was `remote`).
+  An absent token file gives `missing_token` with no local write, as an empty
+  one does (it was applied locally and queued).
+- When the service answers a queued promote, or a brief ingest with minted
+  ids, with an item that it already holds under another id, the sync sends
+  the later queued changes for that item with the id of the service.
 - The tasks service answers 500, not 400, for a fault that is not a refusal
   and for a code that it does not know.
 - A request to the tasks service times out after 10 seconds. A timeout counts

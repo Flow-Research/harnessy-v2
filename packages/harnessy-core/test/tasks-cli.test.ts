@@ -174,7 +174,8 @@ describe("harnessy jarvis tasks edit, snooze, chased, pin and unpin", () => {
 			"--importance",
 			"i2",
 		]);
-		expect(output).toMatchObject({ ok: true, mode: "remote", revision: 2 });
+		// No sync is set up in this test, so the write is local only.
+		expect(output).toMatchObject({ ok: true, mode: "local", revision: 2 });
 		expect(output.item).toMatchObject({ id, title: "Signed SOW from Tjaart", dueAuthority: "human" });
 		expect(only(file)).toMatchObject({
 			title: "Signed SOW from Tjaart",

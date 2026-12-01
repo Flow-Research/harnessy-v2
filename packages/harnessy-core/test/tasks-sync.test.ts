@@ -7,6 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushTasksQueue } from "../src/jarvis/tasks/capture.ts";
 import { startTasksHttpServer, type TasksHttpServer } from "../src/jarvis/tasks/http.ts";
+import { candidatesFromExtracted, parsePromote, promoteTask } from "../src/jarvis/tasks/ingest.ts";
 import { TASK_PERMANENT_REFUSAL_CODES, TaskRefused, TasksState } from "../src/jarvis/tasks/store.ts";
 import {
 	applyMutation,
@@ -24,6 +25,7 @@ import {
 	TaskServiceTooOld,
 	type TasksTransport,
 } from "../src/jarvis/tasks/sync.ts";
+import { extractBriefTasks } from "../src/read-model/followups.ts";
 
 /** Set to make the safety copy fail, as a full or read-only disk would. */
 const copyFails = vi.hoisted(() => ({ value: false }));
@@ -1104,5 +1106,189 @@ describe("safety copy before a snapshot replaces unqueued local changes", () => 
 		}
 		expect(readFileSync(localFile, "utf8")).toBe(cache);
 		expect(copies(localFile)).toEqual([]);
+	});
+});
+
+describe("a minted id that the service answers with another id", () => {
+	const M = "aaaa1111-aaaa-4aaa-8aaa-aaaa1111aaaa";
+	const fingerprint = "d".repeat(64);
+	const source = {
+		kind: "status-md" as const,
+		path: "/work/alpha/status.md",
+		displayRef: "alpha status",
+		briefDate: null,
+	};
+	const candidate = {
+		id: M,
+		title: "Ship the alpha",
+		status: "todo" as const,
+		owner: null,
+		due: null,
+		line: 7,
+		fingerprint,
+		displayRef: "alpha status",
+	};
+	const promote: QueuedMutation = { op: "promote", candidate, source };
+	const outcome: QueuedMutation = { op: "outcome", id: M, outcome: "done" };
+
+	/** The service already holds the same item under its own id; the cache of the Mac does not. */
+	const setup = async () => {
+		const started = await start();
+		const { id: _minted, ...theirs } = candidate;
+		const S = new TasksState(started.remoteFile).ingest([theirs], source).items[0]!.id;
+		expect(S).not.toBe(M);
+		const offline = { endpoint: "http://127.0.0.1:1", tokenFile: started.tokenFile };
+		const queue = (mutation: QueuedMutation, applyLocal: (state: TasksState) => unknown) =>
+			applyMutation({ tasksFile: started.localFile, config: offline, mutation, applyLocal });
+		return { ...started, S, queue, config: { endpoint: started.server.url, tokenFile: started.tokenFile } };
+	};
+	const promoteLocally = (state: TasksState) => promoteTask(state, parsePromote({ candidate, source }));
+	const expectApplied = (remoteFile: string, localFile: string, S: string) => {
+		const remote = new TasksState(remoteFile).read();
+		expect(remote.items.map((item) => [item.id, item.status, item.outcome])).toEqual([[S, "done", "done"]]);
+		// The cache has the item of the service, and no orphan under the minted id.
+		expect(new TasksState(localFile).read()).toEqual(remote);
+		expect(existsSync(defaultRejectedPath(localFile))).toBe(false);
+		expect(readQueue(defaultQueuePath(localFile)).items).toHaveLength(0);
+	};
+
+	it("applies the action that follows an offline promote to the item of the service", async () => {
+		const { remoteFile, localFile, config, S, queue } = await setup();
+		expect((await queue(promote, promoteLocally)).mode).toBe("queued");
+		expect((await queue(outcome, (state) => state.applyOutcome(M, "done"))).mode).toBe("queued");
+		expect(new TasksState(localFile).read().items.map((item) => [item.id, item.status])).toEqual([[M, "done"]]);
+		const synced = await syncTasks({ tasksFile: localFile, config });
+		expect(synced).toMatchObject({ replayed: 2, rejected: 0, remaining: 0 });
+		expectApplied(remoteFile, localFile, S);
+	});
+
+	it("keeps the mapping when the replay stops between the promote and the action", async () => {
+		// A failure of the action: nothing is committed, and the next sync finds the mapping again.
+		const first = await setup();
+		await first.queue(promote, promoteLocally);
+		await first.queue(outcome, (state) => state.applyOutcome(M, "done"));
+		let failed = false;
+		const flaky: TasksTransport = {
+			request: async (request) => {
+				if (request.path === "/v1/tasks/outcome" && !failed) {
+					failed = true;
+					return { status: 500, body: { ok: false, error: "unwritable" } };
+				}
+				return fetchTransport.request(request);
+			},
+		};
+		await expect(
+			syncTasks({ tasksFile: first.localFile, config: first.config, transport: flaky }),
+		).rejects.toMatchObject({ code: "unwritable" });
+		expect(readQueue(defaultQueuePath(first.localFile)).items).toEqual([promote, outcome]);
+		await syncTasks({ tasksFile: first.localFile, config: first.config });
+		expectApplied(first.remoteFile, first.localFile, first.S);
+
+		// The promote is committed and the action stays in the queue: it is queued while the sync is in flight.
+		const second = await setup();
+		await second.queue(promote, promoteLocally);
+		let queued = false;
+		const during: TasksTransport = {
+			request: async (request) => {
+				if (request.path === "/v1/tasks/promote" && !queued) {
+					queued = true;
+					await second.queue(outcome, (state) => state.applyOutcome(M, "done"));
+				}
+				return fetchTransport.request(request);
+			},
+		};
+		const synced = await syncTasks({ tasksFile: second.localFile, config: second.config, transport: during });
+		expect(synced).toMatchObject({ replayed: 1, remaining: 1, rejected: 0 });
+		// The waiting action now names the item of the service, and the cache has no item under the minted id.
+		expect(readQueue(defaultQueuePath(second.localFile)).items).toEqual([{ ...outcome, id: second.S }]);
+		expect(new TasksState(second.localFile).read().items.map((item) => [item.id, item.status])).toEqual([
+			[second.S, "done"],
+		]);
+		expect(new TasksState(second.remoteFile).read().items[0]!.status).toBe("todo");
+		await syncTasks({ tasksFile: second.localFile, config: second.config });
+		expectApplied(second.remoteFile, second.localFile, second.S);
+	});
+
+	it("maps the id for a direct action, for a close-out and for a brief ingest with minted ids", async () => {
+		// A direct action behind a queued promote.
+		const direct = await setup();
+		await direct.queue(promote, promoteLocally);
+		const applied = await applyMutation({
+			tasksFile: direct.localFile,
+			config: direct.config,
+			mutation: { op: "edit", id: M, set: { owner: "Ada" } },
+			applyLocal: () => {
+				throw new Error("unexpected local fallback");
+			},
+		});
+		expect(applied).toMatchObject({ mode: "remote", rejected: 0 });
+		expect(new TasksState(direct.remoteFile).read().items.map((item) => [item.id, item.owner])).toEqual([
+			[direct.S, "Ada"],
+		]);
+		expect(new TasksState(direct.localFile).read()).toEqual(new TasksState(direct.remoteFile).read());
+
+		// A brief whose item the service already holds under another id, then a close-out on the minted id.
+		const { server, remoteFile, localFile, tokenFile } = await start();
+		const markdown = "## Decisions and Actions for You\n\n1. **Settle the plan.**\n";
+		const remote = new TasksState(remoteFile);
+		const S = remote.ingest(candidatesFromExtracted("brief", extractBriefTasks(markdown), "brief 2026-12-01"), {
+			kind: "brief",
+			path: "remote-brief/2026-12-01.md",
+			displayRef: "brief 2026-12-01",
+			briefDate: "2026-12-01",
+		}).items[0]!;
+		const state = new TasksState(localFile);
+		const queuePath = defaultQueuePath(localFile);
+		enqueueMutation(
+			queuePath,
+			{ op: "ingest", markdown, date: "2026-12-02", allocations: [{ id: M, fingerprint: S.fingerprint! }] },
+			state,
+		);
+		enqueueMutation(
+			queuePath,
+			{ op: "closeout", outcomes: [{ id: M, outcome: "delegated", owner: "Seyi" }], resolve: [] },
+			state,
+		);
+		const synced = await syncTasks({ tasksFile: localFile, config: { endpoint: server.url, tokenFile } });
+		expect(synced).toMatchObject({ replayed: 2, rejected: 0, remaining: 0 });
+		expect(remote.read().items.map((item) => [item.id, item.status, item.owner])).toEqual([
+			[S.id, "waiting", "Seyi"],
+		]);
+		expect(new TasksState(localFile).read()).toEqual(remote.read());
+	});
+});
+
+describe("local mode and the token file", () => {
+	it("reports mode local when no sync is set up", async () => {
+		const { localFile } = await start();
+		const applied = await applyMutation({
+			tasksFile: localFile,
+			mutation: { op: "add", fields: { title: "Local only" } },
+			applyLocal: (state) => state.add({ title: "Local only" }),
+		});
+		expect(applied).toMatchObject({ mode: "local", revision: 1, rejected: 0 });
+		expect(existsSync(defaultQueuePath(localFile))).toBe(false);
+	});
+
+	it("refuses missing_token for an absent or empty token file, without a local write", async () => {
+		const { server, localFile, root } = await start();
+		const empty = join(root, "empty-token");
+		writeFileSync(empty, "  \n", { mode: 0o600 });
+		for (const tokenFile of [join(root, "no-such-token"), empty]) {
+			const config = { endpoint: server.url, tokenFile };
+			const applied = applyMutation({
+				tasksFile: localFile,
+				config,
+				mutation: { op: "add", fields: { title: "No token" } },
+				applyLocal: () => {
+					throw new Error("must not apply locally");
+				},
+			});
+			await expect(applied, tokenFile).rejects.toBeInstanceOf(TaskRefused);
+			await expect(applied).rejects.toMatchObject({ code: "missing_token" });
+			await expect(syncTasks({ tasksFile: localFile, config })).rejects.toMatchObject({ code: "missing_token" });
+		}
+		expect(existsSync(localFile)).toBe(false);
+		expect(existsSync(defaultQueuePath(localFile))).toBe(false);
 	});
 });

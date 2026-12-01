@@ -62,7 +62,10 @@ run does this automatically after a brief is published.
 These commands change one stored item. Each command sends the change to the
 hosted store first. If the hosted store is not reachable, the command applies
 the change to the local cache and puts it in the sync queue. The output is
-`{ "ok": true, "item": {...}, "mode": "remote" | "queued", "revision": N }`.
+`{ "ok": true, "item": {...}, "mode": "remote" | "queued" | "local", "revision": N }`.
+`mode` is `local` when no sync is set up: the change is in the local file only.
+If the token file is absent or empty, the command fails with `missing_token`
+and writes nothing.
 
 `edit` changes the fields that you give.
 
@@ -179,6 +182,12 @@ sends, so its commands fail after the write has arrived on the service.
   - If the file is damaged, the sync moves it to
     `tasks-sync-rejected.damaged-<UTC time>.json`, starts a new file and
     gives the path in `rejectedQuarantined`.
+- **Items that the service already has.** A change that was queued offline can
+  create an item that the service already holds under another id. The service
+  then returns its own item. The sync sends each later queued change for that
+  item with the id of the service, and a change that stays in the queue is
+  rewritten with that id. After the sync the cache has only the item of the
+  service.
 - **Safety copies.** A sync replaces the cache with the hosted copy. If the
   cache has changes that were never queued, also when the queue holds other
   changes, the sync first copies the cache to

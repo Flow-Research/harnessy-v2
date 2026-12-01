@@ -33,6 +33,7 @@ import {
 	defaultTasksFile,
 	type FollowupInput,
 	parseTasksStore,
+	TASK_ID,
 	TASK_PERMANENT_REFUSAL_CODES,
 	type TaskEdit,
 	type TaskOutcome,
@@ -261,8 +262,9 @@ export const homeTasksSyncConfig = (homeRoot: string, env: NodeJS.ProcessEnv = p
 	});
 
 export const readSyncToken = (tokenFile: string): string => {
-	const token = readFileSync(tokenFile, "utf8").trim();
-	if (token.length === 0) throw new TaskRefused("missing_token");
+	// An absent or unreadable token file is a setup fault, like an empty one. It is not "service not reachable".
+	const token = Result.getOrUndefined(Result.try(() => readFileSync(tokenFile, "utf8").trim()));
+	if (token === undefined || token.length === 0) throw new TaskRefused("missing_token");
 	return token;
 };
 
@@ -511,6 +513,7 @@ const commitReplay = (
 	revisionBeforePull: number,
 	replayed: ReadonlyArray<QueuedMutation>,
 	rejected: ReadonlyArray<RejectedMutation> = [],
+	aliases: IdAliases = new Map(),
 ): { readonly quarantined?: string } =>
 	state.runExclusive(() => {
 		const succeededKeys = new Set(replayed.map(mutationKey));
@@ -519,7 +522,11 @@ const commitReplay = (
 		const localRevision = state.read().revision;
 		// A concurrent online edit can commit locally while the older GET response is in flight.
 		if (!pending.length && localRevision !== revisionBeforePull && localRevision > snapshot.revision) return {};
-		const remaining = pending.filter((item) => !doneKeys.has(mutationKey(item)));
+		// A mutation that stays in the queue keeps the id mapping of this replay: it is written with the
+		// id of the service, so a later replay (after a stop, or of a held-back mutation) finds its item.
+		const remaining = pending
+			.filter((item) => !doneKeys.has(mutationKey(item)))
+			.map((item) => withAliases(item, aliases));
 		const rejectedPath = defaultRejectedPath(state.file);
 		let known: ReadonlyArray<RejectedMutation> = [];
 		let quarantined: string | undefined;
@@ -768,6 +775,58 @@ const replayOne = async (
 };
 
 /**
+ * Ids that the service answered with another id. A promote, or a brief ingest
+ * with minted ids, can meet an item that the service already holds: the service
+ * returns that item and creates nothing. Later mutations that name the minted
+ * id must then name the id of the service.
+ */
+type IdAliases = ReadonlyMap<string, string>;
+
+const aliasId = (id: string, aliases: IdAliases): string => aliases.get(id) ?? id;
+
+/** The mutation with each aliased item id replaced. The same object when nothing changes. */
+const withAliases = (mutation: QueuedMutation, aliases: IdAliases): QueuedMutation => {
+	if (aliases.size === 0) return mutation;
+	switch (mutation.op) {
+		case "outcome":
+		case "resolve":
+		case "edit":
+			return aliases.has(mutation.id) ? { ...mutation, id: aliasId(mutation.id, aliases) } : mutation;
+		case "closeout":
+			return mutation.outcomes.some((entry) => aliases.has(entry.id)) ||
+				(mutation.resolve ?? []).some((entry) => aliases.has(entry.id))
+				? {
+						...mutation,
+						outcomes: mutation.outcomes.map((entry) => ({ ...entry, id: aliasId(entry.id, aliases) })),
+						...(mutation.resolve === undefined
+							? {}
+							: { resolve: mutation.resolve.map((entry) => ({ ...entry, id: aliasId(entry.id, aliases) })) }),
+					}
+				: mutation;
+		default:
+			return mutation;
+	}
+};
+
+const storedId = (value: unknown): string | undefined =>
+	isRecord(value) && typeof value.id === "string" && TASK_ID.test(value.id) ? value.id : undefined;
+
+/** Record the aliases that the answer to one replayed mutation shows. */
+const learnAliases = (mutation: QueuedMutation, body: TasksRemoteResult, aliases: Map<string, string>): void => {
+	if (mutation.op === "promote") {
+		const id = storedId(body.item);
+		if (id !== undefined && id !== mutation.candidate.id) aliases.set(mutation.candidate.id, id);
+		return;
+	}
+	if (mutation.op !== "ingest" || !Array.isArray(body.items)) return;
+	for (const allocation of mutation.allocations ?? []) {
+		const stored = body.items.find((item) => isRecord(item) && item.fingerprint === allocation.fingerprint);
+		const id = storedId(stored);
+		if (id !== undefined && id !== allocation.id) aliases.set(allocation.id, id);
+	}
+};
+
+/**
  * Replay queued mutations in order. A mutation that the service refuses for
  * good is set aside with its error and the replay continues. Any other failure
  * (network, 401, a conflict that a retry did not solve, a server error) stops
@@ -783,17 +842,22 @@ const replayQueue = async (
 	readonly revision: number;
 	readonly replayed: QueuedMutation[];
 	readonly rejected: RejectedMutation[];
+	readonly aliases: IdAliases;
 }> => {
 	let revision = startRevision;
 	const replayed: QueuedMutation[] = [];
 	const rejected: RejectedMutation[] = [];
+	const aliases = new Map<string, string>();
 	for (const mutation of mutations) {
-		const outcome = await replayOne(transport, config, token, mutation, revision).then(
-			(result) => ({ revision: result.revision }),
+		// `mutation` stays as it is in the queue file; the service gets it with the ids that it knows.
+		const sent = withAliases(mutation, aliases);
+		const outcome = await replayOne(transport, config, token, sent, revision).then(
+			(result) => ({ revision: result.revision, body: result.body }),
 			(error: unknown) => ({ error }),
 		);
 		if ("revision" in outcome) {
 			revision = outcome.revision;
+			learnAliases(sent, outcome.body, aliases);
 			replayed.push(mutation);
 			continue;
 		}
@@ -806,7 +870,7 @@ const replayQueue = async (
 			at: new Date().toISOString(),
 		});
 	}
-	return { revision, replayed, rejected };
+	return { revision, replayed, rejected, aliases };
 };
 
 export const syncTasks = async (input: {
@@ -846,6 +910,7 @@ export const syncTasks = async (input: {
 		revisionBeforePull,
 		replay.replayed,
 		replay.rejected,
+		replay.aliases,
 	);
 	const remaining = readQueue(queuePath).items.length;
 	return {
@@ -869,7 +934,8 @@ export const applyMutation = async (input: {
 	readonly applyLocal: (state: TasksState) => unknown;
 	readonly mutationForQueue?: (result: unknown) => QueuedMutation;
 }): Promise<{
-	readonly mode: "remote" | "queued";
+	/** `remote`: saved on the service. `queued`: applied to the cache and queued. `local`: no sync is set up. */
+	readonly mode: "remote" | "queued" | "local";
 	readonly revision: number;
 	readonly result: unknown;
 	/** Queued mutations that the service refused for good while this call replayed the queue. */
@@ -880,7 +946,7 @@ export const applyMutation = async (input: {
 	const state = new TasksState(input.tasksFile);
 	if (input.config === undefined) {
 		const result = input.applyLocal(state);
-		return { mode: "remote", revision: state.read().revision, result, rejected: 0 };
+		return { mode: "local", revision: state.read().revision, result, rejected: 0 };
 	}
 	const transport = input.transport ?? fetchTransport;
 	const queuePath = input.queuePath ?? defaultQueuePath(input.tasksFile);
@@ -902,7 +968,13 @@ export const applyMutation = async (input: {
 				const remote = await getStore(transport, input.config!, token);
 				// Replay any queued work first so this mutation lands on a consistent primary.
 				const replay = await replayQueue(transport, input.config!, token, queue.items, remote.revision);
-				const applied = await replayOne(transport, input.config!, token, input.mutation, replay.revision);
+				const applied = await replayOne(
+					transport,
+					input.config!,
+					token,
+					withAliases(input.mutation, replay.aliases),
+					replay.revision,
+				);
 				const revisionBeforePull = state.read().revision;
 				const latest = await getStore(transport, input.config!, token);
 				commitReplay(
@@ -912,6 +984,7 @@ export const applyMutation = async (input: {
 					revisionBeforePull,
 					[...replay.replayed, input.mutation],
 					replay.rejected,
+					replay.aliases,
 				);
 				return { revision: applied.revision, result: applied.body, rejected: replay.rejected.length };
 			},
