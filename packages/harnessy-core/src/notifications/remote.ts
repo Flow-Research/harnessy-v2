@@ -76,9 +76,29 @@ export interface SendResult {
 	readonly detail: string;
 }
 
+/** Error codes of a connection that was never made, so no request was written. */
+const NOT_CONNECTED: ReadonlySet<string> = new Set([
+	"ECONNREFUSED",
+	"ENOTFOUND",
+	"EAI_AGAIN",
+	"EHOSTUNREACH",
+	"ENETUNREACH",
+]);
+
+const errorCode = (error: unknown): string | undefined => {
+	// Node fetch wraps the connection error in a TypeError with a cause.
+	const cause = error instanceof Error && error.cause instanceof Error ? error.cause : error;
+	return cause instanceof Error && "code" in cause && typeof cause.code === "string" ? cause.code : undefined;
+};
+
 /**
  * POST exactly once, bounded by `timeoutMs`. `retry` says that the failure is
  * one a later attempt can pass: a network error, a timeout, HTTP 429 or a 5xx.
+ *
+ * `delivery` says what a failure means for the message. `none`: the service
+ * certainly did not take it (a 4xx answer, or a connection that was never
+ * made). `unknown`: the service may have taken it (a timeout, a network error
+ * after the request was sent, a 5xx, a redirect or another answer).
  */
 export const postOnce = (
 	fetch: Fetch,
@@ -86,7 +106,7 @@ export const postOnce = (
 	headers: Readonly<Record<string, string>>,
 	body: string,
 	timeoutMs: number,
-): Promise<SendResult & { readonly retry: boolean }> =>
+): Promise<SendResult & { readonly retry: boolean; readonly delivery: "none" | "unknown" }> =>
 	Promise.resolve()
 		.then(() =>
 			fetch(url, { method: "POST", headers, body, signal: AbortSignal.timeout(timeoutMs), redirect: "error" }),
@@ -96,15 +116,18 @@ export const postOnce = (
 				ok: response.status >= 200 && response.status < 300,
 				detail: `HTTP ${response.status}`,
 				retry: response.status === 429 || response.status >= 500,
+				delivery: response.status >= 400 && response.status < 500 ? ("none" as const) : ("unknown" as const),
 			}),
-			(error: unknown) => ({
-				ok: false,
-				detail:
-					error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")
-						? "timed out"
-						: "network error",
-				retry: true,
-			}),
+			(error: unknown) => {
+				const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+				return {
+					ok: false,
+					detail: timedOut ? "timed out" : "network error",
+					retry: true,
+					delivery:
+						!timedOut && NOT_CONNECTED.has(errorCode(error) ?? "") ? ("none" as const) : ("unknown" as const),
+				};
+			},
 		);
 
 /**

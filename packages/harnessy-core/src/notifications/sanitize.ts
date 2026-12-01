@@ -73,6 +73,13 @@ export interface SanitizeOptions {
 	readonly home?: string;
 	/** Exact values that must never appear, such as a configured access token. */
 	readonly secrets?: ReadonlyArray<string>;
+	/**
+	 * `task-content` is for text that the user wrote in the task store. It
+	 * leaves out the two generic rules, `key: value` and "any absolute path",
+	 * because they make an ordinary title unreadable ("Reset password: staging"
+	 * or "Review /docs page"). Every other rule still applies. The default is `all`.
+	 */
+	readonly rules?: "all" | "task-content";
 }
 
 /**
@@ -87,12 +94,14 @@ export const redact = (text: string, options: SanitizeOptions = {}): string => {
 	let out = withoutSecrets(text, [...(options.secrets ?? []), ...registered])
 		.replace(INVISIBLE, "")
 		.replace(CONTROL, " ")
-		.replace(URL_USERINFO, "$1")
-		.replace(SECRET_ASSIGNMENT, "$1$2$3$4<redacted>")
+		.replace(URL_USERINFO, "$1");
+	if (options.rules !== "task-content") out = out.replace(SECRET_ASSIGNMENT, "$1$2$3$4<redacted>");
+	out = out
 		.replace(KNOWN_TOKEN, "<redacted>")
 		.replace(OPAQUE, (run) => (UUID.test(run) || !/\d/u.test(run) || !/[A-Za-z]/u.test(run) ? run : "<redacted>"));
 	for (const home of homeSpellings(options.home ?? ""))
 		out = out.replace(new RegExp(`${escapeRegExp(home)}(?=$|[\\\\/\\s"'\`)>\\]])`, "giu"), "~");
+	if (options.rules === "task-content") return out;
 	// After `~` replacement, so `~/x` stays readable and other absolute paths are hidden.
 	return out.replace(ABSOLUTE_PATH, (_match, before: string, path: string) =>
 		// `//host` is the rest of a URL such as `https://host`, which the boundary already excludes.
@@ -122,15 +131,12 @@ export const headerText = (text: string): string => text.replace(/[^\u0020-\u007
 export const TASK_CONTENT_LIMITS = { title: 80, bodyLines: 12, bodyBytes: 900 } as const;
 
 /**
- * Clean a body that has more than one line, for text that the user wrote in
- * the task store. Each line passes through `redact`, so every rule of
- * `cleanText` still applies to it: secrets, URL credentials, token formats and
- * long opaque strings become `<redacted>`, the home directory becomes `~`,
- * other absolute paths become `<path>`, and control and direction-changing
- * characters are removed. The differences from `cleanText` are these: a line
- * break stays a line break, empty lines are dropped, and the bound is
- * `maxLines` lines and `maxBytes` bytes of UTF-8. Whole lines are dropped from
- * the end to keep the bound. Only a first line that is itself too long is cut.
+ * Clean a body that has more than one line. Each line passes through
+ * `redact` with the rule set of `options`. The differences from `cleanText`
+ * are these: a line break stays a line break, empty lines are dropped, and
+ * the bound is `maxLines` lines and `maxBytes` bytes of UTF-8. Whole lines are
+ * dropped from the end to keep the bound. Only a first line that is itself
+ * too long is cut.
  */
 export const cleanLines = (text: string, maxLines: number, maxBytes: number, options: SanitizeOptions = {}): string => {
 	// Secrets first, on the whole text, so a secret that spans lines still matches.

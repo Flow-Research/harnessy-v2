@@ -1205,32 +1205,72 @@ describe("task content", () => {
 		expect(started[1]?.args.join(" ")).not.toContain("8790");
 	});
 
-	it("gives a fixed code for each reason that the desktop shows nothing", async () => {
-		const start: StartProcess = async () => ({ ok: false, detail: "exit 1" });
+	it("keeps an ordinary title readable, and still redacts a token, URL credentials and the home directory", () => {
+		const clean = (title: string) =>
+			prepareTaskContent({ event: "tasks_digest", title, body: `• ${title}` }, HOME, []);
+		// The generic "key: value" rule and the generic path rule are not used for task text.
+		for (const title of [
+			"Reset password: staging for Ngozi",
+			"Review /docs page",
+			"Rotate the API key = monthly task",
+		])
+			expect(clean(title)).toMatchObject({ title, body: `• ${title}` });
+		// The ordinary notifier still applies both rules.
+		expect(cleanText("Reset password: staging for Ngozi", 80)).toBe("Reset password: <redacted> for Ngozi");
+		expect(cleanText("Review /docs page", 80)).toBe("Review <path> page");
+		const token = fake("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
+		expect(clean(`Revoke ${token} today`).title).toBe("Revoke <redacted> today");
+		expect(clean(`Revoke ${token} today`).body).toBe("• Revoke <redacted> today");
+		expect(clean(`Key ${fake("a1b2c3d4", "e5f6a7b8", "c9d0e1f2", "a3b4c5d6")} leaked`).title).toBe(
+			"Key <redacted> leaked",
+		);
+		expect(clean("Open https://me:hunter2@example.com/x").title).toBe("Open https://example.com/x");
+		expect(clean(`Edit ${HOME}/notes.md`).title).toBe("Edit ~/notes.md");
+		expect(clean("a\u202Eb\u0007c").title).toBe("ab c");
+		// A configured secret is removed here too.
+		expect(
+			prepareTaskContent({ event: "e", title: `Use ${TOKEN}`, body: `x ${TOKEN}` }, HOME, [TOKEN]),
+		).toMatchObject({ title: "Use <redacted>", body: "x <redacted>" });
+	});
+
+	it("gives a fixed code for each reason that the desktop shows nothing, and says if it may have been shown", async () => {
 		const never: StartProcess = async () => {
 			throw new Error("must not start");
+		};
+		const ending = (detail: "exit 1" | "timed out" | "stopped by a signal" | "could not start"): StartProcess => {
+			return async () => ({ ok: false, detail });
 		};
 		expect(await sendTaskContentDesktop({ mode: "off", environment: mac(), start: never }, digest)).toEqual({
 			ok: false,
 			code: "notifications_off",
+			delivery: "none",
 		});
 		expect(await sendTaskContentDesktop({ mode: "terminal", environment: mac(), start: never }, digest)).toEqual({
 			ok: false,
 			code: "desktop_disabled",
+			delivery: "none",
 		});
 		expect(
 			await sendTaskContentDesktop(
 				{ mode: "auto", environment: machine("darwin", { SSH_CONNECTION: "x" }), start: never },
 				digest,
 			),
-		).toEqual({ ok: false, code: "no_display" });
+		).toEqual({ ok: false, code: "no_display", delivery: "none" });
 		expect(await sendTaskContentDesktop({ mode: "desktop", environment: mac([]), start: never }, digest)).toEqual({
 			ok: false,
 			code: "no_desktop_notifier",
+			delivery: "none",
 		});
-		expect(await sendTaskContentDesktop({ mode: "auto", environment: mac(), start }, digest)).toEqual({
+		const run = (detail: Parameters<typeof ending>[0]) =>
+			sendTaskContentDesktop({ mode: "auto", environment: mac(), start: ending(detail) }, digest);
+		expect(await run("exit 1")).toEqual({ ok: false, code: "desktop_exit_1", delivery: "none" });
+		expect(await run("could not start")).toEqual({ ok: false, code: "desktop_could_not_start", delivery: "none" });
+		// A notifier that was stopped can already have shown the notification.
+		expect(await run("timed out")).toEqual({ ok: false, code: "desktop_timed_out", delivery: "unknown" });
+		expect(await run("stopped by a signal")).toEqual({
 			ok: false,
-			code: "desktop_exit_1",
+			code: "desktop_stopped_by_a_signal",
+			delivery: "unknown",
 		});
 	});
 
@@ -1267,8 +1307,50 @@ describe("task content", () => {
 		expect(posted[0]?.headers.Click).toBe(publicUrl);
 		expect(posted[0]?.body).toBe(`${digest.body}\nkey <redacted>`);
 		// A failure is one attempt and a fixed code, with no retry.
-		expect(await sendTaskContentNtfy(deps, digest)).toEqual({ ok: false, code: "ntfy_http_503" });
-		expect(await sendTaskContentNtfy(deps, digest)).toEqual({ ok: false, code: "ntfy_network_error" });
+		expect(await sendTaskContentNtfy(deps, digest)).toEqual({
+			ok: false,
+			code: "ntfy_http_503",
+			delivery: "unknown",
+		});
+		expect(await sendTaskContentNtfy(deps, digest)).toEqual({
+			ok: false,
+			code: "ntfy_network_error",
+			delivery: "unknown",
+		});
 		expect(posted).toHaveLength(3);
+	});
+
+	it("says for each ntfy failure if the push certainly did not arrive", async () => {
+		const outcome = async (result: number | Error) => {
+			const fetch: Fetch = async () => {
+				if (result instanceof Error) throw result;
+				return { status: result };
+			};
+			return sendTaskContentNtfy({ fetch, url: "https://ntfy.example.com/topic", token: TOKEN, home: HOME }, digest);
+		};
+		const caused = (code: string) =>
+			Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error(code), { code }) });
+		// The service refused the request: nothing was delivered.
+		for (const status of [400, 401, 403, 404, 413, 429])
+			expect(await outcome(status)).toEqual({ ok: false, code: `ntfy_http_${status}`, delivery: "none" });
+		// No connection was made, so no request was written.
+		for (const code of ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH"])
+			expect(await outcome(caused(code))).toEqual({ ok: false, code: "ntfy_not_connected", delivery: "none" });
+		// The request may have arrived.
+		for (const status of [500, 502, 503, 504, 301, 302, 100])
+			expect(await outcome(status)).toEqual({ ok: false, code: `ntfy_http_${status}`, delivery: "unknown" });
+		for (const code of ["ECONNRESET", "EPIPE", "UND_ERR_SOCKET"])
+			expect(await outcome(caused(code))).toEqual({ ok: false, code: "ntfy_network_error", delivery: "unknown" });
+		expect(await outcome(new TypeError("fetch failed"))).toEqual({
+			ok: false,
+			code: "ntfy_network_error",
+			delivery: "unknown",
+		});
+		expect(await outcome(Object.assign(new Error("slow"), { name: "TimeoutError" }))).toEqual({
+			ok: false,
+			code: "ntfy_timed_out",
+			delivery: "unknown",
+		});
+		expect(await outcome(204)).toEqual({ ok: true });
 	});
 });
