@@ -320,11 +320,52 @@ describe("extractNextSteps: sections", () => {
 			"## Next Step",
 			"## Next Steps and Owners",
 			"## 🚀 Next Steps",
-			"## Recommended Next Steps",
-			"## Action Items & Next Steps",
+			"## Next Steps: owners",
+			"## Next Steps (this week)",
 			"**Next Steps**",
+			"**Next Steps & Owners:**",
 		])
 			expect(rows(`${title}\n- Ngozi: Share the plan.`), title).toEqual([["Ngozi", "Share the plan."]]);
+		// Other words before "Next Steps" name a different section.
+		for (const title of [
+			"## Roadmap & Next Steps",
+			"## Recommended Next Steps",
+			"## Action Items & Next Steps",
+			"## Next Stepsons",
+			"**Plan and Next Steps**",
+		])
+			expect(rows(`${title}\n- Ngozi: Share the plan.`), title).toEqual([]);
+		// A bullet with a commitment after the colon is not a title, so it opens no section and hides nothing.
+		expect(rows("- **Next Steps:** Ngozi sends it\n  - Femi: Call the bank.")).toEqual([]);
+	});
+
+	it("refuses a label or a possessive as an owner and keeps the items with no owner", () => {
+		for (const text of [
+			"Ada's Team",
+			"Ada’s Team",
+			"Project Timeline",
+			"Budget",
+			"Launch Plan",
+			"Key Risks",
+			"Ada Goals",
+		])
+			expect(isOwnerName(text), text).toBe(false);
+		for (const text of ["David A.", "Ada O. Obi", "Design Team"]) expect(isOwnerName(text), text).toBe(true);
+		const summary = [
+			"### Next Steps",
+			"- **Ada's Team:**",
+			"    - Send the signed form.",
+			"- **Project Timeline:**",
+			"    - Fix the start day.",
+			"- Budget: send the numbers to the bank.",
+			"- Ada's lawyer to send the contract.",
+		].join("\n");
+		expect(rows(summary)).toEqual([
+			[null, "Send the signed form."],
+			[null, "Fix the start day."],
+			[null, "Budget: send the numbers to the bank."],
+			[null, "Ada's lawyer to send the contract."],
+		]);
 	});
 
 	it("keeps an owner from a bold line with no colon, and bullets after text in a list", () => {
@@ -432,6 +473,32 @@ describe("dueFromPhrase", () => {
 		expect(due("Send the notes from today call")).toBeNull();
 		expect(due("Prepare for tomorrow meeting")).toBeNull();
 		expect(due("Meet on Friday afternoon")).toBe("2026-12-04");
+		// At a meeting on that same day of the week, "EOD" or "today" means that day. Without them: 7 days later.
+		expect(due("Send it by EOD Friday", "2026-12-04")).toBe("2026-12-04");
+		expect(due("Send it by COB Friday", "2026-12-04")).toBe("2026-12-04");
+		expect(due("Send it by end of day Friday", "2026-12-04")).toBe("2026-12-04");
+		expect(due("Send it today, by Friday", "2026-12-04")).toBe("2026-12-04");
+		expect(due("Send it by Friday", "2026-12-04")).toBe("2026-12-11");
+		expect(due("Send it by EOD Friday", "2026-12-03")).toBe("2026-12-04");
+		// A day and a month next to the day of the week give the date, and the two must agree.
+		expect(dueFromPhrase("Send it by Wed 9 Dec.", MONDAY)).toEqual({ due: "2026-12-09", dueText: "by Wed 9 Dec" });
+		expect(due("Send it by Wednesday, December 9th")).toBe("2026-12-09");
+		expect(due("Send it on Wednesday the 9th of December")).toBe("2026-12-09");
+		expect(due("Send it by Tue 9 Dec")).toBeNull();
+		expect(due("Send it on Friday, Dec 9")).toBeNull();
+		expect(due("Send it (Thursday, Dec 9)")).toBeNull();
+		expect(due("Send it Dec 9 (Wednesday)")).toBe("2026-12-09");
+		expect(due("Send it Dec 9 (Thursday)")).toBeNull();
+		// A negation in the clause, or "after" before the date: not a deadline.
+		expect(due("Do not send it on Friday")).toBeNull();
+		expect(due("Don't publish before Dec 5")).toBeNull();
+		expect(due("Publish not before Dec 5")).toBeNull();
+		expect(due("Publish after Dec 5")).toBeNull();
+		expect(due("Publish no earlier than Dec 5")).toBeNull();
+		expect(due("Wait until after Dec 5")).toBeNull();
+		expect(due("Never send drafts by tomorrow")).toBeNull();
+		expect(due("Do not wait; send it by Friday")).toBe("2026-12-04");
+		expect(due("If the form is not ready, send the draft by Friday")).toBe("2026-12-04");
 		// No lead word, or a vague one: no date.
 		expect(due("Call for Tuesday morning")).toBeNull();
 		expect(due("Report by next Friday")).toBeNull();
@@ -457,8 +524,17 @@ describe("dueFromPhrase", () => {
 		expect(due("Send it by the end of next week")).toBeNull();
 		expect(due("Prepare next week's agenda")).toBeNull();
 		expect(due("Send it by the end of the week after next")).toBeNull();
-		expect(due("Meet Tuesday next week")).toBeNull();
-		expect(due("Meet Tuesday, next week")).toBeNull();
+		// A day of the week next to "next week" is that day of next week.
+		expect(dueFromPhrase("Send the plan next week (Thursday).", MONDAY)).toEqual({
+			due: "2026-12-10",
+			dueText: "next week (Thursday",
+		});
+		expect(due("Send the plan next week on Thursday")).toBe("2026-12-10");
+		expect(due("Meet Tuesday next week")).toBe("2026-12-08");
+		expect(due("Meet Tuesday, next week")).toBe("2026-12-08");
+		expect(due("Send it by Friday next week")).toBe("2026-12-11");
+		expect(due("Send it on Sunday next week")).toBe("2026-12-13");
+		expect(due("Send it next week, Monday", "2026-12-04")).toBe("2026-12-07");
 	});
 
 	it("reads a month and a day as the next such day on or after the meeting", () => {
@@ -515,7 +591,7 @@ describe("dueFromPhrase", () => {
 			expect(due(text), text).toBeNull();
 		// Two phrases that name different days.
 		expect(due("Meet on Monday, Dec 7, or Thursday, Dec 10")).toBeNull();
-		expect(due("Send it by Friday next week")).toBeNull();
+		expect(due("Send it by Friday or by Monday")).toBeNull();
 		// Two phrases that name one day.
 		expect(due("Send it by Friday, Dec 4")).toBe("2026-12-04");
 		// Without a meeting day only an ISO date counts.

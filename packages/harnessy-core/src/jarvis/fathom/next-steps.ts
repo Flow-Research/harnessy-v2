@@ -121,18 +121,25 @@ const clean = (value: string): string =>
 
 /** A checkbox at the start of a list item. The mark is not part of the text, and it closes nothing. */
 const CHECKBOX = /^\[[ xX]\] /u;
-const NEXT_STEPS_WORDS = /^next steps?\b|\bnext steps?$/iu;
+/** The first word of a plain suffix after "Next Steps": "& Timeline", "and Owners", "/ Actions", "(this week)". */
+const TITLE_SUFFIX = /^(?:[&+/(,–—-]|and\b)/iu;
 
 /**
- * True for a short title that starts or ends with "Next Steps": "Next steps:",
- * "Next Steps & Timeline", "Recommended next steps", a title with an emoji
- * before it. A title of more than six words, or with text after a colon, is a
- * sentence and not a title.
+ * True for a title that is "Next Steps" (or "Next Step"), with an optional
+ * plain suffix: "Next steps:", "Next Steps & Timeline", "Next Steps and
+ * Owners". A heading can also have a suffix after a colon ("Next Steps:
+ * owners"). An emoji can come first. Other words cannot: "Roadmap & Next
+ * Steps" and "Recommended Next Steps" are other sections. A title has at most
+ * six words.
  */
-const isNextStepsTitle = (value: string): boolean => {
+const isNextStepsTitle = (value: string, heading = false): boolean => {
 	const text = plain(value).replace(/^[^\p{L}\p{N}]+/u, "");
-	const title = (text.endsWith(":") ? text.slice(0, -1) : text).trim();
-	return title.length <= 80 && !title.includes(":") && title.split(" ").length <= 6 && NEXT_STEPS_WORDS.test(title);
+	const words = /^next steps?(?![\p{L}\p{N}])/iu.exec(text);
+	if (words === null || text.length > 80 || text.split(" ").length > 6) return false;
+	const rest = text.slice(words[0].length).trim();
+	if (rest === "" || rest === ":") return true;
+	if (rest.startsWith(":")) return heading;
+	return TITLE_SUFFIX.test(rest) && (heading || !rest.includes(": "));
 };
 
 /** First words that start a label, never a person's name. Lower case. */
@@ -147,7 +154,9 @@ const LABEL_WORDS = new Set(
 		"priority before after during then also today tomorrow week month date due by on " +
 		"monday tuesday wednesday thursday friday saturday sunday mon tue tues wed thu thur thurs fri sat sun " +
 		"january february march april may june july august september october november december " +
-		"jan feb mar apr jun jul aug sep sept oct nov dec"
+		"jan feb mar apr jun jul aug sep sept oct nov dec " +
+		"plan plans budget target targets completion roadmap overview background deliverable deliverables " +
+		"dependency dependencies question questions pricing"
 	).split(" "),
 );
 /** Verbs that start an instruction ("Talk to the team"). They are not an owner before "to" or "will". */
@@ -201,10 +210,12 @@ export const isOwnerName = (value: string, noVerbs = false): boolean => {
 			expectName = true;
 			continue;
 		}
-		if (!NAME_WORD.test(word)) return false;
+		// A possessive is part of a phrase about a thing ("Ada's team"), not a name.
+		if (!NAME_WORD.test(word) || /['’]s$/iu.test(word)) return false;
 		const lower = word.toLowerCase().replace(/[.'’]+$/u, "");
-		if (expectName && (LABEL_WORDS.has(lower) || (noVerbs && (INSTRUCTION_VERBS.has(lower) || isThing(word)))))
-			return false;
+		// A label word in any place makes the text a label ("Project Timeline"). An initial ("A.") is not a word.
+		if (!/^\p{Lu}\.$/u.test(word) && LABEL_WORDS.has(lower)) return false;
+		if (expectName && noVerbs && (INSTRUCTION_VERBS.has(lower) || isThing(word))) return false;
 		expectName = false;
 	}
 	return !expectName;
@@ -292,22 +303,23 @@ const FULL_WEEKDAY = "sunday|monday|tuesday|wednesday|thursday|friday|saturday";
 /** A word after "today" or "on Tuesday" that makes the day a description, not a deadline: "on Tuesday meeting notes". */
 const NOT_AN_EVENT =
 	"(?! (?:call|meeting|session|sync|standup|stand-up|notes|agenda|demo|review|discussion|workshop|event|class|lecture)\\b)";
-const END_OF_DAY = "(?:(?:eod|cob|end of day) )?";
+const END_OF_DAY = "((?:eod|cob|end of day) )?";
 
 const ISO_DATE = /\b(\d{4})-(\d{2})-(\d{2})\b/gu;
 const TOMORROW = new RegExp(`\\b(?:by )?${END_OF_DAY}tomorrow\\b(?!['’])${NOT_AN_EVENT}`, "giu");
 const TODAY = new RegExp(`\\b(?:by )?${END_OF_DAY}today\\b(?!['’])${NOT_AN_EVENT}`, "giu");
-/** "by Friday", also with a short day name ("by Fri"). */
+/** "by Friday", also with a short day name ("by Fri"). Group 1: "EOD". Group 2: the day. */
 const BY_WEEKDAY = new RegExp(`\\bby ${END_OF_DAY}(${WEEKDAY})\\b(?!['’])`, "giu");
 /** "on Friday", "this Friday": the full day name only, and not before a word such as "meeting". */
 const ON_WEEKDAY = new RegExp(`\\b(?:on|this) ${END_OF_DAY}(${FULL_WEEKDAY})\\b(?!['’])${NOT_AN_EVENT}`, "giu");
 const END_OF_WEEK = /\b(?:by )?(?:the )?(?:end[\s-]of[\s-](?:the[\s-]|this[\s-])?week|eow)\b(?! after\b)/giu;
 const NEXT_WEEK = /\bnext week\b(?!['’])/giu;
 /** A word before "next week" that makes it vague: "early next week", "end of next week". */
-const VAGUE_LEAD = new RegExp(
-	`(?:early|earlier|late|later|mid|middle of|end of|sometime|some time|week after|${WEEKDAY}),? $`,
-	"iu",
-);
+const VAGUE_LEAD = /(?:early|earlier|late|later|mid|middle of|end of|sometime|some time|week after) $/iu;
+/** A day of the week before "next week": "Thursday next week", "by Thursday, next week". */
+const WEEKDAY_BEFORE = new RegExp(`(?:\\b(?:by|on|this) )?\\b(${WEEKDAY}),? $`, "iu");
+/** A day of the week after a phrase: " (Thursday", " on Thursday", ", Thursday". */
+const WEEKDAY_AFTER = new RegExp(`^,? ?\\(?(?:on )?(${WEEKDAY})\\b(?!['’])`, "iu");
 /** Before "<month> <day>": a word or a mark that makes it a deadline ("by Dec 5", "(Dec 5)", "due: Dec 5", "Friday, Dec 5"). */
 const DATE_LEAD = /(?:\b(?:by|on|before|until|due|eod|cob)|[:,]) $|\($/iu;
 const MONTH_DAY = new RegExp(
@@ -318,6 +330,15 @@ const DAY_MONTH = new RegExp(
 	`\\b(?:by|on|before|due|until) (?:the )?(\\d{1,2})(?:st|nd|rd|th)? (?:of )?(${MONTH})\\b\\.?(?:,? (\\d{4})\\b)?`,
 	"giu",
 );
+/** A day and a month directly after a day of the week: " 9 Dec", ", Dec 9", " the 9th of December 2026". */
+const DATE_AFTER_WEEKDAY = new RegExp(
+	`^,? (?:(?:the )?(\\d{1,2})(?:st|nd|rd|th)? (?:of )?(${MONTH})\\b\\.?|(${MONTH})\\b\\.? (\\d{1,2})(?!\\d)(?:st|nd|rd|th)?)(?:,? (\\d{4})\\b)?`,
+	"iu",
+);
+/** A word that turns a date into "not on this day", in the clause before the date. */
+const NEGATION = /\b(?:not|never|don['’]?t|cannot|can['’]t|won['’]t|shouldn['’]t|no earlier than)\b/iu;
+/** Directly before a date: the work is after that day, so the day is not a deadline. */
+const AFTER_LEAD = /\b(?:after|until after|no earlier than) (?:the )?$/iu;
 
 const isRealDay = (day: string): boolean => {
 	if (!TASK_DAY.test(day)) return false;
@@ -333,15 +354,23 @@ const daysBetween = (from: string, to: string): number =>
  * The due day that an explicit date phrase in `text` names, relative to the
  * meeting day. The meeting day is the note's `Date:` field, which is the UTC
  * day on which the recording started; for a meeting between midnight and
- * 01:00 in Africa/Lagos it is the day before the Lagos day. Null when the text has no known phrase, when a phrase cannot be
- * resolved, or when two phrases name different days.
+ * 01:00 in Africa/Lagos it is the day before the Lagos day. Null when the
+ * text has no known phrase, when a phrase cannot be resolved, or when two
+ * phrases name different days.
  *
  * Known phrases: an ISO date; "today"; "tomorrow"; "by", "on" or "this" with a
  * weekday (the next such day after the meeting; the meeting's own weekday is 7
- * days later); "next week" (the Monday after the meeting); "end of week" and
- * "EOW" (the Friday of the meeting's week); "<month> <day>" and "by <day>
- * <month>", with an optional year (without a year: the next such day on or
- * after the meeting, within about six months).
+ * days later, or the same day with "EOD", "COB", "end of day" or "today");
+ * "next week" (the Monday after the meeting, or the named day of that week:
+ * "next week (Thursday)"); "end of week" and "EOW" (the Friday of the
+ * meeting's week); "<month> <day>" and "by <day> <month>", with an optional
+ * year (without a year: the next such day on or after the meeting, within
+ * about six months). A day of the week next to a day and a month must agree
+ * with it ("by Wed 9 Dec"), and then the day and month give the date.
+ *
+ * No date when the clause has a negation before the phrase ("do not send on
+ * Friday") or when "after", "until after" or "no earlier than" is directly
+ * before it ("after Dec 5").
  */
 export const dueFromPhrase = (
 	input: string,
@@ -351,51 +380,122 @@ export const dueFromPhrase = (
 	// The date patterns expect single spaces, so they hold no repeated whitespace.
 	const text = input.slice(0, 1000).replace(/\s+/gu, " ");
 	const found: Array<{ readonly day: string; readonly phrase: string; readonly index: number }> = [];
+	/** Parts of the text that one phrase has used, so a second pattern does not read them again. */
+	const used: Array<readonly [number, number]> = [];
 	let unresolved = false;
 	const today = meetingDate !== null && isRealDay(meetingDate) ? meetingDate : null;
-	const add = (match: RegExpExecArray, day: string | null): void => {
-		if (day === null) unresolved = true;
-		else found.push({ day, phrase: match[0].trim(), index: match.index });
+	const isUsed = (start: number, end: number): boolean => used.some(([from, to]) => start < to && end > from);
+	const add = (start: number, end: number, day: string | null): void => {
+		used.push([start, end]);
+		const before = text.slice(0, start);
+		const clause = before.slice(
+			Math.max(before.lastIndexOf("."), before.lastIndexOf(";"), before.lastIndexOf(",")) + 1,
+		);
+		if (day === null || NEGATION.test(clause) || AFTER_LEAD.test(before)) unresolved = true;
+		else
+			found.push({
+				day,
+				phrase: text
+					.slice(start, end)
+					.trim()
+					.replace(/[.,;]$/u, ""),
+				index: start,
+			});
 	};
+	const whole = (match: RegExpExecArray): readonly [number, number] => [match.index, match.index + match[0].length];
 	for (const match of text.matchAll(ISO_DATE)) {
 		const day = `${match[1]}-${match[2]}-${match[3]}`;
-		add(match, isRealDay(day) && (today === null || day >= today) ? day : null);
+		add(...whole(match), isRealDay(day) && (today === null || day >= today) ? day : null);
 	}
 	if (today !== null) {
 		const weekday = weekdayOf(today);
-		const monthDay = (match: RegExpExecArray, monthWord: string, dayWord: string, yearWord?: string): void => {
+		/** The day for a month and a day. Null: not resolved. Undefined: not a date ("may" as a verb). */
+		const monthDay = (monthWord: string, dayWord: string, yearWord?: string): string | null | undefined => {
 			// "may" is a month only with a capital letter: "we may 5 …" is not a date.
-			if (monthWord.toLowerCase() === "may" && monthWord !== "May") return;
+			if (monthWord.toLowerCase() === "may" && monthWord !== "May") return undefined;
 			const month = MONTHS[monthWord.toLowerCase()]!;
 			const date = Number(dayWord);
 			if (yearWord !== undefined) {
 				const day = `${yearWord}-${pad(month)}-${pad(date)}`;
-				add(match, isRealDay(day) && day >= today ? day : null);
-				return;
+				return isRealDay(day) && day >= today ? day : null;
 			}
 			const year = Number(today.slice(0, 4));
 			const thisYear = `${year}-${pad(month)}-${pad(date)}`;
 			const day = thisYear >= today ? thisYear : `${year + 1}-${pad(month)}-${pad(date)}`;
-			add(match, isRealDay(day) && daysBetween(today, day) <= DUE_HORIZON_DAYS ? day : null);
+			return isRealDay(day) && daysBetween(today, day) <= DUE_HORIZON_DAYS ? day : null;
 		};
-		for (const match of text.matchAll(TOMORROW)) add(match, taskDayAfter(today, 1));
-		for (const match of text.matchAll(TODAY)) add(match, today);
+		const dayOfWeek = (word: string): number => WEEKDAYS[word.toLowerCase()]!;
+		// "next week", with the day of that week when the text names one next to it.
+		for (const match of text.matchAll(NEXT_WEEK)) {
+			const [start, end] = whole(match);
+			const head = text.slice(0, start);
+			if (VAGUE_LEAD.test(head)) {
+				add(start, end, null);
+				continue;
+			}
+			const monday = taskDayAfter(today, (8 - weekday) % 7 || 7);
+			const before = WEEKDAY_BEFORE.exec(head.slice(-24));
+			const after = WEEKDAY_AFTER.exec(text.slice(end, end + 24));
+			const named = before ?? after;
+			add(
+				before === null ? start : start - before[0].length,
+				after === null ? end : end + after[0].length,
+				named === null ? monday : taskDayAfter(monday, (dayOfWeek(named[1]!) + 6) % 7),
+			);
+		}
 		for (const pattern of [BY_WEEKDAY, ON_WEEKDAY])
-			for (const match of text.matchAll(pattern))
-				add(match, taskDayAfter(today, (WEEKDAYS[match[1]!.toLowerCase()]! - weekday + 7) % 7 || 7));
+			for (const match of text.matchAll(pattern)) {
+				const [start, end] = whole(match);
+				if (isUsed(start, end)) continue;
+				const target = dayOfWeek(match[2]!);
+				// A day and a month next to the day of the week give the date. The two must agree.
+				const dated = DATE_AFTER_WEEKDAY.exec(text.slice(end, end + 40));
+				if (dated !== null) {
+					const day = monthDay(dated[2] ?? dated[3]!, dated[1] ?? dated[4]!, dated[5]);
+					if (day !== undefined) {
+						add(start, end + dated[0].length, day !== null && weekdayOf(day) === target ? day : null);
+						continue;
+					}
+				}
+				// The meeting's own weekday is next week, but "by EOD Friday" at a Friday meeting is that day.
+				const sameDay = match[1] !== undefined || /\btoday\b/iu.test(text);
+				add(start, end, taskDayAfter(today, (target - weekday + 7) % 7 || (sameDay ? 0 : 7)));
+			}
+		for (const match of text.matchAll(TOMORROW)) add(...whole(match), taskDayAfter(today, 1));
+		for (const match of text.matchAll(TODAY)) add(...whole(match), today);
 		// On a Saturday or Sunday the Friday of that week has passed, so the phrase is not resolved.
 		for (const match of text.matchAll(END_OF_WEEK))
-			add(match, weekday >= 1 && weekday <= 5 ? taskDayAfter(today, 5 - weekday) : null);
-		for (const match of text.matchAll(NEXT_WEEK))
-			add(match, VAGUE_LEAD.test(text.slice(0, match.index)) ? null : taskDayAfter(today, (8 - weekday) % 7 || 7));
+			add(...whole(match), weekday >= 1 && weekday <= 5 ? taskDayAfter(today, 5 - weekday) : null);
 		for (const match of text.matchAll(MONTH_DAY)) {
+			const [start, end] = whole(match);
+			if (isUsed(start, end)) continue;
 			// "Dec 5" alone in a sentence can be a description ("the Dec 5 event"). It is a deadline only after
-			// a lead word or mark, or at the end of a clause.
-			const after = text[match.index + match[0].length];
-			const lead = DATE_LEAD.test(text.slice(Math.max(0, match.index - 12), match.index));
-			if (lead || after === undefined || ".,;:)!?".includes(after)) monthDay(match, match[1]!, match[2]!, match[3]);
+			// a lead word or mark, after a day of the week, or at the end of a clause.
+			const head = text.slice(Math.max(0, start - 24), start);
+			const before = WEEKDAY_BEFORE.exec(head);
+			const after = WEEKDAY_AFTER.exec(text.slice(end, end + 24));
+			const next = text[end];
+			if (
+				!(
+					before !== null ||
+					after !== null ||
+					DATE_LEAD.test(head) ||
+					next === undefined ||
+					".,;:)!?".includes(next)
+				)
+			)
+				continue;
+			const day = monthDay(match[1]!, match[2]!, match[3]);
+			if (day === undefined) continue;
+			const named = before ?? after;
+			add(start, end, day !== null && named !== null && weekdayOf(day) !== dayOfWeek(named[1]!) ? null : day);
 		}
-		for (const match of text.matchAll(DAY_MONTH)) monthDay(match, match[2]!, match[1]!, match[3]);
+		for (const match of text.matchAll(DAY_MONTH)) {
+			const [start, end] = whole(match);
+			if (isUsed(start, end)) continue;
+			const day = monthDay(match[2]!, match[1]!, match[3]);
+			if (day !== undefined) add(start, end, day);
+		}
 	}
 	if (unresolved || found.length === 0 || new Set(found.map((entry) => entry.day)).size !== 1) return null;
 	const first = found.reduce((a, b) => (b.index < a.index ? b : a));
@@ -509,7 +609,7 @@ export const extractNextSteps = (markdown: string, meetingDate: string | null): 
 		const current: Section | null = section;
 		const heading = headingOf(raw);
 		if (heading !== null) {
-			if (isNextStepsTitle(heading.title)) open({ kind: "heading", level: heading.level });
+			if (isNextStepsTitle(heading.title, true)) open({ kind: "heading", level: heading.level });
 			else if (current !== null && (current.kind !== "heading" || heading.level <= current.level)) open(null);
 			continue;
 		}
