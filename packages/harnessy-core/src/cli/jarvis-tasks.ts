@@ -41,7 +41,16 @@ import {
 	taskDayAfter,
 	validateCloseoutNote,
 } from "../jarvis/tasks/index.ts";
-import { defaultQueuePath, lastSuccessfulSync, readQueue, type TasksSyncConfig } from "../jarvis/tasks/sync.ts";
+import {
+	archiveRejected,
+	defaultQueuePath,
+	defaultRejectedPath,
+	describeMutation,
+	lastSuccessfulSync,
+	readQueue,
+	readRejected,
+	type TasksSyncConfig,
+} from "../jarvis/tasks/sync.ts";
 import { targetOption } from "./shared.ts";
 
 import { taskPriorityCommand } from "./task-priority.ts";
@@ -169,6 +178,28 @@ const syncBeforeList = async (file: string, config: TasksSyncConfig | undefined)
 	return { syncWarning: { kind, ...(hasPending ? { pending } : {}), lastSuccessfulSyncAt } };
 };
 
+/** What a write must not hide: refused queued changes, and changes that wait for a newer service. */
+const syncNotes = (applied: { readonly rejected: number; readonly heldBack?: unknown }) => ({
+	...(applied.rejected > 0 ? { rejected: applied.rejected } : {}),
+	...(applied.heldBack === undefined ? {} : { heldBack: applied.heldBack }),
+});
+
+/**
+ * Changes that the task service refused are never silent: a list always says
+ * so. This warning does not depend on the `showSyncFailure` setting.
+ */
+const rejectedWarning = (file: string) => {
+	const path = defaultRejectedPath(file);
+	const count = Result.getOrUndefined(Result.try(() => readRejected(path).items.length));
+	if (count === 0) return {};
+	const message =
+		count === undefined
+			? `The file of refused task changes cannot be read: ${path}.`
+			: `${count} task change${count === 1 ? " was" : "s were"} refused by the task service and not saved there. Run: harnessy jarvis tasks rejected list`;
+	console.warn(`Warning: ${message}`);
+	return { rejectedWarning: { count: count ?? null, file: path, message } };
+};
+
 const shared = {
 	homeRoot: homeRootOption,
 	stateDir: stateDirOption,
@@ -193,7 +224,7 @@ export const jarvisTasksListCommand = Command.make(
 			const items = new TasksState(file)
 				.read()
 				.items.filter((item) => includeDone || (item.status !== "done" && item.status !== "dropped"));
-			return { items, ...warning };
+			return { items, ...warning, ...rejectedWarning(file) };
 		}),
 );
 
@@ -232,25 +263,30 @@ export const jarvisTasksIngestCommand = Command.make(
 				const result = applied.result as {
 					created: number;
 					matched: number;
+					tombstoned: number;
 					sidecarPath: string;
 					sidecar: { items: unknown };
 				};
 				return {
 					created: result.created,
 					matched: result.matched,
+					tombstoned: result.tombstoned,
 					sidecarPath: result.sidecarPath,
 					items: result.sidecar.items,
 					mode: applied.mode,
 					revision: applied.revision,
+					...syncNotes(applied),
 				};
 			}
 			// Remote ingest does not write a local sidecar; a later local ingest can.
 			return {
 				created: (applied.result as { created?: number }).created ?? 0,
 				matched: (applied.result as { matched?: number }).matched ?? 0,
+				tombstoned: (applied.result as { tombstoned?: number }).tombstoned ?? 0,
 				items: (applied.result as { items?: unknown }).items ?? [],
 				mode: applied.mode,
 				revision: applied.revision,
+				...syncNotes(applied),
 			};
 		}),
 );
@@ -294,7 +330,7 @@ export const jarvisTasksAddCommand = Command.make(
 				applied.mode === "queued"
 					? applied.result
 					: new TasksState(file).read().items.find((row) => row.id === fields.id);
-			return { item, mode: applied.mode, revision: applied.revision };
+			return { item, mode: applied.mode, revision: applied.revision, ...syncNotes(applied) };
 		}),
 );
 
@@ -339,7 +375,7 @@ export const jarvisTasksOutcomeCommand = Command.make(
 			});
 			const item =
 				applied.mode === "queued" ? applied.result : new TasksState(file).read().items.find((row) => row.id === id);
-			return { item, mode: applied.mode, revision: applied.revision };
+			return { item, mode: applied.mode, revision: applied.revision, ...syncNotes(applied) };
 		}),
 );
 
@@ -355,7 +391,7 @@ const editTask = async (file: string, config: TasksSyncConfig | undefined, id: s
 	});
 	const item =
 		applied.mode === "queued" ? applied.result : new TasksState(file).read().items.find((row) => row.id === id);
-	return { item, mode: applied.mode, revision: applied.revision };
+	return { item, mode: applied.mode, revision: applied.revision, ...syncNotes(applied) };
 };
 
 export const jarvisTasksEditCommand = Command.make(
@@ -672,6 +708,7 @@ export const jarvisTasksCloseoutCommand = Command.make(
 				updated: result.updated,
 				unchanged: result.unchanged,
 				created: result.created,
+				...syncNotes(applied),
 				...(notePath === undefined ? {} : { notePath }),
 				...(noteError === undefined ? {} : { noteError }),
 			};
@@ -741,7 +778,7 @@ export const jarvisFollowupAddCommand = Command.make(
 				applied.mode === "queued"
 					? applied.result
 					: new TasksState(file).read().items.find((row) => row.id === fields.id);
-			return { item, mode: applied.mode, revision: applied.revision };
+			return { item, mode: applied.mode, revision: applied.revision, ...syncNotes(applied) };
 		}),
 );
 
@@ -771,7 +808,7 @@ export const jarvisFollowupListCommand = Command.make(
 			const overdue = items.filter(
 				(item) => item.status !== "done" && item.status !== "dropped" && item.due !== null && item.due < day,
 			).length;
-			return { view: chosen, today: day, count: items.length, overdue, items, ...warning };
+			return { view: chosen, today: day, count: items.length, overdue, items, ...warning, ...rejectedWarning(file) };
 		}),
 );
 
@@ -796,7 +833,7 @@ export const jarvisFollowupResolveCommand = Command.make(
 			});
 			const item =
 				applied.mode === "queued" ? applied.result : new TasksState(file).read().items.find((row) => row.id === id);
-			return { item, mode: applied.mode, revision: applied.revision };
+			return { item, mode: applied.mode, revision: applied.revision, ...syncNotes(applied) };
 		}),
 );
 
@@ -821,6 +858,48 @@ export const jarvisTasksSyncCommand = Command.make(
 		}),
 );
 
+export const jarvisTasksRejectedListCommand = Command.make(
+	"list",
+	{ homeRoot: homeRootOption, stateDir: stateDirOption, tasksFile: tasksFileOption },
+	({ homeRoot, stateDir, tasksFile }) =>
+		runAsync(async () => {
+			const file = defaultRejectedPath(resolveFile(homeRoot, stateDir, tasksFile));
+			const items = readRejected(file).items.map((entry) => ({
+				op: entry.mutation.op,
+				description: describeMutation(entry.mutation),
+				code: entry.code,
+				message: entry.message,
+				at: entry.at,
+			}));
+			return { count: items.length, file, items };
+		}),
+);
+
+export const jarvisTasksRejectedClearCommand = Command.make(
+	"clear",
+	{
+		homeRoot: homeRootOption,
+		stateDir: stateDirOption,
+		tasksFile: tasksFileOption,
+		confirm: Options.Boolean("confirm").pipe(
+			Options.withDefault(false),
+			Options.withDescription("Required. The file is moved to tasks-sync-rejected.<UTC time>.json, not deleted."),
+		),
+	},
+	({ homeRoot, stateDir, tasksFile, confirm }) =>
+		runAsync(async () => {
+			if (!confirm) throw new TaskRefused("confirm_required");
+			return archiveRejected(resolveFile(homeRoot, stateDir, tasksFile));
+		}),
+);
+
+export const jarvisTasksRejectedCommand = Command.make("rejected").pipe(
+	Command.withDescription(
+		"List the changes that the task service refused, or move the list aside after you have read it.",
+	),
+	Command.withSubcommands([jarvisTasksRejectedListCommand, jarvisTasksRejectedClearCommand] as const),
+);
+
 export const jarvisTasksCommand = Command.make("tasks").pipe(
 	Command.withDescription(
 		"List, ingest, add, edit, snooze, pin and close out local portal tasks (JSON in/out), and sync them with a hosted primary. Never writes source Markdown.",
@@ -838,6 +917,7 @@ export const jarvisTasksCommand = Command.make("tasks").pipe(
 		jarvisTasksCloseoutCommand,
 		jarvisFollowupCommand,
 		jarvisTasksSyncCommand,
+		jarvisTasksRejectedCommand,
 		taskPriorityCommand,
 	] as const),
 );

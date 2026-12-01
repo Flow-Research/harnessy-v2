@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NodeServices } from "@effect/platform-node";
@@ -9,6 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { jarvisTasksCommand } from "../src/cli/jarvis-tasks.ts";
 import {
 	defaultQueuePath,
+	defaultRejectedPath,
+	enqueueMutation,
 	lagosCalendarDate,
 	readQueue,
 	snoozeDay,
@@ -319,5 +321,125 @@ describe("harnessy jarvis tasks edit, snooze, chased, pin and unpin", () => {
 		expect(remote()).toMatchObject({ title: "Hosted, edited offline", snoozedUntil: null });
 		expect(only(file)).toEqual(remote());
 		expect(readQueue(defaultQueuePath(file)).items).toHaveLength(0);
+	});
+
+	it("lists the refused changes, warns in every list, and moves the file aside on clear --confirm", async () => {
+		const { file, id, root } = await seeded("rejected");
+		const rejectedPath = defaultRejectedPath(file);
+		expect(await printed(["rejected", "list", "--tasks-file", file])).toEqual({
+			ok: true,
+			count: 0,
+			file: rejectedPath,
+			items: [],
+		});
+		expect((await printed(["list", "--tasks-file", file])).rejectedWarning).toBeUndefined();
+		const entries = [
+			{
+				mutation: { op: "edit", id, set: { owner: "Ada", due: "2026-12-05" } },
+				code: "task_closed",
+				message: 'The task service refused the queued "edit" change with "task_closed".',
+				at: "2026-12-01T09:00:00.000Z",
+			},
+			{
+				mutation: { op: "add", fields: { title: "Too long" } },
+				code: "invalid_title",
+				message: 'The task service refused the queued "add" change with "invalid_title".',
+				at: "2026-12-01T09:05:00.000Z",
+			},
+		];
+		writeFileSync(rejectedPath, JSON.stringify({ version: 1, items: entries }), { mode: 0o600 });
+		expect(await printed(["rejected", "list", "--tasks-file", file])).toEqual({
+			ok: true,
+			count: 2,
+			file: rejectedPath,
+			items: [
+				{
+					op: "edit",
+					description: `edit ${id}: owner, due`,
+					code: "task_closed",
+					message: entries[0]!.message,
+					at: "2026-12-01T09:00:00.000Z",
+				},
+				{
+					op: "add",
+					description: 'add task "Too long"',
+					code: "invalid_title",
+					message: entries[1]!.message,
+					at: "2026-12-01T09:05:00.000Z",
+				},
+			],
+		});
+
+		// Both lists warn, on stderr and in the JSON, with the sync-failure setting off.
+		vi.stubEnv("HARNESSY_TASKS_SHOW_SYNC_FAILURE", "0");
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		try {
+			for (const args of [["list"], ["followup", "list"]]) {
+				const listed = await printed([...args, "--tasks-file", file]);
+				expect(listed.ok).toBe(true);
+				expect(listed.rejectedWarning).toMatchObject({ count: 2, file: rejectedPath });
+				expect(String(warn.mock.calls.at(-1)?.[0])).toContain("2 task changes were refused");
+				expect(String(warn.mock.calls.at(-1)?.[0])).toContain("tasks rejected list");
+			}
+			expect(warn).toHaveBeenCalledTimes(2);
+		} finally {
+			warn.mockRestore();
+		}
+
+		// Without --confirm nothing moves.
+		expect(await printed(["rejected", "clear", "--tasks-file", file])).toEqual({
+			ok: false,
+			error: "confirm_required",
+		});
+		expect(existsSync(rejectedPath)).toBe(true);
+		const cleared = await printed(["rejected", "clear", "--tasks-file", file, "--confirm"]);
+		expect(cleared).toMatchObject({ ok: true, cleared: 2 });
+		const archive = String(cleared.archive);
+		expect(archive).toMatch(/tasks-sync-rejected\.\d{8}T\d{9}Z\.json$/u);
+		expect(archive.startsWith(root)).toBe(true);
+		expect(JSON.parse(readFileSync(archive, "utf8")).items).toHaveLength(2);
+		expect(existsSync(rejectedPath)).toBe(false);
+		expect((await printed(["list", "--tasks-file", file])).rejectedWarning).toBeUndefined();
+		expect(await printed(["rejected", "clear", "--tasks-file", file, "--confirm"])).toEqual({
+			ok: true,
+			cleared: 0,
+			archive: null,
+		});
+	});
+
+	it("reports a refused queued change and a tombstone in the output of a write", async () => {
+		const root = mkdtempSync(join(tmpdir(), "harnessy-tasks-cli-notes-"));
+		const remoteFile = join(root, "remote.json");
+		const file = join(root, "tasks.json");
+		const tokenFile = join(root, "token");
+		const token = "test-token-not-a-secret-for-unit-tests";
+		writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
+		const server = await startTasksHttpServer({ file: remoteFile, token, host: "127.0.0.1", port: 0 });
+		servers.push(server);
+		const online = ["--tasks-file", file, "--endpoint", server.url, "--token-file", tokenFile];
+		enqueueMutation(
+			defaultQueuePath(file),
+			{ op: "resolve", id: "00000000-0000-4000-8000-000000000000", note: null },
+			new TasksState(file),
+		);
+		const added = await printed(["add", ...online, "--title", "Direct"]);
+		expect(added).toMatchObject({ ok: true, mode: "remote", rejected: 1 });
+		expect((await printed(["list", ...online])).rejectedWarning).toMatchObject({ count: 1 });
+		expect(await printed(["sync", ...online])).toMatchObject({ ok: true, rejected: 0, remaining: 0 });
+
+		const brief = join(root, "01-daily-brief.md");
+		writeFileSync(brief, "## Decisions and Actions for You\n\n1. **Settle the plan.**\n");
+		const first = await printed(["ingest", ...online, "--brief", brief, "--date", "2026-12-01"]);
+		expect(first).toMatchObject({ ok: true, created: 1, tombstoned: 0 });
+		const id = new TasksState(remoteFile).read().items.find((item) => item.title === "Settle the plan")!.id;
+		await run(["outcome", ...online, "--id", id, "--outcome", "dropped"]);
+		const next = join(root, "02-daily-brief.md");
+		writeFileSync(next, "## Decisions and Actions for You\n\n1. **Settle the plan.**\n");
+		expect(await printed(["ingest", ...online, "--brief", next, "--date", "2026-12-02"])).toMatchObject({
+			ok: true,
+			created: 0,
+			matched: 1,
+			tombstoned: 1,
+		});
 	});
 });

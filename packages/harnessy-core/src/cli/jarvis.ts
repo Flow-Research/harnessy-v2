@@ -1122,7 +1122,15 @@ export const jarvisMeetingFathomPollCommand = Command.make(
 					);
 				if (result.tasksSync !== null && result.tasksSync.state !== "skipped")
 					yield* Console.log(
-						`tasks sync: ${result.tasksSync.state}${result.tasksSync.state === "failed" ? ` (${result.tasksSync.code})` : ""}, queue ${result.tasksSync.remaining}`,
+						`tasks sync: ${result.tasksSync.state}${result.tasksSync.state === "failed" ? ` (${result.tasksSync.code})` : ""}, queue ${result.tasksSync.remaining}${
+							result.tasksSync.state === "synced" && result.tasksSync.rejected > 0
+								? `, rejected ${result.tasksSync.rejected} (see: harnessy jarvis tasks rejected list)`
+								: ""
+						}${
+							result.tasksSync.state === "synced" && result.tasksSync.heldBack !== undefined
+								? `, held back ${result.tasksSync.heldBack.count} (the task service lacks: ${result.tasksSync.heldBack.missing.join(", ")})`
+								: ""
+						}`,
 					);
 			}
 			if (!ok) yield* Effect.fail(new Error("Fathom poll failed for one or more accounts"));
