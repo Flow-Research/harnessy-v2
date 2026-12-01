@@ -18,6 +18,7 @@ import {
 import { DataProvider, DataStore } from "../../src/portal/app/lib/data.tsx";
 import { type ScreenKeyHandler, ScreenKeysProvider } from "../../src/portal/app/lib/keys.tsx";
 import type { ApiResult, SessionClient } from "../../src/portal/app/lib/session.ts";
+import { dayAfter, nextMonday } from "../../src/portal/app/lib/task-days.ts";
 import { TasksScreen } from "../../src/portal/app/screens/Tasks.tsx";
 import {
 	FOCUS_IMPORTANCE,
@@ -81,11 +82,15 @@ const portal = (
 		readonly names?: string;
 		readonly refuse?: (body: Record<string, unknown>) => string | undefined;
 		readonly derived?: number;
+		/** Each write waits for this before the portal answers. */
+		readonly gate?: () => Promise<void>;
 	} = {},
 ) => {
 	const state = new TasksState(join(tempDir("focus-app"), "tasks.json"), () => NOW);
 	state.installSnapshot(storeOf(items));
 	const calls: Record<string, unknown>[] = [];
+	/** Each write with the `keepalive` option that it was sent with. */
+	const sent: Array<{ readonly body: Record<string, unknown>; readonly keepalive: boolean }> = [];
 	const derived = Array.from({ length: options.derived ?? 0 }, (_, index) => ({
 		id: `${index}`.padStart(64, "a"),
 		title: `A line in a file ${index + 1}`,
@@ -141,8 +146,13 @@ const portal = (
 	const client = {
 		get: async (path: string): Promise<ApiResult> =>
 			path === "/v1/tasks" ? { kind: "ok", body: envelope() } : { kind: "error", message: path },
-		taskAction: async (body: Record<string, unknown>): Promise<ApiResult> => {
+		taskAction: async (
+			body: Record<string, unknown>,
+			sendOptions: { readonly keepalive?: boolean } = {},
+		): Promise<ApiResult> => {
 			calls.push(body);
+			sent.push({ body, keepalive: sendOptions.keepalive === true });
+			await options.gate?.();
 			const refused = options.refuse?.(body);
 			if (refused !== undefined) return { kind: "error", message: refused };
 			const id = body.id as string;
@@ -162,21 +172,24 @@ const portal = (
 		},
 	} as unknown as SessionClient;
 	const item = (n: number) => state.read().items.find((entry) => entry.id === taskId(n))!;
-	return { client, calls, state, item };
+	return { client, calls, sent, state, item };
 };
 
-const render = async (client: SessionClient | undefined, rest: string[] = [], data?: SessionClient) => {
-	const store = new DataStore((client ?? data)!);
-	await act(async () => {
-		root = createRoot(container);
-		root.render(
-			<DataProvider store={store}>
+let dataStore: DataStore;
+const show = (client: SessionClient | undefined, rest: string[]) =>
+	act(async () => {
+		root!.render(
+			<DataProvider store={dataStore}>
 				<ScreenKeysProvider handler={keys}>
 					<TasksScreen rest={rest} client={client} />
 				</ScreenKeysProvider>
 			</DataProvider>,
 		);
 	});
+const render = async (client: SessionClient | undefined, rest: string[] = [], data?: SessionClient) => {
+	dataStore = new DataStore((client ?? data)!);
+	root = createRoot(container);
+	await show(client, rest);
 	await waitFor(() => expect(container.querySelector(".focus, .task-toolbar, .empty")).not.toBeNull());
 };
 
@@ -271,9 +284,10 @@ it("opens on the Focus tab with the counts, the groups in order and what each ro
 		"1Overdue",
 		"1Due today",
 		"1To chase",
-		"6Mine open",
+		"6Open for me",
 	]);
 	expect(container.querySelector(".task-head .stat-value")?.className).toContain("tone-danger");
+	expect(container.querySelectorAll(".task-head .stat")[3]!.getAttribute("title")).toBe("stored items, not snoozed");
 	expect(groups().map((group) => group.title)).toEqual([
 		"Overdue1",
 		"Due today1",
@@ -316,7 +330,9 @@ it("opens on the Focus tab with the counts, the groups in order and what each ro
 	expect(rowOf(T.spec)!.querySelector("a.focus-source")).toBeNull();
 	// The rows that exist only in Markdown files are in no group; the footer counts them.
 	expect(text()).not.toContain("A line in a file");
-	const footer = [...container.querySelectorAll("a")].find((link) => link.textContent === "2 items in other sources")!;
+	const footer = [...container.querySelectorAll("a")].find(
+		(link) => link.textContent === "2 of your items are in other sources",
+	)!;
 	expect(footer.getAttribute("href")).toBe("#/tasks/mine/other");
 	// Each group has a heading, and each row control has a name.
 	expect(container.querySelectorAll(".focus-group h2")).toHaveLength(8);
@@ -373,7 +389,7 @@ it("says so in each empty group, and shows one calm line when nothing is urgent"
 	expect(
 		container.querySelector(".focus-calm")!.compareDocumentPosition(container.querySelector(".focus-group")!),
 	).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-	expect(text()).not.toContain("items in other sources");
+	expect(text()).not.toContain("in other sources");
 });
 
 it("shows ten rows that need a date or an owner until Show all", async () => {
@@ -450,37 +466,43 @@ it("marks a captured date as unconfirmed, and one click confirms it", async () =
 	expect(rowOf("Item 1")!.querySelector("button.focus-chip")).toBeNull();
 });
 
-it("marks a row done, takes it off the page and reopens it with Undo", async () => {
+it("takes a done or dropped row off the page at once, and Undo brings it back with nothing sent", async () => {
 	const fake = portal(richStore());
 	await render(fake.client);
+	const stats = () => [...container.querySelectorAll(".task-head .stat")].map((stat) => stat.textContent);
 	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
-	expect(fake.calls).toEqual([{ action: "complete", id: taskId(1) }]);
-	await waitFor(() => expect(rowOf(T.overdue)).toBeUndefined());
-	expect(fake.item(1).status).toBe("done");
+	// The row and its counts leave at once; the write waits for the Undo time.
+	expect(rowOf(T.overdue)).toBeUndefined();
+	expect(stats()).toEqual(["0Overdue", "1Due today", "1To chase", "5Open for me"]);
+	expect(groups()[0]!.title).toBe("Overdue0");
+	expect(fake.calls).toEqual([]);
 	const notice = container.querySelector(".focus-notice")!;
 	expect(notice.textContent).toBe(`Done: ${T.overdue}Undo`);
 	expect(notice.tagName).toBe("OUTPUT");
 	await click(named("Undo"));
-	expect(last(fake.calls)).toEqual({ action: "outcome", id: taskId(1), outcome: "carried" });
-	await waitFor(() => expect(rowOf(T.overdue)).toBeDefined());
-	expect(fake.item(1)).toMatchObject({ status: "todo", outcome: "carried", due: "2026-11-28" });
-	expect(container.querySelector(".focus-notice")).toBeNull();
+	expect(rowOf(T.overdue)).toBeDefined();
 	expect(groups()[0]!.rows).toEqual([T.overdue]);
+	expect(stats()[0]).toBe("1Overdue");
+	expect(container.querySelector(".focus-notice")).toBeNull();
+	// Nothing was sent, so the store has no trace of the mistake.
+	expect(fake.calls).toEqual([]);
+	expect(fake.item(1)).toMatchObject({ status: "todo", outcome: null, carriedFrom: null });
+	// The row that came back does not have the cursor.
+	expect(cursorTitle()).toBeUndefined();
 
-	// A row that was waiting gets its status back, so it stays under the same person.
-	await click(inRow(T.chase, `Mark ${T.chase} done`));
-	await waitFor(() => expect(rowOf(T.chase)).toBeUndefined());
+	// Drop is the same, for a row of another person: a delegated or waiting item keeps its state.
+	await click(inRow(T.chase, "More actions"));
+	await click(named("Drop", container.querySelector(".focus-menu")!));
+	expect(rowOf(T.chase)).toBeUndefined();
+	expect(stats()).toEqual(["1Overdue", "1Due today", "0To chase", "6Open for me"]);
+	expect(container.querySelector(".focus-notice")?.textContent).toBe(`Dropped: ${T.chase}Undo`);
 	await click(named("Undo"));
-	await waitFor(() => expect(rowOf(T.chase)).toBeDefined());
-	expect(fake.calls.slice(-2)).toEqual([
-		{ action: "outcome", id: taskId(7), outcome: "carried" },
-		{ action: "edit", id: taskId(7), set: { status: "waiting" } },
-	]);
-	expect(fake.item(7)).toMatchObject({ status: "waiting", owner: "Seyi", resolvedAt: null });
 	expect(groups()[2]!.rows).toEqual([T.chase]);
+	expect(fake.calls).toEqual([]);
+	expect(fake.item(7)).toMatchObject({ status: "waiting", owner: "Seyi", outcome: null, chaseCount: 1 });
 });
 
-it("takes the Undo control away after six seconds", async () => {
+it("sends exactly one write when the six seconds end with no Undo", async () => {
 	const fake = portal(richStore());
 	await render(fake.client);
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -489,13 +511,154 @@ it("takes the Undo control away after six seconds", async () => {
 			await vi.advanceTimersByTimeAsync(ms);
 		});
 	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
-	await settle(10);
-	expect(named("Undo")).toBeDefined();
 	await settle(FOCUS_UNDO_MS - 100);
 	expect(named("Undo")).toBeDefined();
+	expect(fake.calls).toEqual([]);
 	await settle(200);
+	expect(fake.calls).toEqual([{ action: "complete", id: taskId(1) }]);
+	expect(fake.sent[0]!.keepalive).toBe(false);
 	expect(container.querySelector(".focus-notice")).toBeNull();
 	expect(fake.item(1).status).toBe("done");
+	await settle(FOCUS_UNDO_MS * 2);
+	expect(fake.calls).toHaveLength(1);
+	expect(rowOf(T.overdue)).toBeUndefined();
+	// A drop that waits and is then undone sends nothing, also after the time ends.
+	await click(inRow(T.today, "More actions"));
+	await click(named("Drop", container.querySelector(".focus-menu")!));
+	await click(named("Undo"));
+	await settle(FOCUS_UNDO_MS * 2);
+	expect(fake.calls).toHaveLength(1);
+	expect(fake.item(2).status).toBe("todo");
+});
+
+it("returns the row and shows the error when the delayed write is refused", async () => {
+	const fake = portal(richStore(), { refuse: () => "The task service refused the change." });
+	await render(fake.client);
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	expect(rowOf(T.overdue)).toBeUndefined();
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(FOCUS_UNDO_MS + 50);
+	});
+	expect(fake.calls).toEqual([{ action: "complete", id: taskId(1) }]);
+	expect(rowOf(T.overdue)).toBeDefined();
+	expect(container.querySelector('.focus [role="alert"]')?.textContent).toBe("The task service refused the change.");
+	expect(container.querySelector(".focus-notice")).toBeNull();
+	expect(fake.item(1).status).toBe("todo");
+});
+
+it("sends the waiting change first when another Done, Drop or write starts", async () => {
+	const fake = portal(richStore());
+	await render(fake.client);
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	expect(fake.calls).toEqual([]);
+	// A second Done: the first one is sent now, and the second one waits.
+	await click(inRow(T.today, `Mark ${T.today} done`));
+	expect(fake.calls).toEqual([{ action: "complete", id: taskId(1) }]);
+	expect(container.querySelector(".focus-notice")?.textContent).toBe(`Done: ${T.today}Undo`);
+	await waitFor(() => expect(fake.item(1).status).toBe("done"));
+	expect(rowOf(T.overdue)).toBeUndefined();
+	expect(rowOf(T.today)).toBeUndefined();
+	// Another write: the waiting Done goes first, then the write.
+	await click(inRow(T.unconfirmed, "Fri 4 Dec unconfirmed"));
+	await waitFor(() => expect(fake.calls).toHaveLength(3));
+	expect(fake.calls.slice(1)).toEqual([
+		{ action: "complete", id: taskId(2) },
+		{ action: "edit", id: taskId(13), set: { due: "2026-12-04", dueAuthority: "human" } },
+	]);
+	expect(container.querySelector(".focus-notice")).toBeNull();
+	// The add form is another write too.
+	await click(inRow(T.chase, `Mark ${T.chase} done`));
+	await click(named("Add task"));
+	await type(container.querySelector<HTMLInputElement>(".task-add input")!, "A new task");
+	await click(named("Save"));
+	await waitFor(() => expect(fake.calls).toHaveLength(5));
+	expect(fake.calls[3]).toEqual({ action: "complete", id: taskId(7) });
+	expect(fake.calls[4]).toMatchObject({ action: "add", title: "A new task" });
+});
+
+it("does not send the next write when the waiting change is refused", async () => {
+	const fake = portal(richStore(), { refuse: (body) => (body.action === "complete" ? "Refused." : undefined) });
+	await render(fake.client);
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	await click(inRow(T.unconfirmed, "Fri 4 Dec unconfirmed"));
+	await waitFor(() => expect(container.querySelector('.focus [role="alert"]')?.textContent).toBe("Refused."));
+	expect(fake.calls).toEqual([{ action: "complete", id: taskId(1) }]);
+	expect(rowOf(T.overdue)).toBeDefined();
+	expect(fake.item(13).dueAuthority).toBe("candidate");
+});
+
+it("sends the waiting change when the page is hidden or closed, in a way that outlives the page", async () => {
+	const fake = portal(richStore());
+	await render(fake.client);
+	// A page that becomes visible sends nothing.
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	await act(async () => {
+		document.dispatchEvent(new Event("visibilitychange"));
+	});
+	expect(fake.sent).toEqual([]);
+	Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+	onTestFinished(() => {
+		delete (document as { visibilityState?: unknown }).visibilityState;
+	});
+	await act(async () => {
+		document.dispatchEvent(new Event("visibilitychange"));
+	});
+	expect(fake.sent).toEqual([{ body: { action: "complete", id: taskId(1) }, keepalive: true }]);
+	// The page reads the list again, so the row stays away when the user comes back.
+	await waitFor(() => expect(fake.item(1).status).toBe("done"));
+	await waitFor(() => expect(groups()[0]!.title).toBe("Overdue0"));
+	expect(container.querySelector(".focus-notice")).toBeNull();
+	// A second hide has nothing to send.
+	await act(async () => {
+		window.dispatchEvent(new Event("pagehide"));
+	});
+	expect(fake.sent).toHaveLength(1);
+	await click(inRow(T.today, "More actions"));
+	await click(named("Drop", container.querySelector(".focus-menu")!));
+	await act(async () => {
+		window.dispatchEvent(new Event("pagehide"));
+	});
+	expect(fake.sent[1]).toEqual({
+		body: { action: "outcome", id: taskId(2), outcome: "dropped" },
+		keepalive: true,
+	});
+});
+
+it("sends the waiting change when the Focus tab or the Tasks screen is left", async () => {
+	const fake = portal(richStore());
+	await render(fake.client);
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	await show(fake.client, ["mine"]);
+	await waitFor(() => expect(fake.sent).toEqual([{ body: { action: "complete", id: taskId(1) }, keepalive: false }]));
+	await waitFor(() => expect(fake.item(1).status).toBe("done"));
+	await show(fake.client, []);
+	await waitFor(() => expect(rowOf(T.today)).toBeDefined());
+	expect(rowOf(T.overdue)).toBeUndefined();
+	// Another screen: the Tasks screen goes away with a change that waits.
+	await click(inRow(T.today, `Mark ${T.today} done`));
+	await act(async () => root?.unmount());
+	root = undefined;
+	expect(fake.sent[1]).toEqual({ body: { action: "complete", id: taskId(2) }, keepalive: true });
+});
+
+it("keeps the row away when the page reads the list again before the write is sent", async () => {
+	const fake = portal(richStore());
+	await render(fake.client);
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	// The periodic read still has the row, because nothing was sent yet.
+	await act(async () => {
+		await dataStore.refresh("/v1/tasks");
+	});
+	await act(async () => {
+		await dataStore.refreshAll();
+	});
+	expect(rowOf(T.overdue)).toBeUndefined();
+	expect(groups()[0]!.title).toBe("Overdue0");
+	expect(fake.calls).toEqual([]);
+	expect(named("Undo")).toBeDefined();
+	await click(named("Undo"));
+	expect(rowOf(T.overdue)).toBeDefined();
 });
 
 it("snoozes a row from its menu, and the row leaves the page after the refresh", async () => {
@@ -548,36 +711,61 @@ it("snoozes a row from its menu, and the row leaves the page after the refresh",
 it("records a chase: the day, the count and a snooze of two days", async () => {
 	const fake = portal(richStore());
 	await render(fake.client);
+	await press("j");
+	await press("j");
+	await press("j");
+	expect(cursorTitle()).toBe(T.chase);
 	await click(inRow(T.chase, "Chased"));
 	expect(fake.calls).toEqual([{ action: "edit", id: taskId(7), set: { chased: TODAY, snoozedUntil: "2026-12-03" } }]);
 	await waitFor(() => expect(rowOf(T.chase)).toBeUndefined());
 	expect(fake.item(7)).toMatchObject({ chaseCount: 2, chasedAt: TODAY, snoozedUntil: "2026-12-03" });
 	const notice = container.querySelector(".focus-notice")!;
-	expect(notice.textContent).toBe(`Chased 2 times, hidden until Thu 3 Dec: ${T.chase}`);
+	expect(notice.textContent).toBe("Marked as chased. Hidden for 2 days.");
 	expect(notice.querySelector("button")).toBeNull();
-	// With the three urgent groups empty of chase rows, the stat follows the store.
 	expect([...container.querySelectorAll(".task-head .stat")].map((stat) => stat.textContent)[2]).toBe("0To chase");
+	// The row took the cursor with it.
+	expect(cursorTitle()).toBeUndefined();
+});
+
+it("counts one chase for a day, and the notice states no count", async () => {
+	// The item was chased today already, and its snooze was taken away.
+	const fake = portal([
+		storedTask(1, {
+			kind: "followup",
+			status: "waiting",
+			owner: "Seyi",
+			due: "2026-11-26",
+			chaseCount: 1,
+			chasedAt: TODAY,
+		}),
+	]);
+	await render(fake.client);
+	expect(rowOf("Item 1")!.textContent).toContain("chased once, last Tue 1 Dec");
+	await click(inRow("Item 1", "Chased"));
+	await waitFor(() => expect(rowOf("Item 1")).toBeUndefined());
+	expect(fake.item(1)).toMatchObject({ chaseCount: 1, chasedAt: TODAY, snoozedUntil: "2026-12-03" });
+	expect(container.querySelector(".focus-notice")?.textContent).toBe("Marked as chased. Hidden for 2 days.");
 });
 
 it("leaves the row as it was and shows the error when a write is refused", async () => {
 	const fake = portal(richStore(), { refuse: () => "The task service refused the change." });
 	await render(fake.client);
-	const before = rowOf(T.overdue)!.textContent;
-	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	const before = rowOf(T.unconfirmed)!.textContent;
+	await click(inRow(T.unconfirmed, "Fri 4 Dec unconfirmed"));
 	await waitFor(() => expect(container.querySelector('.focus [role="alert"]')).not.toBeNull());
 	expect(container.querySelector('.focus [role="alert"]')!.textContent).toBe("The task service refused the change.");
-	expect(rowOf(T.overdue)!.textContent).toBe(before);
-	expect(groups()[0]!.rows).toEqual([T.overdue]);
+	expect(rowOf(T.unconfirmed)!.textContent).toBe(before);
 	expect(container.querySelector(".focus-notice")).toBeNull();
-	expect(fake.item(1).status).toBe("todo");
+	expect(fake.item(13).dueAuthority).toBe("candidate");
 	// The header does not repeat the error.
 	expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1);
 	// With the detail open the error shows in the detail.
 	await click(rowOf(T.overdue)!.querySelector(".focus-title"));
-	await click(named("Drop", container.querySelector(".focus-pane")!));
+	await click(named("Snooze until tomorrow", container.querySelector(".focus-pane")!));
 	await waitFor(() => expect(container.querySelector('.focus-pane [role="alert"]')).not.toBeNull());
 	expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1);
-	expect(fake.item(1).status).toBe("todo");
+	expect(fake.item(1).snoozedUntil).toBeNull();
+	expect(rowOf(T.overdue)).toBeDefined();
 });
 
 it("sets, clears and picks a due date from the date menu", async () => {
@@ -626,7 +814,7 @@ it("sets, clears and picks a due date from the date menu", async () => {
 	expect(fake.item(12)).toMatchObject({ due: null, dueAuthority: null });
 });
 
-it("delegates and drops a row from the More menu, and Undo reopens a dropped row", async () => {
+it("delegates and drops a row from the More menu, and Undo of the drop sends nothing", async () => {
 	const fake = portal(richStore());
 	await render(fake.client);
 	await click(inRow(T.spec, "More actions"));
@@ -660,12 +848,14 @@ it("delegates and drops a row from the More menu, and Undo reopens a dropped row
 
 	await click(inRow(T.today, "More actions"));
 	await click(named("Drop", menu()));
-	expect(last(fake.calls)).toEqual({ action: "outcome", id: taskId(2), outcome: "dropped" });
-	await waitFor(() => expect(rowOf(T.today)).toBeUndefined());
+	expect(rowOf(T.today)).toBeUndefined();
+	expect(container.querySelector(".focus-menu")).toBeNull();
 	expect(container.querySelector(".focus-notice")?.textContent).toBe(`Dropped: ${T.today}Undo`);
+	expect(fake.calls).toHaveLength(1);
 	await click(named("Undo"));
-	await waitFor(() => expect(rowOf(T.today)).toBeDefined());
-	expect(fake.item(2).status).toBe("todo");
+	expect(rowOf(T.today)).toBeDefined();
+	expect(fake.calls).toHaveLength(1);
+	expect(fake.item(2)).toMatchObject({ status: "todo", outcome: null });
 
 	// Edit in the menu opens the detail in its first field.
 	await click(inRow(T.today, "More actions"));
@@ -785,9 +975,13 @@ it("opens the detail beside the list with every action, the edit form, the pin a
 	expect((last(fake.calls) as { set: unknown }).set).toEqual({ chased: TODAY, snoozedUntil: "2026-12-03" });
 	await waitFor(() => expect(container.querySelector(".focus-pane")).toBeNull());
 	await click(rowOf(T.overdue)!.querySelector(".focus-title"));
+	const sentBefore = fake.calls.length;
 	await click(named("Done", pane()));
-	expect(last(fake.calls)).toEqual({ action: "complete", id: taskId(1) });
+	// Done waits for its Undo time; the row and its detail leave at once.
 	await waitFor(() => expect(container.querySelector(".focus-pane")).toBeNull());
+	expect(rowOf(T.overdue)).toBeUndefined();
+	expect(fake.calls).toHaveLength(sentBefore);
+	expect(named("Undo")).toBeDefined();
 });
 
 it("moves the cursor with the keys and runs each key action on the row under it", async () => {
@@ -797,6 +991,7 @@ it("moves the cursor with the keys and runs each key action on the row under it"
 	expect(cursorTitle()).toBeUndefined();
 	await press(FOCUS_KEYS.done);
 	expect(fake.calls).toEqual([]);
+	expect(container.querySelector(".focus-notice")).toBeNull();
 	// The first move shows the cursor on the first row; the keys cross the groups.
 	expect((await press("j")).defaultPrevented).toBe(true);
 	expect(cursorTitle()).toBe(T.overdue);
@@ -815,8 +1010,11 @@ it("moves the cursor with the keys and runs each key action on the row under it"
 		document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "j", metaKey: true, bubbles: true }));
 	});
 	expect(cursorTitle()).toBe(T.overdue);
-	// The cursor stops at the last row that is shown: the closed groups are not reached.
-	for (let step = 0; step < 30; step += 1) await press("j");
+	// A held move key repeats. The cursor stops at the last row that is shown: the closed groups are not reached.
+	for (let step = 0; step < 30; step += 1)
+		await act(async () => {
+			document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "j", repeat: true, bubbles: true }));
+		});
 	expect(cursorTitle()).toBe(T.fresh);
 	for (let step = 0; step < 30; step += 1) await press("k");
 	expect(cursorTitle()).toBe(T.overdue);
@@ -824,40 +1022,49 @@ it("moves the cursor with the keys and runs each key action on the row under it"
 	// c is for rows under Chase only.
 	await press(FOCUS_KEYS.chased);
 	expect(fake.calls).toEqual([]);
-	// x marks done; the cursor goes to the row that takes the place.
+	// x marks done: the row leaves, the write waits, and the cursor goes with the row.
 	await press(FOCUS_KEYS.done);
-	expect(fake.calls).toEqual([{ action: "complete", id: taskId(1) }]);
-	await waitFor(() => expect(rowOf(T.overdue)).toBeUndefined());
+	expect(rowOf(T.overdue)).toBeUndefined();
+	expect(container.querySelector(".focus-notice")?.textContent).toBe(`Done: ${T.overdue}Undo`);
+	expect(fake.calls).toEqual([]);
+	expect(cursorTitle()).toBeUndefined();
+	// A move puts the cursor on the row that took the place.
+	await press("j");
 	expect(cursorTitle()).toBe(T.today);
-	// s opens the snooze menu, then t snoozes until tomorrow.
+	// s opens the snooze menu, then t snoozes until tomorrow. The waiting Done is sent first.
 	await press(FOCUS_KEYS.snooze);
 	expect(container.querySelector(".focus-menu")?.getAttribute("aria-label")).toBe(`Snooze ${T.today}`);
 	// While a menu is open the other keys do nothing.
 	await press("j", document.activeElement!);
 	expect(cursorTitle()).toBe(T.today);
 	await press(FOCUS_KEYS.snoozeTomorrow, document.activeElement!);
-	expect(last(fake.calls)).toEqual({ action: "edit", id: taskId(2), set: { snoozedUntil: "2026-12-02" } });
+	await waitFor(() => expect(fake.calls).toHaveLength(2));
+	expect(fake.calls).toEqual([
+		{ action: "complete", id: taskId(1) },
+		{ action: "edit", id: taskId(2), set: { snoozedUntil: "2026-12-02" } },
+	]);
 	await waitFor(() => expect(rowOf(T.today)).toBeUndefined());
 	expect(container.querySelector(".focus-menu")).toBeNull();
-	// The cursor is on the chase row now: s then m snoozes until Monday.
-	expect(cursorTitle()).toBe(T.chase);
-	await press("j");
-	expect(cursorTitle()).toBe(T.pinned);
-	await press(FOCUS_KEYS.snooze);
-	await press(FOCUS_KEYS.snoozeMonday, document.activeElement!);
-	expect(last(fake.calls)).toEqual({ action: "edit", id: taskId(3), set: { snoozedUntil: "2026-12-07" } });
-	await waitFor(() => expect(rowOf(T.pinned)).toBeUndefined());
+	expect(cursorTitle()).toBeUndefined();
 	// c on a chase row.
-	await press("k");
+	await press("j");
 	expect(cursorTitle()).toBe(T.chase);
 	await press(FOCUS_KEYS.chased);
+	await waitFor(() => expect(rowOf(T.chase)).toBeUndefined());
 	expect(last(fake.calls)).toEqual({
 		action: "edit",
 		id: taskId(7),
 		set: { chased: TODAY, snoozedUntil: "2026-12-03" },
 	});
-	await waitFor(() => expect(rowOf(T.chase)).toBeUndefined());
+	// s then m snoozes until Monday.
+	await press("j");
+	expect(cursorTitle()).toBe(T.pinned);
+	await press(FOCUS_KEYS.snooze);
+	await press(FOCUS_KEYS.snoozeMonday, document.activeElement!);
+	await waitFor(() => expect(rowOf(T.pinned)).toBeUndefined());
+	expect(last(fake.calls)).toEqual({ action: "edit", id: taskId(3), set: { snoozedUntil: "2026-12-07" } });
 	// d opens the date menu and a opens the delegate field, both on the cursor row.
+	await press("j");
 	expect(cursorTitle()).toBe(T.spec);
 	await press(FOCUS_KEYS.date);
 	expect(container.querySelector(".focus-menu")?.getAttribute("aria-label")).toBe(`Set a date for ${T.spec}`);
@@ -868,19 +1075,21 @@ it("moves the cursor with the keys and runs each key action on the row under it"
 	expect(document.activeElement?.tagName).toBe("INPUT");
 	await press("Escape", document.activeElement!);
 	await act(async () => (document.activeElement as HTMLElement).blur());
-	// # drops.
+	// # drops: the row leaves and the write waits.
+	const sent = fake.calls.length;
 	await press(FOCUS_KEYS.drop);
-	expect(last(fake.calls)).toEqual({ action: "outcome", id: taskId(12), outcome: "dropped" });
-	await waitFor(() => expect(rowOf(T.spec)).toBeUndefined());
+	expect(rowOf(T.spec)).toBeUndefined();
+	expect(container.querySelector(".focus-notice")?.textContent).toBe(`Dropped: ${T.spec}Undo`);
+	expect(fake.calls).toHaveLength(sent);
 	// Enter opens the detail; the keys of the list are off while the focus is in it.
-	const calls = fake.calls.length;
+	await press("j");
 	expect(cursorTitle()).toBe(T.unconfirmed);
 	await press(FOCUS_KEYS.open);
 	const pane = container.querySelector<HTMLElement>(".focus-pane")!;
 	expect(pane.querySelector(".detail-title")?.textContent).toBe(T.unconfirmed);
 	expect(document.activeElement).toBe(pane);
 	await press(FOCUS_KEYS.done, pane);
-	expect(fake.calls).toHaveLength(calls);
+	expect(rowOf(T.unconfirmed)).toBeDefined();
 	await press("Escape", pane);
 	expect(container.querySelector(".focus-pane")).toBeNull();
 	// Enter on a button presses that button; it does not open the detail.
@@ -894,6 +1103,183 @@ it("moves the cursor with the keys and runs each key action on the row under it"
 	await click(named("Close", container.querySelector(".focus-pane")!));
 	// A key that has no action is left alone.
 	expect((await press("z")).defaultPrevented).toBe(false);
+	expect((await press("Escape")).defaultPrevented).toBe(false);
+	expect(fake.calls).toHaveLength(sent);
+});
+
+it("runs an action one time for each press: a held key, a second press and a modifier do nothing", async () => {
+	const fake = portal(richStore());
+	await render(fake.client);
+	const key = async (init: KeyboardEventInit) => {
+		const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+		await act(async () => {
+			document.body.dispatchEvent(event);
+		});
+		return event;
+	};
+	await press("j");
+	expect(cursorTitle()).toBe(T.overdue);
+	// A modifier on x or # is a browser or system shortcut.
+	for (const init of [
+		{ key: "x", ctrlKey: true },
+		{ key: "x", metaKey: true },
+		{ key: "x", altKey: true },
+		{ key: "#", ctrlKey: true },
+		{ key: "#", metaKey: true },
+		{ key: "#", altKey: true },
+	])
+		expect((await key(init)).defaultPrevented).toBe(false);
+	// A repeat of a held key is not a press.
+	await key({ key: "x", repeat: true });
+	await key({ key: "#", repeat: true });
+	expect(rowOf(T.overdue)).toBeDefined();
+	expect(container.querySelector(".focus-notice")).toBeNull();
+	// One press marks the row done. The key is still down: its repeats do not reach the next row.
+	await key({ key: "x" });
+	expect(rowOf(T.overdue)).toBeUndefined();
+	for (let count = 0; count < 5; count += 1) await key({ key: "x", repeat: true });
+	// A second deliberate press right after does nothing either: no row has the cursor.
+	await key({ key: "x" });
+	await key({ key: "#" });
+	expect(cursorTitle()).toBeUndefined();
+	expect(rowOf(T.today)).toBeDefined();
+	expect(container.querySelector(".focus-notice")?.textContent).toBe(`Done: ${T.overdue}Undo`);
+	expect(fake.calls).toEqual([]);
+	// The user moves the cursor, and then a press acts again.
+	await press("j");
+	expect(cursorTitle()).toBe(T.today);
+	await key({ key: "#", repeat: true });
+	expect(rowOf(T.today)).toBeDefined();
+	await key({ key: "#" });
+	expect(rowOf(T.today)).toBeUndefined();
+	expect(fake.calls).toEqual([{ action: "complete", id: taskId(1) }]);
+	expect(container.querySelector(".focus-notice")?.textContent).toBe(`Dropped: ${T.today}Undo`);
+	expect(rowOf(T.chase)).toBeDefined();
+});
+
+it("puts the cursor on the row that has the keyboard focus or was pressed", async () => {
+	const fake = portal(richStore());
+	await render(fake.client);
+	await press("j");
+	expect(cursorTitle()).toBe(T.overdue);
+	// Tab to a control of another row: the keys act on that row, not on the row of the old cursor.
+	const opener = inRow(T.spec, "Snooze")!;
+	await act(async () => opener.focus());
+	expect(cursorTitle()).toBe(T.spec);
+	await press(FOCUS_KEYS.done, opener);
+	expect(rowOf(T.spec)).toBeUndefined();
+	expect(rowOf(T.overdue)).toBeDefined();
+	expect(container.querySelector(".focus-notice")?.textContent).toBe(`Done: ${T.spec}Undo`);
+	// A press on a row, outside its controls, moves the cursor there.
+	await click(rowOf(T.today)!.querySelector(".focus-reason"));
+	expect(cursorTitle()).toBe(T.today);
+	// A press on a control of a row runs that control only.
+	await click(inRow(T.chase, `Mark ${T.chase} done`));
+	expect(cursorTitle()).toBeUndefined();
+});
+
+it("turns the keys that change something off while the detail, the list of keys or the add form is open", async () => {
+	const fake = portal(richStore());
+	await render(fake.client);
+	const idle = async () => {
+		for (const key of ["x", "#", "s", "d", "a", "c", "e", "n"])
+			expect((await press(key)).defaultPrevented).toBe(false);
+		expect(fake.calls).toEqual([]);
+		expect(container.querySelector(".focus-notice")).toBeNull();
+		expect(container.querySelector(".focus-menu")).toBeNull();
+	};
+	// The side detail is open and the focus is outside it.
+	await click(rowOf(T.chase)!.querySelector(".focus-title"));
+	await act(async () => (document.activeElement as HTMLElement).blur());
+	expect(cursorTitle()).toBe(T.chase);
+	await idle();
+	expect(container.querySelector(".task-add")).toBeNull();
+	expect(container.querySelector(".focus-pane .detail-title")?.textContent).toBe(T.chase);
+	// The move keys, Enter, ? and Escape still work.
+	await press("j");
+	expect(cursorTitle()).toBe(T.pinned);
+	await press(FOCUS_KEYS.open);
+	expect(container.querySelector(".focus-pane .detail-title")?.textContent).toBe(T.pinned);
+	await act(async () => (document.activeElement as HTMLElement).blur());
+	expect((await press("Escape")).defaultPrevented).toBe(true);
+	expect(container.querySelector(".focus-pane")).toBeNull();
+	// The list of keys is open.
+	await act(async () => (document.activeElement as HTMLElement).blur());
+	await press(FOCUS_KEYS.help);
+	expect(container.querySelector(".focus-help")).not.toBeNull();
+	await idle();
+	expect(container.querySelector(".focus-pane")).toBeNull();
+	await press("k");
+	expect(cursorTitle()).toBe(T.chase);
+	expect((await press("Escape")).defaultPrevented).toBe(true);
+	expect(container.querySelector(".focus-help")).toBeNull();
+	// The add form is open and the focus is outside it.
+	await click(named("Add task"));
+	await act(async () => (document.activeElement as HTMLElement).blur());
+	await idle();
+	expect(container.querySelector(".focus-pane")).toBeNull();
+	await click(named("Cancel"));
+	// With all three closed the keys work again.
+	await press(FOCUS_KEYS.done);
+	expect(container.querySelector(".focus-notice")?.textContent).toBe(`Done: ${T.chase}Undo`);
+});
+
+it("does nothing on an action key while a write is in progress", async () => {
+	const waiting: Array<() => void> = [];
+	const fake = portal(richStore(), { gate: () => new Promise<void>((resolve) => waiting.push(resolve)) });
+	await render(fake.client);
+	await press("j");
+	await press("j");
+	expect(cursorTitle()).toBe(T.today);
+	await press(FOCUS_KEYS.snooze);
+	await press(FOCUS_KEYS.snoozeTomorrow, document.activeElement!);
+	expect(fake.calls).toHaveLength(1);
+	// The write has no answer yet. The keys of the snooze menu and the action keys do nothing.
+	await click(inRow(T.overdue, "Snooze"));
+	await press(FOCUS_KEYS.snoozeMonday, document.activeElement!);
+	await press(FOCUS_KEYS.snoozeTomorrow, document.activeElement!);
+	await click(inRow(T.overdue, "Snooze"));
+	await act(async () => (document.activeElement as HTMLElement).blur());
+	expect(cursorTitle()).toBe(T.overdue);
+	for (const key of ["x", "#", "s", "d", "a", "e", "n"]) await press(key);
+	expect(fake.calls).toHaveLength(1);
+	expect(container.querySelector(".focus-notice")).toBeNull();
+	expect(container.querySelector(".focus-menu")).toBeNull();
+	expect(container.querySelector(".task-add")).toBeNull();
+	expect(rowOf(T.overdue)).toBeDefined();
+	await act(async () => {
+		for (const release of waiting) release();
+	});
+	await waitFor(() => expect(rowOf(T.today)).toBeUndefined());
+	expect(fake.calls).toEqual([{ action: "edit", id: taskId(2), set: { snoozedUntil: "2026-12-02" } }]);
+});
+
+it("puts the earlier snooze day back when a snooze is undone", async () => {
+	// A snooze day that is over: the item is shown again.
+	const fake = portal([storedTask(1, { due: TODAY, snoozedUntil: "2026-11-30" })]);
+	await render(fake.client);
+	await click(inRow("Item 1", "Snooze"));
+	await click(named("Tomorrow t", container.querySelector(".focus-menu")!));
+	await waitFor(() => expect(rowOf("Item 1")).toBeUndefined());
+	await click(named("Undo"));
+	await waitFor(() => expect(rowOf("Item 1")).toBeDefined());
+	expect(fake.calls).toEqual([
+		{ action: "edit", id: taskId(1), set: { snoozedUntil: "2026-12-02" } },
+		{ action: "edit", id: taskId(1), set: { snoozedUntil: "2026-11-30" } },
+	]);
+	expect(fake.item(1).snoozedUntil).toBe("2026-11-30");
+	// The row that came back does not have the cursor.
+	expect(cursorTitle()).toBeUndefined();
+});
+
+it("finds the next Monday from any day, also from a Sunday and from a Monday", () => {
+	expect(nextMonday("2026-12-01")).toBe("2026-12-07");
+	// Sunday 6 December: the next day.
+	expect(nextMonday("2026-12-06")).toBe("2026-12-07");
+	// Monday 7 December: a week later, never the same day.
+	expect(nextMonday("2026-12-07")).toBe("2026-12-14");
+	expect(nextMonday("2026-12-28")).toBe("2027-01-04");
+	expect(dayAfter("2026-12-31", 1)).toBe("2027-01-01");
 });
 
 it("opens the add form with n and the list of keys with ?", async () => {

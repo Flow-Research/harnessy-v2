@@ -7,6 +7,9 @@
  * (`complete`, `outcome`, `edit`) and the page reads the list again after a
  * write, so a row always shows what the store holds. A refused write shows its
  * error and changes nothing.
+ *
+ * Done and Drop are delayed: the row leaves the list at once, and the write is
+ * sent when the Undo time ends (see `usePendingCommit`). Undo sends nothing.
  */
 import { ChevronDown, ChevronRight, MoreHorizontal } from "lucide-react";
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
@@ -42,12 +45,114 @@ export const FOCUS_KEYS = {
 	help: "?",
 } as const;
 
-/** How long the Undo control of a done or dropped row stays. */
+/** How long the Undo control of a done or dropped row stays. The write is sent when this time ends. */
 export const FOCUS_UNDO_MS = 6_000;
 /** How many rows the "Needs a date or an owner" group shows before "Show all". */
 export const FOCUS_NEEDS_SHOWN = 10;
 /** How long a pin lasts. */
 export const FOCUS_PIN_DAYS = 7;
+
+/** A Done or a Drop that is not sent yet. */
+export interface PendingCommit {
+	/** The row that is hidden while the commit waits. */
+	readonly id: string;
+	readonly body: Body;
+	/** The text beside the Undo control. */
+	readonly text: string;
+}
+
+/**
+ * Hold one Done or Drop for `FOCUS_UNDO_MS` before it is sent, so Undo has nothing to take back.
+ *
+ * - `start` holds a commit. A commit that is already held is sent first.
+ * - `undo` forgets the held commit. Nothing is sent.
+ * - `flush` sends the held commit now. The page calls it before each other write, before a sync
+ *   and when the Focus tab is left. It resolves to false when the commit was refused.
+ * - When the page is hidden or closed, or the Tasks screen goes away, the held commit is sent with
+ *   `leave`, which must not need the page to stay open.
+ */
+export const usePendingCommit = (
+	send: (body: Body) => Promise<boolean>,
+	leave: ((body: Body) => void) | undefined,
+): {
+	readonly pending: PendingCommit | null;
+	readonly start: (commit: PendingCommit) => void;
+	readonly undo: () => void;
+	readonly flush: () => Promise<boolean>;
+} => {
+	const [pending, setPending] = useState<PendingCommit | null>(null);
+	const held = useRef<PendingCommit | null>(null);
+	const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+	const sender = useRef(send);
+	sender.current = send;
+	const leaver = useRef(leave);
+	leaver.current = leave;
+	const take = (): PendingCommit | null => {
+		const commit = held.current;
+		held.current = null;
+		clearTimeout(timer.current);
+		setPending(null);
+		return commit;
+	};
+	const flush = (): Promise<boolean> => {
+		const commit = take();
+		return commit === null ? Promise.resolve(true) : sender.current(commit.body);
+	};
+	const flusher = useRef(flush);
+	flusher.current = flush;
+	// biome-ignore lint/correctness/useExhaustiveDependencies: `take` reads refs only; the listeners are set one time
+	useEffect(() => {
+		const left = () => {
+			const commit = take();
+			if (commit !== null) leaver.current?.(commit.body);
+		};
+		const hidden = () => {
+			if (document.visibilityState === "hidden") left();
+		};
+		document.addEventListener("visibilitychange", hidden);
+		window.addEventListener("pagehide", left);
+		return () => {
+			document.removeEventListener("visibilitychange", hidden);
+			window.removeEventListener("pagehide", left);
+			// The screen goes away (another route): the commit must still reach the store.
+			left();
+		};
+	}, []);
+	return {
+		pending,
+		start: (commit) => {
+			const earlier = take();
+			held.current = commit;
+			setPending(commit);
+			timer.current = setTimeout(() => void flusher.current(), FOCUS_UNDO_MS);
+			if (earlier !== null) void sender.current(earlier.body);
+		},
+		undo: () => {
+			take();
+		},
+		flush,
+	};
+};
+
+/** The four counts of the header, less a row that waits for its commit. */
+export const focusHeaderCounts = (
+	focus: Focus,
+	pendingId: string | undefined,
+): { readonly overdue: number; readonly dueToday: number; readonly chase: number; readonly mineOpen: number } => {
+	const holds = (group: FocusGroupId): number =>
+		pendingId !== undefined && focus.groups[group].some((row) => row.id === pendingId) ? 1 : 0;
+	const mine =
+		pendingId !== undefined &&
+		FOCUS_SECTIONS.some((section) =>
+			focus.groups[section.id].some((row) => row.id === pendingId && row.ownerClass === "self"),
+		);
+	return {
+		overdue: focus.counts.overdue - holds("overdue"),
+		dueToday: focus.counts.dueToday - holds("dueToday"),
+		chase: focus.counts.chase - holds("chase"),
+		mineOpen: focus.counts.mineOpen - (mine ? 1 : 0),
+	};
+};
 
 interface Section {
 	readonly id: FocusGroupId;
@@ -134,6 +239,8 @@ interface RowHandlers {
 	readonly chased: (row: FocusRow) => void;
 	readonly edit: (row: FocusRow, set: Body) => void;
 	readonly openDetail: (row: FocusRow, edit: boolean) => void;
+	/** Put the keyboard cursor on the row. */
+	readonly arm: (row: FocusRow) => void;
 	readonly menu: (row: FocusRow, kind: MenuKind | null, returnFocus?: boolean) => void;
 }
 
@@ -378,10 +485,16 @@ const FocusItem = ({
 		onClick: () => on.menu(row, menu === kind ? null : kind),
 	});
 	return (
+		// biome-ignore lint/a11y/useKeyWithClickEvents: the keyboard path is the focus handler; a press only moves the cursor
 		<li
 			className={`${phone ? "stack-card focus-row" : "focus-row"}${cursor ? " focus-cursor" : ""}`}
 			data-focus-row={row.id}
 			data-focus-current={cursor ? "true" : undefined}
+			// The keys act on the row that the user is on: keyboard focus in a row, or a press on it, moves the cursor there.
+			onFocus={() => on.arm(row)}
+			onClick={(event) => {
+				if (!(event.target instanceof Element) || event.target.closest("button, a, input") === null) on.arm(row);
+			}}
 		>
 			{writable ? (
 				<button
@@ -637,7 +750,11 @@ export const FocusView = ({
 	busy,
 	error,
 	phone,
+	adding,
+	pending,
 	act,
+	onCommit,
+	onUndo,
 	onAdd,
 	editForm,
 }: {
@@ -651,6 +768,13 @@ export const FocusView = ({
 	phone: boolean;
 	/** Send the changes in order. Resolves to true when all were saved. The page reads the list again. */
 	act: (bodies: ReadonlyArray<Body>) => Promise<boolean>;
+	/** The add form is open. The action keys are off while it is. */
+	adding: boolean;
+	/** The Done or Drop that waits to be sent. Its row is not shown. */
+	pending: PendingCommit | null;
+	/** Hold a Done or a Drop until the Undo time ends. */
+	onCommit: (commit: PendingCommit) => void;
+	onUndo: () => void;
 	onAdd: () => void;
 	editForm: (task: Task) => ReactNode;
 }) => {
@@ -665,11 +789,14 @@ export const FocusView = ({
 	const pane = useRef<HTMLDivElement>(null);
 	const lastIndex = useRef(0);
 
-	const calm = URGENT.every((id) => focus.groups[id].length === 0);
+	// A row whose Done or Drop waits to be sent is not shown, also after the page reads the list again.
+	const rowsOf = (id: FocusGroupId): ReadonlyArray<FocusRow> =>
+		pending === null ? focus.groups[id] : focus.groups[id].filter((row) => row.id !== pending.id);
+	const calm = URGENT.every((id) => rowsOf(id).length === 0);
 	const sections = FOCUS_SECTIONS.filter(
-		(section) => !(calm && URGENT.includes(section.id)) && !(section.id === "new" && focus.groups.new.length === 0),
+		(section) => !(calm && URGENT.includes(section.id)) && !(section.id === "new" && rowsOf("new").length === 0),
 	).map((section) => {
-		const all = focus.groups[section.id];
+		const all = rowsOf(section.id);
 		// Only the two closed groups collapse on a wide page; on a phone every group does.
 		const collapsible = section.closed === true || phone;
 		const open = collapsible ? (toggled[section.id] ?? section.closed !== true) : true;
@@ -680,16 +807,12 @@ export const FocusView = ({
 	const reachable = sections.flatMap((section) =>
 		section.open ? section.rows.map((row) => ({ row, group: section.id })) : [],
 	);
-	const placed = FOCUS_SECTIONS.flatMap((section) =>
-		focus.groups[section.id].map((row) => ({ row, group: section.id })),
-	);
+	const placed = FOCUS_SECTIONS.flatMap((section) => rowsOf(section.id).map((row) => ({ row, group: section.id })));
 	const found = cursor === undefined ? -1 : reachable.findIndex((entry) => entry.row.id === cursor);
 	if (found >= 0) lastIndex.current = found;
-	// A row that left the page hands the cursor to the row that took its place.
-	const current =
-		cursor === undefined
-			? undefined
-			: reachable[found >= 0 ? found : Math.min(lastIndex.current, reachable.length - 1)];
+	// A row that left the page takes the cursor with it. No action key works until the user moves
+	// the cursor again, so a held or repeated key cannot act on the row that took the place.
+	const current = found >= 0 ? reachable[found] : undefined;
 	const detailEntry = detail === null ? undefined : placed.find((entry) => entry.row.id === detail.id);
 
 	useEffect(() => {
@@ -715,20 +838,20 @@ export const FocusView = ({
 		else if (wide) pane.current?.focus();
 	}, [detailId, detailEdit, wide]);
 
-	const send = async (row: FocusRow, bodies: ReadonlyArray<Body>, after?: Notice): Promise<void> => {
-		setCursor(row.id);
+	/** Send a change. `leaves` is for a change that takes the row off the page: the cursor goes with it. */
+	const send = async (row: FocusRow, bodies: ReadonlyArray<Body>, after?: Notice, leaves = false): Promise<void> => {
+		setCursor(leaves ? undefined : row.id);
 		setMenu(null);
 		setNotice(null);
 		if ((await act(bodies)) && after !== undefined) setNotice(after);
 	};
-	/**
-	 * Reopen a row that was closed by mistake. The outcome `carried` is the store's way to reopen an
-	 * item: it sets the status `todo`. A row that was `doing` or `waiting` then gets its status back.
-	 */
-	const reopen = (row: FocusRow): ReadonlyArray<Body> => [
-		{ action: "outcome", id: row.id, outcome: "carried" },
-		...(row.status === "todo" ? [] : [{ action: "edit", id: row.id, set: { status: row.status } }]),
-	];
+	/** Take the row off the page now and hold its write until the Undo time ends. */
+	const commit = (row: FocusRow, body: Body, text: string) => {
+		setCursor(undefined);
+		setMenu(null);
+		setNotice(null);
+		onCommit({ id: row.id, body, text });
+	};
 	const closeDetail = () => {
 		const id = detail?.id;
 		setDetail(null);
@@ -736,21 +859,26 @@ export const FocusView = ({
 			document.querySelector<HTMLElement>(`[data-focus-row="${id}"] .focus-title`)?.focus();
 	};
 	const on: RowHandlers = {
-		done: (row) =>
-			void send(row, [{ action: "complete", id: row.id }], {
-				text: `Done: ${visibleTitle(row.title)}`,
-				undo: reopen(row),
-			}),
+		done: (row) => commit(row, { action: "complete", id: row.id }, `Done: ${visibleTitle(row.title)}`),
 		drop: (row) =>
-			void send(row, [{ action: "outcome", id: row.id, outcome: "dropped" }], {
-				text: `Dropped: ${visibleTitle(row.title)}`,
-				undo: reopen(row),
-			}),
+			commit(row, { action: "outcome", id: row.id, outcome: "dropped" }, `Dropped: ${visibleTitle(row.title)}`),
 		snooze: (row, until) =>
-			void send(row, [{ action: "edit", id: row.id, set: { snoozedUntil: until } }], {
-				text: `Snoozed until ${dayLabel(until)}: ${visibleTitle(row.title)}`,
-				undo: [{ action: "edit", id: row.id, set: { snoozedUntil: null } }],
-			}),
+			void send(
+				row,
+				[{ action: "edit", id: row.id, set: { snoozedUntil: until } }],
+				{
+					text: `Snoozed until ${dayLabel(until)}: ${visibleTitle(row.title)}`,
+					// Undo puts back the snooze day that the item had before.
+					undo: [
+						{
+							action: "edit",
+							id: row.id,
+							set: { snoozedUntil: tasks.find((task) => task.id === row.id)?.snoozedUntil ?? null },
+						},
+					],
+				},
+				true,
+			),
 		setDate: (row, due) =>
 			void send(row, [
 				{ action: "edit", id: row.id, set: due === null ? { due: null } : { due, dueAuthority: "human" } },
@@ -760,9 +888,13 @@ export const FocusView = ({
 		delegate: (row, owner) => void send(row, [{ action: "outcome", id: row.id, outcome: "delegated", owner }]),
 		chased: (row) => {
 			const until = dayAfter(focus.day, 2);
-			void send(row, [{ action: "edit", id: row.id, set: { chased: focus.day, snoozedUntil: until } }], {
-				text: `Chased ${row.chaseCount === 0 ? "once" : `${row.chaseCount + 1} times`}, hidden until ${dayLabel(until)}: ${visibleTitle(row.title)}`,
-			});
+			// The store counts one chase for each day, so the notice does not state a count.
+			void send(
+				row,
+				[{ action: "edit", id: row.id, set: { chased: focus.day, snoozedUntil: until } }],
+				{ text: "Marked as chased. Hidden for 2 days." },
+				true,
+			);
 		},
 		edit: (row, set) => void send(row, [{ action: "edit", id: row.id, set }]),
 		openDetail: (row, edit) => {
@@ -770,6 +902,7 @@ export const FocusView = ({
 			setMenu(null);
 			setDetail({ id: row.id, edit });
 		},
+		arm: (row) => setCursor(row.id),
 		menu: (row, kind, returnFocus = false) => {
 			if (kind !== null) setCursor(row.id);
 			const open = menu;
@@ -782,13 +915,21 @@ export const FocusView = ({
 	useScreenKeys((event) => {
 		if (event.metaKey || event.ctrlKey || event.altKey || isTyping(event.target)) return;
 		const target = event.target instanceof Element ? event.target : null;
+		const step =
+			event.key === FOCUS_KEYS.down || event.key === "ArrowDown"
+				? 1
+				: event.key === FOCUS_KEYS.up || event.key === "ArrowUp"
+					? -1
+					: 0;
+		// A key that is held down repeats. Only a move may repeat; an action runs one time for each press.
+		if (event.repeat && step === 0) return;
 		// The snooze menu has the focus while it is open, so its two day keys are read first.
 		if (
 			menu?.kind === "snooze" &&
 			(event.key === FOCUS_KEYS.snoozeTomorrow || event.key === FOCUS_KEYS.snoozeMonday)
 		) {
 			const entry = placed.find((candidate) => candidate.row.id === menu.id);
-			if (entry === undefined) return;
+			if (entry === undefined || busy) return;
 			event.preventDefault();
 			on.snooze(entry.row, event.key === FOCUS_KEYS.snoozeTomorrow ? dayAfter(focus.day, 1) : nextMonday(focus.day));
 			return;
@@ -802,58 +943,64 @@ export const FocusView = ({
 			setHelp((shown) => !shown);
 			return;
 		}
-		if (event.key === FOCUS_KEYS.add) {
-			if (!writable) return;
+		// Escape from the list closes the side detail, then the list of keys.
+		if (event.key === "Escape") {
+			if (detailEntry !== undefined && wide) closeDetail();
+			else if (help) setHelp(false);
+			else return;
 			event.preventDefault();
-			onAdd();
 			return;
 		}
-		const step =
-			event.key === FOCUS_KEYS.down || event.key === "ArrowDown"
-				? 1
-				: event.key === FOCUS_KEYS.up || event.key === "ArrowUp"
-					? -1
-					: 0;
 		if (step !== 0) {
 			if (reachable.length === 0) return;
 			event.preventDefault();
-			// The first move shows the cursor on the first row.
-			const at = current === undefined ? 0 : reachable.indexOf(current) + step;
+			// With no cursor, the move shows it on the first row, or where the cursor was last.
+			const at = current === undefined ? Math.min(lastIndex.current, reachable.length - 1) : found + step;
 			setCursor(reachable[Math.max(0, Math.min(reachable.length - 1, at))]!.row.id);
+			return;
+		}
+		if (event.key === FOCUS_KEYS.open) {
+			if (current === undefined) return;
+			event.preventDefault();
+			on.openDetail(current.row, false);
+			return;
+		}
+		// The keys that change something are off while the detail, the list of keys or the add form is
+		// open, and while a write is in progress.
+		if (!writable || busy || detailEntry !== undefined || help || adding) return;
+		if (event.key === FOCUS_KEYS.add) {
+			event.preventDefault();
+			onAdd();
 			return;
 		}
 		// Every other key acts on the row under the cursor, so it needs a cursor that is shown.
 		if (current === undefined) return;
 		const { row, group } = current;
 		const run =
-			event.key === FOCUS_KEYS.open
-				? () => on.openDetail(row, false)
-				: event.key === FOCUS_KEYS.edit && writable
-					? () => on.openDetail(row, true)
-					: !writable || busy
-						? undefined
-						: event.key === FOCUS_KEYS.done
-							? () => on.done(row)
-							: event.key === FOCUS_KEYS.drop
-								? () => on.drop(row)
-								: event.key === FOCUS_KEYS.chased && group === "chase"
-									? () => on.chased(row)
-									: event.key === FOCUS_KEYS.snooze ||
-											event.key === FOCUS_KEYS.date ||
-											event.key === FOCUS_KEYS.delegate
-										? // A phone row has no menus; its actions are in the detail.
-											phone
-											? () => on.openDetail(row, false)
-											: () =>
-													on.menu(
-														row,
-														event.key === FOCUS_KEYS.snooze
-															? "snooze"
-															: event.key === FOCUS_KEYS.date
-																? "date"
-																: "delegate",
-													)
-										: undefined;
+			event.key === FOCUS_KEYS.edit
+				? () => on.openDetail(row, true)
+				: event.key === FOCUS_KEYS.done
+					? () => on.done(row)
+					: event.key === FOCUS_KEYS.drop
+						? () => on.drop(row)
+						: event.key === FOCUS_KEYS.chased && group === "chase"
+							? () => on.chased(row)
+							: event.key === FOCUS_KEYS.snooze ||
+									event.key === FOCUS_KEYS.date ||
+									event.key === FOCUS_KEYS.delegate
+								? // A phone row has no menus; its actions are in the detail.
+									phone
+									? () => on.openDetail(row, false)
+									: () =>
+											on.menu(
+												row,
+												event.key === FOCUS_KEYS.snooze
+													? "snooze"
+													: event.key === FOCUS_KEYS.date
+														? "date"
+														: "delegate",
+											)
+								: undefined;
 		if (run === undefined) return;
 		event.preventDefault();
 		run();
@@ -867,7 +1014,14 @@ export const FocusView = ({
 					the tasks sync configuration.
 				</p>
 			) : null}
-			{notice === null ? null : (
+			{pending !== null ? (
+				<output className="focus-notice">
+					<span>{pending.text}</span>
+					<button type="button" className="button button-sm" onClick={onUndo}>
+						Undo
+					</button>
+				</output>
+			) : notice === null ? null : (
 				<output className="focus-notice">
 					<span>{notice.text}</span>
 					{notice.undo === undefined ? null : (
@@ -956,7 +1110,9 @@ export const FocusView = ({
 					{focus.otherSources > 0 ? (
 						<p className="fine-print">
 							<a href={routeHref("tasks", "mine", "other")}>
-								{plural(focus.otherSources, "item")} in other sources
+								{focus.otherSources === 1
+									? "1 of your items is in other sources"
+									: `${focus.otherSources} of your items are in other sources`}
 							</a>
 						</p>
 					) : null}

@@ -184,6 +184,12 @@ describe("session action requests", () => {
 			["/v1/tasks/action", "POST", { action: "setPriority", id, priority: 10 }],
 			["/v1/tasks/action", "POST", { action: "reorder", ids: [id] }],
 		]);
+		// A change that must outlive the page is sent with `keepalive`; no other request has it.
+		expect(fetch.mock.calls.every(([, init]) => !("keepalive" in init))).toBe(true);
+		await client.taskAction({ action: "complete", id }, { keepalive: true });
+		expect(fetch.mock.calls.at(-1)![1]).toMatchObject({ method: "POST", keepalive: true });
+		await client.taskAction({ action: "complete", id }, {});
+		expect("keepalive" in fetch.mock.calls.at(-1)![1]).toBe(false);
 		for (const [error, message] of [
 			["invalid_title", "title of 1 to 300"],
 			["owner_required", "delegated to"],

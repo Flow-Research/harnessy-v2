@@ -182,6 +182,8 @@
 }
 .focus-row {
 	position: relative;
+	/* The Actions button floats over the end of the page; a row that scrolls into view stops above it. */
+	scroll-margin-block-end: var(--fab-clearance);
 	display: flex;
 	align-items: flex-start;
 	gap: var(--space-3);
@@ -321,7 +323,8 @@ a.focus-source {
 	position: absolute;
 	top: 100%;
 	inset-inline-end: 0;
-	z-index: var(--z-bar);
+	/* Above the floating Actions button (`--z-fab`), which would draw over an open menu. */
+	z-index: var(--z-sheet);
 	display: flex;
 	flex-direction: column;
 	gap: var(--space-2);
@@ -448,6 +451,7 @@ a.focus-source {
 	.focus-actions .button,
 	.focus-menu .button,
 	.focus-menu .input,
+	.focus-title,
 	button.focus-chip {
 		min-height: 44px;
 		min-width: 44px;

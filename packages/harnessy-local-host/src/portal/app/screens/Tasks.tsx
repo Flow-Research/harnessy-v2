@@ -22,7 +22,7 @@ import { usePhoneLayout } from "../lib/media.ts";
 import { routeHref } from "../lib/router.ts";
 import type { SessionClient } from "../lib/session.ts";
 import { dueChoices, lagosToday } from "../lib/task-days.ts";
-import { FocusView } from "./TasksFocus.tsx";
+import { FocusView, focusHeaderCounts, usePendingCommit } from "./TasksFocus.tsx";
 import "./tasks.css";
 
 export { dueChoices, lagosToday } from "../lib/task-days.ts";
@@ -841,7 +841,7 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 		(rest[0] !== "focus" && tile?.state === "ok" && focus === undefined ? "mine" : "focus");
 	const tab: TaskTab = view === "focus" ? "mine" : view;
 	/** Send each change in order, stopping at the first refusal; refresh after any success. */
-	const actAll = (bodies: ReadonlyArray<Record<string, unknown>>): Promise<boolean> => {
+	const sendAll = (bodies: ReadonlyArray<Record<string, unknown>>): Promise<boolean> => {
 		if (client === undefined) return Promise.resolve(false);
 		setBusy(true);
 		setError(undefined);
@@ -869,7 +869,25 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 		};
 		return run();
 	};
+	// A Done or a Drop on the Focus tab waits for its Undo time. When the page is hidden or closed,
+	// or the screen goes away, it is sent with `keepalive`, which does not need the page to stay.
+	const commit = usePendingCommit(
+		(body) => sendAll([body]),
+		client === undefined
+			? undefined
+			: (body) => void client.taskAction(body, { keepalive: true }).then(() => tasks.refresh()),
+	);
+	/** A waiting Done or Drop goes first, so the store gets the changes in the order the user made them. */
+	const actAll = async (bodies: ReadonlyArray<Record<string, unknown>>): Promise<boolean> =>
+		(await commit.flush()) ? sendAll(bodies) : false;
 	const act = (body: Record<string, unknown>) => actAll([body]);
+	// Another tab does not show the Undo control, so the waiting change is sent when the Focus tab is left.
+	const flushPending = useRef(commit.flush);
+	flushPending.current = commit.flush;
+	useEffect(() => {
+		if (view !== "focus") void flushPending.current();
+	}, [view]);
+	const counts = focus === undefined ? undefined : focusHeaderCounts(focus, commit.pending?.id);
 	const move = (id: string, direction: -1 | 1) => {
 		// The neighbour is the next stored row you can see in this view and group;
 		// primary rows always sort above other-source rows, so a move never crosses.
@@ -907,16 +925,12 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 						onSync={client === undefined ? undefined : () => act({ action: "sync" })}
 					/>
 				) : null}
-				{view === "focus" && focus !== undefined ? (
+				{view === "focus" && counts !== undefined ? (
 					<div className="stats stats-inline">
-						<Stat
-							value={focus.counts.overdue}
-							label="Overdue"
-							tone={focus.counts.overdue > 0 ? "danger" : undefined}
-						/>
-						<Stat value={focus.counts.dueToday} label="Due today" />
-						<Stat value={focus.counts.chase} label="To chase" />
-						<Stat value={focus.counts.mineOpen} label="Mine open" />
+						<Stat value={counts.overdue} label="Overdue" tone={counts.overdue > 0 ? "danger" : undefined} />
+						<Stat value={counts.dueToday} label="Due today" />
+						<Stat value={counts.chase} label="To chase" />
+						<Stat value={counts.mineOpen} label="Open for me" title="stored items, not snoozed" />
 					</div>
 				) : null}
 			</div>
@@ -958,7 +972,11 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 									busy={busy}
 									error={error}
 									phone={phone}
+									adding={adding}
+									pending={commit.pending}
 									act={actAll}
+									onCommit={commit.start}
+									onUndo={commit.undo}
 									onAdd={() => setAdding(true)}
 									editForm={(task) => (
 										// A saved title, owner or waiting-on text remounts the form, as in the other tabs.

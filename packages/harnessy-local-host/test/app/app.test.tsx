@@ -313,7 +313,7 @@ describe("the app against a real portal", () => {
 		await navigate("#/tasks");
 		await waitFor(() => expect(text()).toContain("Nothing needs you right now."));
 		expect(container.querySelector('.tabs a[aria-current="page"]')?.getAttribute("href")).toBe("#/tasks/focus");
-		expect(text()).toMatch(/\d+ items in other sources/u);
+		expect(text()).toMatch(/\d+ of your items (?:is|are) in other sources/u);
 		expect(text()).not.toContain("Settle the mandate");
 		await navigate("#/tasks/mine");
 		await waitFor(() => expect(text()).toContain("Settle the mandate"));
