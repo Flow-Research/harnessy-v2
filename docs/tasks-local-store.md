@@ -145,7 +145,10 @@ unreadable, as before.
 ## Focus and digest
 
 `focus` and `digest` show which open items need you now. The two commands
-only read the store. They change no item and they send no message.
+sync first, like `tasks list`: the sync sends the changes that wait in the
+queue and can replace the local copy. Then they read the local copy. They
+change no item themselves, they do not save the rank, and they send no
+notification.
 
 ```
 harnessy jarvis tasks focus --format text
@@ -200,6 +203,19 @@ An owner matches a name by these rules:
   `julian` does not match the owners `Julian Okafor` or `Julian Duru`.
 - An owner that names more than one person, such as `Julian and Seyi`, is
   another person's item unless the full text is one of your names.
+- An owner of two words matches when one word is equal and the other is an
+  initial. `Julian D`, `Julian D.` and `J. Duru` match the name `Julian
+  Duru`. `Julian O.` does not.
+- The owners `me`, `I`, `myself` and `self` are always you.
+
+Before the comparison, each text gets one spelling: accents typed in two
+ways become equal, a `@` in front is removed, punctuation at the start and
+the end is removed, and one note in brackets at the end is removed. So
+`@julian` and `Julian Duru (CEO)` match the name `Julian Duru`.
+
+The system does not know any other spelling of your name, such as a short
+name or a second language. Add each such spelling to `ownerNames`. If you do
+not, your item shows as another person's item.
 
 ### The groups
 
@@ -247,10 +263,12 @@ tomorrow. Each of its rows is also in a group.
 ### The snapshot ID
 
 `snapshotId` is a sha256 of the view: the day, the version of the rules, the
-rows of each group in order (the item ID, the rank and the reason), the IDs
-in `dueTomorrow` and the counts. Two results with the same ID show the same
-view. The store revision is a different field, `revision`. It is not a part
-of the ID.
+rows of each group in order, the IDs in `dueTomorrow`, the counts and the
+warnings of the result. For each row it uses the item ID, the rank, the
+reason, the title, the other person, the quadrant, the due date and the pin.
+The same ID means the same groups, order, ranks, reasons, titles and
+warnings. The store revision is a different field, `revision`. It is not a
+part of the ID.
 
 ### The rank
 
@@ -319,23 +337,32 @@ Each row has one `reason` phrase and a fixed `reasonCode`.
 For another person's item, the name is the owner. When there is no owner, the
 name is the `waitingOn` text. When there is neither, the name is "Someone".
 
+When an item has a due date that is not confirmed, the phrase ends with
+", date unconfirmed", for example "Yours, from a meeting, date unconfirmed".
+
 ### What each digest slot shows
 
 | Slot      | Content                                                                                                   |
 | --------- | --------------------------------------------------------------------------------------------------------- |
 | `morning` | Overdue, due today, to chase, up to 3 late items that have no owner, the first 3 of next up, the number of items in `needsAttention`, the number of new items. |
 | `midday`  | Overdue items that are at most 3 days late, items due today, and chase items that are new to chase.       |
-| `evening` | Items due today, your items with a confirmed due date of tomorrow, and the chase list.                    |
+| `evening` | Overdue items, items due today, your items with a confirmed due date of tomorrow, and the chase list.     |
 | `now`     | The same content as `morning`.                                                                            |
 
 A chase item is new to chase when its due date was yesterday, or when it was
 created since 08:00 today. An edit does not make an old chase item new.
 
 The text is plain, with no Markdown. The first line gives the counts, for
-example `2 overdue · 1 due today · 3 to chase · 4 waiting on others`. The
-`waiting` and `later` groups are not listed. The morning text gives the
+example `2 overdue · 1 due today · 3 to chase · 4 waiting on others`. It says
+"Nothing ..." only when each counted group of the slot is empty. The morning
+line also counts the late items that have no owner.
+
+The `waiting` and `later` groups are not listed. The morning text gives the
 number of `waiting` items in the first line. Under "Next up", the line
-`+N more` counts the other items of `nextUp` and the items of `later`.
+`+N more of yours` counts each of your open items that is not snoozed and
+that the text does not list: the other items of `nextUp`, the items of
+`later`, and your items in `new` and `needsAttention`. `counts.mineOpen`
+gives the number of your open items that are not snoozed.
 
 A group shows at most 5 items, then `+N more`. A title longer than 80
 characters is cut between whole characters. The last line gives the store
@@ -343,12 +370,17 @@ revision and the first 8 characters of the snapshot ID.
 
 The JSON output has `slot`, `title`, `summary`, `empty`, `lines`, `text`,
 `push`, `warnings` and the full `focus` result. `empty` is `true` when the
-slot has no item to show.
+slot has no line that you must act on. A count of waiting items, new items
+or items that need a date does not make a slot not empty.
 
 `push` is for a phone notification. It has a `title` and a `body`. The body is
-the first line and at most 6 item lines, in at most 900 bytes. It has no
-link, no project and no source reference. A sender must use `push`. It must
-not send the `focus` result.
+the first line and at most 6 item lines, in at most 900 bytes. When there is
+a warning, the last line of the body is `Check: ...`, for example `Check:
+owner names not set; sync failed`. Item lines are removed from the end to
+make room for it. The first line always stays. The body does not carry the
+`link`, `project` or source reference fields. A title or a `waitingOn` text
+is free text, so it can contain a web address that you typed there. A sender
+must use `push`. It must not send the `focus` result.
 
 ### Warnings
 
@@ -363,9 +395,12 @@ a problem. The `showSyncFailure` setting does not change this.
 | The owner names are not set     | "Owner names are not set. Items may be sorted under the wrong person."                    | `owner_names_not_configured` in `warnings` | 0        |
 | There is no task store file     | "No task store was found at PATH." This is the only line.                                 | `ok: false`, error `tasks_store_missing`  | 1         |
 
-When the local copy has never synced, the first line says "from an unknown
-time". When changes still wait in the queue, the line starts with "Sync
-incomplete (queue pending)".
+When the local copy has never synced, the line says "from an unknown time".
+
+When the sync gets the new copy but local changes still wait in the queue,
+the line is "Sync incomplete: 2 local changes not yet sent." The JSON then
+has `sync_incomplete` in `warnings`, and `syncWarning` has the kind `queue
+pending` and the number in `pending`.
 
 ### Priority preview without an evidence file
 
