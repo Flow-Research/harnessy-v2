@@ -56,20 +56,29 @@ Default URL: `https://tasks.187-77-170-118.sslip.io`
 `GET /health` and `GET /v1/health` need no token. The answer is:
 
 ```json
-{ "ok": true, "api": 2, "build": "dev", "capabilities": ["edit", "promote"] }
+{ "ok": true, "api": 2, "build": "dev", "capabilities": ["edit", "promote", "meeting-next-steps"] }
 ```
 
 - `api` is the API generation. Generation 2 added `build` and `capabilities`.
 - `build` is the value of the `TASKS_BUILD` environment variable. Set it to the
   commit of the image, for example in the compose file. The default is `dev`.
-- `capabilities` always has `edit` and `promote`. It also has `priority-batch`
-  when `TASKS_ENABLE_PRIORITY_BATCH=1`.
+- `capabilities` always has `edit`, `promote` and `meeting-next-steps`. It also
+  has `priority-batch` when `TASKS_ENABLE_PRIORITY_BATCH=1`.
+- `meeting-next-steps` means that `POST /v1/followups/ingest` stores the item
+  fields `captureKind`, `status`, `waitingOn`, `due` and `dueAuthority`, and
+  accepts a batch of at most 80 items. A captured `due` is always stored with
+  `dueAuthority: "candidate"`; the route refuses `"human"`.
 
 The Mac reads this route before it sends an edit or a promote. If the service
 does not list the capability, a new edit fails with `service_too_old` and
 nothing is written. A queued edit, and each change that was queued after it,
 stays in the queue; the sync sends the earlier changes and reports the rest
 as `heldBack`.
+
+The Mac also reads this route before it sends a meeting batch that has Next
+Steps follow-ups or the fields above. If the service does not list
+`meeting-next-steps`, the batch and each later change stay in the queue. A
+meeting batch in the earlier form needs no capability.
 
 ## Deploy order: the Mac first, then the service
 

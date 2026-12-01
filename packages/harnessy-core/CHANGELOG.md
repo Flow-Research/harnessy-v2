@@ -90,6 +90,18 @@
 - The tasks service accepts a `chased` day up to tomorrow (Africa/Lagos). A
   brief ingest that names an id of another item gets a new id for its item
   and is not refused.
+- The Fathom poll gives a follow-up with another owner the status `waiting`
+  and sets `waitingOn` to that owner. A follow-up with no owner, or with the
+  user as owner, stays `todo`. Follow-ups from action items get
+  `captureKind: "action"`. The user's names come from `--owner-names`,
+  `fathom.owner_names`, `HARNESSY_TASKS_OWNER_NAMES` or the login name.
+- A meeting batch with Next Steps follow-ups or the fields `captureKind`,
+  `status`, `waitingOn`, `due` or `dueAuthority` needs the tasks service
+  capability `meeting-next-steps`. Against a service without it, the batch and
+  each later change wait in the queue (`heldBack`). Deploy the tasks service
+  before you install this version on a Mac with task sync, or set
+  `fathom.next_steps: false`. `POST /v1/followups/ingest` accepts at most 80
+  items (50 before).
 
 ### Added
 
@@ -234,6 +246,21 @@
 - `tasks queue list` shows the changes that wait for the tasks service.
   `tasks queue reject-first --confirm` moves the first one to the rejected
   file with code `moved_by_user`, for a change that blocks the queue.
+- The Fathom poll captures the commitments under "Next Steps" in a meeting
+  summary as follow-ups in the task store (`captureKind: "summary"`), with the
+  owner that the summary names and the recording as link. A date phrase such
+  as "by tomorrow", "by Friday", "next week" or "Dec 5" gives a due date with
+  `dueAuthority: "candidate"`, which the user confirms. A commitment that an
+  action item of the same note states is not added again. The transcript is
+  not read, and nothing is closed: an action item that Fathom marks complete
+  is reported as a suggestion in the poll output. `fathom.next_steps: false`
+  restores the earlier capture.
+- `harnessy jarvis meeting fathom poll --dry-run` fetches and extracts, writes
+  nothing, and prints the follow-ups of each new note with kind, owner,
+  status, due date and date phrase.
+- `harnessy jarvis tasks capture-note --note PATH [--apply]` captures the
+  follow-ups of one imported note. It prints by default, stores with
+  `--apply`, and creates nothing on a second run.
 
 ### Fixed
 
