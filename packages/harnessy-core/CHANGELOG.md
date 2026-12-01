@@ -263,11 +263,12 @@
   most 10 times; a send that may have arrived is recorded as `unconfirmed`
   and is never sent again. `--force` only sends and does not count as the
   reminder of the slot. `--at` with `--send` needs `--force`. `--scheduled`
-  is for the LaunchAgents: on a Mac that is not on Lagos time the job sends at
-  its local time. The push channel on the Mac needs
+  is for the LaunchAgents: the rules then use the clock and the calendar day
+  of the Mac, so a Mac that is not on Lagos time sends at its local times. The push channel on the Mac needs
   `HARNESSY_TASKS_NTFY_URL`, `HARNESSY_TASKS_NTFY_TOPIC` and
   `HARNESSY_TASKS_NTFY_TOKEN_FILE`. `tasks reminders status` prints the last
-  3 days of `reminders-state.json`. See "Reminders" in
+  3 days of `reminders-state.json`, and with `--server` the phone reminders
+  of the tasks service. See "Reminders" in
   `docs/tasks-local-store.md`.
 - `harnessy jarvis tasks schedule plan` prints three LaunchAgents
   (`com.flow-harness.tasks-digest.morning`, `.midday`, `.evening`) and
@@ -277,14 +278,18 @@
 - The tasks service can send the reminder to a phone through ntfy when
   `TASKS_REMINDER_SLOTS`, `TASKS_NTFY_URL`, `TASKS_NTFY_TOPIC`,
   `TASKS_NTFY_TOKEN_FILE` and `TASKS_OWNER_NAMES` are set. It is off by
-  default. `TASKS_NTFY_ALLOW_INTERNAL_HTTP=1` allows plain `http` to an ntfy
-  host on the internal network. `GET /health` adds `reminders: { enabled }`
-  and the capability `reminders`.
+  default. `TASKS_NTFY_ALLOW_INTERNAL_HTTP=1` with the host in
+  `TASKS_NTFY_INTERNAL_HOSTS` allows plain `http` to an ntfy host on the
+  internal network. `GET /health` adds `reminders: { enabled }` and the
+  capabilities `reminders` and `reminders-status`. `GET /v1/reminders/status`
+  returns the status of the phone reminders of the last 3 days, with no task
+  text.
 - `harnessy jarvis tasks health` prints one report on the task service, the
   queue, the reminders and the scheduled jobs. Its exit code is 1 when the
   service does not answer or refuses the token, a change was refused or is
   held back, or a reminder failed, is missing, or its job failed or is not
-  loaded.
+  loaded. It also reads the phone reminders of the service and reports one
+  that failed or is missing.
 - The morning task digest has a "Needs a look:" line when a change was
   refused or the last run of a scheduled job failed.
 
