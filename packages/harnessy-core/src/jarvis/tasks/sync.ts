@@ -28,7 +28,12 @@ import * as Result from "effect/Result";
 
 import { extractBriefTasks } from "../../read-model/followups.ts";
 import { candidatesFromExtracted, type PromoteRequest, parsePromote, promoteTask } from "./ingest.ts";
-import { applyMeetingFollowupBatch, type MeetingFollowupBatch } from "./meeting-followups.ts";
+import {
+	applyMeetingFollowupBatch,
+	MEETING_NEXT_STEPS_CAPABILITY,
+	type MeetingFollowupBatch,
+	meetingBatchNeedsNextSteps,
+} from "./meeting-followups.ts";
 import {
 	defaultTasksFile,
 	type FollowupInput,
@@ -94,7 +99,10 @@ export type QueuedMutation =
 			readonly allocations?: ReadonlyArray<{ readonly id: string; readonly fingerprint: string }>;
 	  }
 	| {
-			/** Follow-ups from one meeting note's action items. */
+			/**
+			 * Follow-ups from one meeting note. A batch with Next Steps items or the newer item fields needs
+			 * the service capability `meeting-next-steps`; a batch in the older shape needs none.
+			 */
 			readonly op: "ingestMeeting";
 			readonly batch: MeetingFollowupBatch;
 	  }
@@ -670,8 +678,13 @@ export const createFetchTransport = (timeoutMs: number = TASKS_REQUEST_TIMEOUT_M
 export const fetchTransport: TasksTransport = createFetchTransport();
 
 /** The service capability that a queued mutation needs. Older mutations need none. */
-const capabilityOf = (mutation: QueuedMutation): string | undefined =>
-	mutation.op === "edit" || mutation.op === "promote" ? mutation.op : undefined;
+const capabilityOf = (mutation: QueuedMutation): string | undefined => {
+	if (mutation.op === "edit" || mutation.op === "promote") return mutation.op;
+	// An older service drops the fields that it does not know, so such a batch waits for a newer one.
+	if (mutation.op === "ingestMeeting" && isRecord(mutation.batch) && Array.isArray(mutation.batch.items))
+		return meetingBatchNeedsNextSteps(mutation.batch) ? MEETING_NEXT_STEPS_CAPABILITY : undefined;
+	return undefined;
+};
 
 /**
  * The capabilities that the mutations need and the service does not offer. The

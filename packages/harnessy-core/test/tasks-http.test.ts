@@ -47,7 +47,12 @@ describe("tasks HTTP service", () => {
 		const { server } = await start();
 		const health = await request(server, "/health", { token: null });
 		expect(health.status).toBe(200);
-		expect(await health.json()).toEqual({ ok: true, api: 2, build: "dev", capabilities: ["edit", "promote"] });
+		expect(await health.json()).toEqual({
+			ok: true,
+			api: 2,
+			build: "dev",
+			capabilities: ["edit", "promote", "meeting-next-steps"],
+		});
 		const denied = await request(server, "/v1/tasks", {
 			method: "POST",
 			token: null,
@@ -122,14 +127,14 @@ describe("health, edit and promote", () => {
 				ok: true,
 				api: 2,
 				build: "124e0d39",
-				capabilities: ["edit", "promote"],
+				capabilities: ["edit", "promote", "meeting-next-steps"],
 			});
 		}
 		expect(await (await request(batch, "/v1/health", { token: null })).json()).toEqual({
 			ok: true,
 			api: 2,
 			build: "dev",
-			capabilities: ["edit", "promote", "priority-batch"],
+			capabilities: ["edit", "promote", "meeting-next-steps", "priority-batch"],
 		});
 	});
 

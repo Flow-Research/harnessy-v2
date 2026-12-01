@@ -14,8 +14,14 @@ import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 
 import { ingestBriefFile, ingestPublishedBrief } from "./ingest.ts";
-import { applyMeetingFollowupBatch, type MeetingFollowupNote, meetingFollowupBatch } from "./meeting-followups.ts";
-import { defaultTasksFile, TaskRefused, TasksState } from "./store.ts";
+import {
+	applyMeetingFollowupBatch,
+	type MeetingFollowupItem,
+	type MeetingFollowupNote,
+	type MeetingFollowupOptions,
+	meetingFollowupPlan,
+} from "./meeting-followups.ts";
+import { defaultTasksFile, type StoredTask, TaskRefused, TasksState } from "./store.ts";
 import {
 	applyQueuedLocally,
 	defaultQueuePath,
@@ -34,6 +40,17 @@ export interface CaptureStoreOptions {
 	readonly queuePath?: string;
 }
 
+/**
+ * Fathom marked an action item complete and the store holds an open follow-up
+ * for the same commitment from the same note. The follow-up stays open: this
+ * is only a hint for the user, who closes the item or leaves it.
+ */
+export interface MeetingCompletionSuggestion {
+	readonly id: string;
+	readonly title: string;
+	readonly notePath: string;
+}
+
 export interface MeetingCaptureResult {
 	readonly notes: number;
 	readonly created: number;
@@ -41,12 +58,35 @@ export interface MeetingCaptureResult {
 	readonly queued: number;
 	/** Notes whose follow-ups were refused; the note itself stays imported. */
 	readonly failed: number;
+	/** Next Steps commitments left out because an action item of the same note states them. */
+	readonly duplicates: number;
+	/** Open follow-ups that Fathom reports as complete. They are reported here and stored nowhere. */
+	readonly suggestions: ReadonlyArray<MeetingCompletionSuggestion>;
 }
 
-/** Add follow-ups for notes the poll has just written. Never scans other notes. */
+const isOpen = (item: StoredTask): boolean => item.status !== "done" && item.status !== "dropped";
+
+/** The open stored follow-ups that the completed action items of one note point at. */
+const completionSuggestions = (
+	items: ReadonlyArray<StoredTask>,
+	notePath: string,
+	completed: ReadonlyArray<{ readonly actionId: string; readonly summaryId: string | null }>,
+): MeetingCompletionSuggestion[] => {
+	const ids = new Set(
+		completed.flatMap((entry) => [entry.actionId, ...(entry.summaryId === null ? [] : [entry.summaryId])]),
+	);
+	return items
+		.filter((item) => ids.has(item.id) && isOpen(item))
+		.map((item) => ({ id: item.id, title: item.title, notePath }));
+};
+
+/**
+ * Add follow-ups for notes the poll has just written (or for one note that the
+ * user names). Never scans other notes and never closes an item.
+ */
 export const captureMeetingFollowups = (
 	notes: ReadonlyArray<MeetingFollowupNote>,
-	options: CaptureStoreOptions,
+	options: CaptureStoreOptions & MeetingFollowupOptions,
 ): MeetingCaptureResult => {
 	const state = new TasksState(options.tasksFile);
 	const queuePath = options.queuePath ?? defaultQueuePath(options.tasksFile);
@@ -54,39 +94,120 @@ export const captureMeetingFollowups = (
 	let existing = 0;
 	let queued = 0;
 	let failed = 0;
+	let duplicates = 0;
+	const suggestions: MeetingCompletionSuggestion[] = [];
 	for (const note of notes) {
-		const batch = meetingFollowupBatch(note);
-		if (batch.items.length === 0) continue;
-		const capture = () => {
-			const result = applyMeetingFollowupBatch(state, batch);
-			// Queue only what this pass created; the VPS dedupes by id and fingerprint as well.
-			if (options.syncConfig !== undefined && result.created > 0) {
-				const createdIds = new Set(result.items.map((item) => item.id));
-				enqueueMutation(
-					queuePath,
-					{
-						op: "ingestMeeting",
-						batch: { ...batch, items: batch.items.filter((item) => createdIds.has(item.id)) },
-					},
-					state,
-				);
-				queued += 1;
+		const plan = meetingFollowupPlan(note, options);
+		const batch = plan.batch;
+		duplicates += plan.duplicates.length;
+		if (batch.items.length > 0) {
+			const capture = () => {
+				const result = applyMeetingFollowupBatch(state, batch);
+				// Queue only what this pass created; the VPS dedupes by id and fingerprint as well.
+				if (options.syncConfig !== undefined && result.created > 0) {
+					const createdIds = new Set(result.items.map((item) => item.id));
+					enqueueMutation(
+						queuePath,
+						{
+							op: "ingestMeeting",
+							batch: { ...batch, items: batch.items.filter((item) => createdIds.has(item.id)) },
+						},
+						state,
+					);
+					queued += 1;
+				}
+				return result;
+			};
+			// With sync on, the change and its queue entry are one tracked step, so the next sync makes no safety copy.
+			const applied = Result.try(() =>
+				options.syncConfig === undefined ? capture() : applyQueuedLocally(state, capture),
+			);
+			if (Result.isFailure(applied)) {
+				failed += 1;
+				continue;
 			}
-			return result;
-		};
-		// With sync on, the change and its queue entry are one tracked step, so the next sync makes no safety copy.
-		const applied = Result.try(() =>
-			options.syncConfig === undefined ? capture() : applyQueuedLocally(state, capture),
-		);
-		if (Result.isFailure(applied)) {
-			failed += 1;
-			continue;
+			created += applied.success.created;
+			existing += applied.success.existing;
 		}
-		created += applied.success.created;
-		existing += applied.success.existing;
+		if (plan.completed.length > 0) {
+			const stored = Result.try(() => state.read().items);
+			if (Result.isSuccess(stored))
+				suggestions.push(...completionSuggestions(stored.success, note.path, plan.completed));
+		}
 	}
-	return { notes: notes.length, created, existing, queued, failed };
+	return { notes: notes.length, created, existing, queued, failed, duplicates, suggestions };
 };
+
+/** One item of a dry run: what a capture would store, and whether the store already holds it. */
+export interface MeetingPlannedItem {
+	readonly item: MeetingFollowupItem;
+	/** The date phrase behind `item.due`. */
+	readonly dueText: string | null;
+	/** `new`: a capture creates it. `existing`: the id or the fingerprint is stored, in any status. */
+	readonly state: "new" | "existing";
+}
+
+export interface MeetingNotePlan {
+	readonly path: string;
+	readonly title: string;
+	readonly date: string;
+	readonly items: ReadonlyArray<MeetingPlannedItem>;
+	readonly duplicates: ReadonlyArray<{ readonly text: string; readonly owner: string | null }>;
+	readonly suggestions: ReadonlyArray<MeetingCompletionSuggestion>;
+}
+
+/**
+ * What `captureMeetingFollowups` would do for these notes. Reads the store and
+ * writes nothing: no task, no queue entry, no lock file.
+ */
+export const planMeetingCapture = (
+	notes: ReadonlyArray<MeetingFollowupNote>,
+	options: Pick<CaptureStoreOptions, "tasksFile"> & MeetingFollowupOptions,
+): ReadonlyArray<MeetingNotePlan> => {
+	const stored = existsSync(options.tasksFile) ? new TasksState(options.tasksFile).read().items : [];
+	const ids = new Set(stored.map((item) => item.id));
+	const fingerprints = new Set(stored.flatMap((item) => (item.fingerprint === null ? [] : [item.fingerprint])));
+	return notes.map((note) => {
+		const plan = meetingFollowupPlan(note, options);
+		const items = plan.batch.items.map(
+			(item): MeetingPlannedItem => ({
+				item,
+				dueText: plan.dueText[item.id] ?? null,
+				state: ids.has(item.id) || fingerprints.has(item.fingerprint) ? "existing" : "new",
+			}),
+		);
+		// A new item that a completed action item points at would be stored open, so the hint applies to it too.
+		const titles = new Map(
+			items.filter((entry) => entry.state === "new").map((entry) => [entry.item.id, entry.item.title]),
+		);
+		const hinted = new Set(plan.completed.flatMap((entry) => (entry.summaryId === null ? [] : [entry.summaryId])));
+		const fresh = [...hinted].flatMap((id) => {
+			const title = titles.get(id);
+			return title === undefined ? [] : [{ id, title, notePath: note.path }];
+		});
+		return {
+			path: note.path,
+			title: note.title,
+			date: note.date,
+			items,
+			duplicates: plan.duplicates.map((entry) => ({ text: entry.text, owner: entry.owner })),
+			suggestions: [...completionSuggestions(stored, note.path, plan.completed), ...fresh],
+		};
+	});
+};
+
+/** The lines that a dry run prints for one note. No line holds more than the title of an item. */
+export const renderMeetingNotePlan = (plan: MeetingNotePlan): ReadonlyArray<string> => [
+	`note ${plan.date} ${plan.title}: ${plan.items.filter((entry) => entry.state === "new").length} to create, ${plan.items.filter((entry) => entry.state === "existing").length} stored already, ${plan.duplicates.length} same as an action item`,
+	...plan.items.map(
+		({ item, dueText, state }) =>
+			`  ${state === "new" ? "+" : "="} ${item.captureKind ?? "action"} | owner ${item.owner ?? "none"} | ${item.status ?? "todo"} | due ${item.due === undefined ? "none" : `${item.due} unconfirmed`} | dueText ${dueText === null ? "none" : `"${dueText}"`} | ${item.title}`,
+	),
+	...plan.duplicates.map((entry) => `  ~ same as an action item | owner ${entry.owner ?? "none"} | ${entry.text}`),
+	...plan.suggestions.map(
+		(entry) => `  ? Fathom marks this complete; it stays open until you close it | ${entry.title}`,
+	),
+];
 
 export interface BriefCaptureResult {
 	readonly created: number;

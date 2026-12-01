@@ -5,6 +5,11 @@ export {
 	capturePublishedBrief,
 	flushTasksQueue,
 	type MeetingCaptureResult,
+	type MeetingCompletionSuggestion,
+	type MeetingNotePlan,
+	type MeetingPlannedItem,
+	planMeetingCapture,
+	renderMeetingNotePlan,
 	type TasksFlushResult,
 } from "./capture.ts";
 export {
@@ -29,13 +34,25 @@ export {
 } from "./ingest.ts";
 export {
 	applyMeetingFollowupBatch,
+	defaultMeetingOwnerNames,
+	MEETING_ACTION_ITEMS_MAX,
 	MEETING_FOLLOWUP_BATCH_MAX,
+	MEETING_NEXT_STEPS_CAPABILITY,
+	MEETING_SUMMARY_ITEMS_MAX,
 	type MeetingFollowupBatch,
 	type MeetingFollowupItem,
 	type MeetingFollowupNote,
+	type MeetingFollowupOptions,
+	type MeetingFollowupPlan,
+	meetingBatchNeedsNextSteps,
 	meetingFollowupBatch,
 	meetingFollowupId,
+	meetingFollowupPlan,
+	meetingFollowupStatus,
+	meetingSummaryFingerprint,
+	ownerIsUser,
 	parseMeetingFollowupBatch,
+	sameCommitment,
 } from "./meeting-followups.ts";
 export { type MergeTasksOptions, mergeTasks } from "./merge.ts";
 export {
