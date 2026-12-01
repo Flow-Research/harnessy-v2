@@ -112,9 +112,12 @@ stops a process, and it asks for confirmation first.
   action, for example "Owner names are not set". Show one notice at the start
   of the view it is about. The words carry the meaning. The rule at the start
   edge only marks the notice.
-- Use `<output className="focus-notice">` for the result of an action that
-  removed a row, with its Undo button beside the text. It stays for 6 seconds
-  and it does not cover content. For an action that closes an item, send the
+- Use `focus-notice` for the result of an action that removed a row, with its
+  Undo button beside the text. It stays for 6 seconds and it does not cover
+  content. Keep one visually hidden `<output>` mounted for the whole life of
+  the view and change only its text, so that a screen reader says the notice.
+  The visible text is `aria-hidden`. Do not move the focus to the notice. Give
+  Undo a key (`z` on the Focus tab). For an action that closes an item, send the
   change when the 6 seconds end, so that Undo has nothing to take back. Send
   it immediately when the user starts another change or leaves the view.
 

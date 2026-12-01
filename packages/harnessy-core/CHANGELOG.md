@@ -297,7 +297,9 @@
   and `edit` actions of the portal.
 - Done and Drop on the Focus tab are sent after 6 seconds. Undo in that time
   sends nothing. Another change, a sync, another tab or screen, and a hidden
-  or closed page send the waiting change immediately.
+  or closed page send the waiting change immediately. The row stays hidden
+  until the page shows the list that it read after the change. The key `z`
+  is Undo while the notice shows.
 - The Focus tab has keys: `j`/`k` or the arrow keys, Enter, `x`, `s` then `t`
   or `m`, `d`, `a`, `c`, `#`, `e`, `n` and `?`. They are off while a field has
   the focus. An action key runs one time for each press and needs a cursor
@@ -362,3 +364,7 @@
   workspace also moves `ip-address` to 10.7.4 (GHSA-rxp7-6hxx-x8q5), and the
   Executor moves `dompurify` to 3.4.17 (GHSA-cg2g-xh64-v4q7,
   GHSA-mrv2-3pqr-j5jr, GHSA-c6gr-qvv4-5v3f).
+- The Tasks page showed the list of a read that started before a change for
+  up to 30 seconds. The read after a change now waits for a read that is in
+  progress and then reads again, and the page stays busy until that list is
+  shown.

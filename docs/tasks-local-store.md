@@ -615,9 +615,18 @@ immediately in these cases:
   (`visibilitychange` to hidden, `pagehide`). This request uses `keepalive`, so
   the browser completes it after the page is gone.
 
-While a change waits, the page does not show its row again when it reads the
-list. If the portal refuses the change when it is sent, the row comes back and
-the error shows.
+The row stays out of every tab and every count from the moment you press Done
+or Drop until the change has an answer and the page shows the list that it
+read after the change. Thus you cannot act a second time on a row that the old
+list still has. If the portal refuses the change, the row comes back
+immediately and the error shows on the tab that you are on. This also applies
+to a change that was sent while the page was hidden. If another change of
+yours was waiting behind the refused one, the error ends with "Your other
+change was not sent."
+
+The page stays busy after each change until it shows the list that it read
+after the change. That read never uses the answer of a read that started
+before the change.
 
 An action key runs one time for each key press. A key that is held down does
 not repeat an action. After a row leaves the list, no row has the cursor, and
@@ -629,7 +638,8 @@ add form is open.
 Keys of the Focus tab (off while a field has the focus): `j`/`k` or the arrow
 keys move the cursor, Enter opens the detail, `x` done, `s` then `t` or `m`
 snooze until tomorrow or Monday, `d` set a date, `a` delegate, `c` chased,
-`#` drop, `e` edit, `n` add a task, `?` shows the list of keys.
+`#` drop, `e` edit, `n` add a task, `z` undo while the Undo notice shows,
+`?` shows the list of keys.
 
 ## Follow-ups
 
