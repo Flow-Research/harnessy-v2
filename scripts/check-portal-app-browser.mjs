@@ -21,9 +21,11 @@
  * fails unless the task is still done on the page, in the portal's cache and in
  * the service's store. The Focus journey then opens the Tasks page on its
  * default Focus tab, sets a due date of today on a task with the pointer, sees
- * the row move to "Due today", marks it done with the `x` key, syncs, reloads,
- * and checks the page, the cache and the service again. It also checks the
- * Focus tab at 390 px.
+ * the row move to "Due today", drops it and takes that back with Undo (the
+ * service still has it open 7 seconds later), marks it done with the `x` key
+ * (the service has it done 7 seconds later), syncs, reloads, and checks the
+ * page, the cache and the service again. It also checks the Focus tab at
+ * 390 px.
  *
  * It refuses to run outside CI unless HARNESSY_BROWSER_SMOKE=1 is set, so it
  * never opens a browser on a developer machine by accident. The browser runs
@@ -460,7 +462,7 @@ try {
 		await wait(300);
 		await check("focus tab at 390px");
 		await checkPhone("focus tab at 390px");
-		const smallFocus = await evaluate("[...document.querySelectorAll('.focus-check, .focus-group-toggle, .focus button.focus-chip, .task-head .button')].filter(el => { const r=el.getBoundingClientRect(); return r.width > 0 && (r.width < 44 || r.height < 44); }).map(el => el.outerHTML.slice(0,120))");
+		const smallFocus = await evaluate("[...document.querySelectorAll('.focus-check, .focus-title, .focus-group-toggle, .focus button.focus-chip, .task-head .button')].filter(el => { const r=el.getBoundingClientRect(); return r.width > 0 && (r.width < 44 || r.height < 44); }).map(el => el.outerHTML.slice(0,120))");
 		if (smallFocus.length) failures.push(`focus controls below 44px at 390px: ${JSON.stringify(smallFocus)}`);
 		if (await evaluate("getComputedStyle(document.querySelector('.task-head')).position") !== "sticky") failures.push("focus tab at 390px: the header row does not stay in view");
 		await page("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
@@ -473,12 +475,37 @@ try {
 		const dated = await storedFocus(taskStore);
 		if (dated?.due !== today || dated?.dueAuthority !== "human") failures.push(`focus journey: the service did not store today as a confirmed date: ${JSON.stringify([dated?.due, dated?.dueAuthority])}`);
 		if (!await evaluate(`(${focusRow}).classList.contains('focus-cursor')`)) failures.push("focus journey: the row that was changed does not have the cursor");
-		// A real key press: `x` marks the row under the cursor done.
-		await page("Input.dispatchKeyEvent", { type: "keyDown", key: "x", code: "KeyX", text: "x", windowsVirtualKeyCode: 88 });
-		await page("Input.dispatchKeyEvent", { type: "keyUp", key: "x", code: "KeyX", windowsVirtualKeyCode: 88 });
+		// Drop, then Undo: the row leaves at once and comes back, and nothing is sent to the service.
+		const undoButton = "[...document.querySelectorAll('.focus-notice button')].find(el => el.textContent === 'Undo')";
+		await pointerClick("the More menu of the row", `(${focusRow})?.querySelector('[data-focus-opener^="more:"]')`);
+		const menuLayer = await evaluate("(() => {const menu=document.querySelector('.focus-menu');const r=menu.getBoundingClientRect();const top=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return menu.contains(top) && Number(getComputedStyle(menu).zIndex) > Number(getComputedStyle(document.documentElement).getPropertyValue('--z-fab'));})()");
+		if (!menuLayer) failures.push("focus journey: the row menu is not above the Actions button");
+		await pointerClick("Drop in the More menu", "[...document.querySelectorAll('.focus-menu button')].find(el => el.textContent.trim() === 'Drop')");
+		await until("the dropped row leaves the Focus tab", () => evaluate(`!(${focusRow})`));
+		await pointerClick("Undo", undoButton);
+		await until("the row is back after Undo", () => evaluate(`!!(${focusRow})`));
+		await wait(7_000);
+		const afterUndo = await storedFocus(taskStore);
+		if (afterUndo?.status !== "todo" || afterUndo?.outcome !== null) failures.push(`focus journey: Undo of a drop left a trace on the service: ${JSON.stringify([afterUndo?.status, afterUndo?.outcome])}`);
+		if (!await evaluate(`!!(${focusRow})`)) failures.push("focus journey: the row is gone 7 seconds after Undo");
+		// The row that came back has no cursor, so `x` does nothing until the user puts the cursor on a row.
+		const pressX = async () => {
+			await page("Input.dispatchKeyEvent", { type: "keyDown", key: "x", code: "KeyX", text: "x", windowsVirtualKeyCode: 88 });
+			await page("Input.dispatchKeyEvent", { type: "keyUp", key: "x", code: "KeyX", windowsVirtualKeyCode: 88 });
+		};
+		await pressX();
+		await wait(300);
+		if (!await evaluate(`!!(${focusRow})`)) failures.push("focus journey: x acted on a row with no cursor");
+		await pointerClick("the row, to put the cursor on it", `(${focusRow})?.querySelector('.focus-reason')`);
+		await until("the cursor on the row", () => evaluate(`(${focusRow}).classList.contains('focus-cursor')`));
+		// A real key press: `x` marks the row under the cursor done. The write is sent after 6 seconds.
+		await pressX();
 		await until("the row leaves the Focus tab", () => evaluate(`!(${focusRow})`));
-		if (!await evaluate("[...document.querySelectorAll('.focus-notice button')].some(el => el.textContent === 'Undo')")) failures.push("focus journey: no Undo control after done");
-		if ((await storedFocus(taskStore))?.status !== "done") failures.push("focus journey: the service did not record the task as done");
+		if (!await evaluate(`!!(${undoButton})`)) failures.push("focus journey: no Undo control after done");
+		if ((await storedFocus(taskStore))?.status !== "todo") failures.push("focus journey: done was sent before the Undo time ended");
+		await wait(7_000);
+		if ((await storedFocus(taskStore))?.status !== "done") failures.push("focus journey: the service did not record the task as done 7 seconds after x");
+		if (await evaluate(`!!(${focusRow})`)) failures.push("focus journey: the done row came back");
 		await pointerClick("Sync now", buttonNamed("Sync now"));
 		await until("a finished sync", async () => /Synced \d+ (s|min) ago/u.test(await chipText()));
 		await page("Page.reload");
