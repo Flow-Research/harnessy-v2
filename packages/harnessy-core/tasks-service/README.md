@@ -66,9 +66,34 @@ Default URL: `https://tasks.187-77-170-118.sslip.io`
   when `TASKS_ENABLE_PRIORITY_BATCH=1`.
 
 The Mac reads this route before it sends an edit or a promote. If the service
-does not list the capability, the Mac keeps its queue and reports
-`service_too_old`. Deploy the service before you install a Mac release that
-has `tasks edit`.
+does not list the capability, a new edit fails with `service_too_old` and
+nothing is written. A queued edit, and each change that was queued after it,
+stays in the queue; the sync sends the earlier changes and reports the rest
+as `heldBack`.
+
+## Deploy order: the Mac first, then the service
+
+Install the new release on every Mac that syncs. Then deploy the new service.
+
+The new service sends each item with the nine optional keys, and a release
+older than this one has a strict reader that cannot install such an item: its
+write arrives on the service, but its own cache stays old and the command
+fails. The new Mac release works with the old service for every earlier
+operation; only `edit` and `promote` wait (`service_too_old`) until the
+service is new.
+
+## Error status
+
+- 400: a refusal that the same request can never pass (a validation code such
+  as `invalid_title`, `owner_required`, `task_closed`), or a request without a
+  valid revision.
+- 404 `task_missing`, 409 `stale_revision`, 423 `tasks_busy`.
+- 500: a full or unwritable store, a fault (`failed`) and every code that is
+  not in the list above.
+
+The Mac moves a queued change to its rejected file only for the codes in
+`TASK_PERMANENT_REFUSAL_CODES` (`src/jarvis/tasks/store.ts`) with a 4xx
+status. For every other answer the change stays in the queue.
 
 ## Item fields and older readers
 
@@ -83,8 +108,10 @@ optional keys: `dueAuthority`, `snoozedUntil`, `chasedAt`, `chaseCount`,
   number, a boolean or null, the key and value are smaller than 256 bytes, and
   the item has at most 16 such keys.
 
-A release older than this one has a strict reader. It refuses a store in which
-an item has one of the nine keys. Upgrade the service and the Mac together.
+A release older than this one has a strict reader. It refuses an item that has
+one of the nine keys, from the file or from the service. The service adds the
+nine keys to every item that it sends, also before the first write to the
+file. See "Deploy order" above.
 
 ## Roll back to the strict reader
 

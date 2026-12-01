@@ -12,10 +12,15 @@
   `chasedAt`, `chaseCount`, `manualPriority`, `pinExpiresAt`, `importance`,
   `editedAt` and `captureKind`. The store schema stays at version 1.
 - A task sync moves a queued change that the service refuses for good to
-  `tasks-sync-rejected.json` and continues with the rest of the queue.
+  `tasks-sync-rejected.json` and continues with the rest of the queue. Only a
+  listed refusal code moves a change; every other failure keeps the queue.
+  Write commands and the Fathom poll report the number. `tasks list` and
+  `followup list` always warn while the file has entries.
+  `tasks rejected list` shows the entries and `tasks rejected clear --confirm`
+  moves the file to `tasks-sync-rejected.<UTC time>.json`.
 - Before a task sync replaces a cache that has changes that were never queued,
   it copies the cache to `tasks.json.pre-sync-<UTC time>` and keeps the five
-  newest copies.
+  newest copies. This also applies when the queue holds other changes.
 - `tasks-service/README.md` has a `jq` command that removes the nine optional
   fields, for a rollback to a release with the strict reader.
 
@@ -23,17 +28,26 @@
 
 - The task store reader accepts an item without the nine optional fields and
   keeps small primitive keys that it does not know. A read does not rewrite
-  the file. Each write stores the nine fields on every item, so a release
-  older than this one cannot read the store after the first write. Deploy the
-  tasks service first, then install this version on each Mac that syncs.
+  the file. The tasks service sends the nine fields on every item, so a
+  release older than this one cannot install what the new service sends: its
+  write arrives, but its cache stays old and the command fails. Install this
+  version on each Mac that syncs first, then deploy the tasks service. The
+  new Mac release works with the old service for every earlier operation.
 - `GET /health` of the tasks service returns
   `{ ok, api: 2, build, capabilities }`. `build` comes from `TASKS_BUILD`.
-  The sync client reads it before it sends an edit or a promote and reports
-  `service_too_old` when the service does not offer the capability.
+  The sync client reads it before it sends an edit or a promote. A new edit
+  fails with `service_too_old` when the service does not offer the capability.
+  A queued edit, and each change queued after it, stays in the queue while
+  the sync sends the earlier changes and reports `heldBack`.
+- The tasks service answers 500, not 400, for a fault that is not a refusal
+  and for a code that it does not know.
 - A request to the tasks service times out after 10 seconds. A timeout counts
   as "not reachable", so the change is applied locally and queued.
-- Brief ingest keeps a title that the user edited. For 30 days it does not
-  create again, and does not reopen, an item that the user dropped. A due date
+- Brief ingest keeps a title that the user edited. For 14 days after a drop
+  it does not create again, and does not reopen, the dropped item, and it
+  reports the number as `tombstoned`. A title, link or priority change on a
+  dropped item keeps its `updatedAt`. An ingest that changes nothing does not
+  write the store. A due date
   that ingest takes from a source is stored as `dueAuthority: "candidate"`; a
   date given to `add`, `followup add` or `edit` is stored as `human`.
 

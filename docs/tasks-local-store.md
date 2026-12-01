@@ -40,6 +40,8 @@ harnessy jarvis tasks snooze --id UUID --clear
 harnessy jarvis tasks chased --id UUID [--snooze-days N]
 harnessy jarvis tasks pin --id UUID --priority N [--days N]
 harnessy jarvis tasks unpin --id UUID
+harnessy jarvis tasks rejected list
+harnessy jarvis tasks rejected clear --confirm
 harnessy jarvis tasks outcome --id UUID --outcome done|carried|dropped|delegated [--owner NAME] [--date YYYY-MM-DD]
 harnessy jarvis tasks closeout --input FILE|- [--write-note] [--note TEXT] [--target DIR]
 harnessy jarvis tasks followup add --title TEXT [--owner NAME] [--waiting-on TEXT] [--due YYYY-MM-DD] [--priority N] [--link URL] [--project NAME]
@@ -82,22 +84,29 @@ the change to the local cache and puts it in the sync queue. The output is
 Africa/Lagos. `monday` is the next Monday after today. `--clear` removes the snooze.
 
 `chased` records that you chased the item today. It sets `chasedAt` to today
-and adds 1 to `chaseCount`. A second `chased` on the same day does not add
-again. It also snoozes the item for 2 days. Use `--snooze-days N` for a
+and adds 1 to `chaseCount`. Only a later day counts: a second `chased` on the
+same day, or a replay of an earlier day, changes nothing. A day after today
+(Africa/Lagos) is refused with `invalid_chased`. It also snoozes the item for 2 days. Use `--snooze-days N` for a
 different number of days, or `--snooze-days 0` for no snooze.
 
 `pin` sets `manualPriority` (0 to 10000, lower numbers first) and
 `pinExpiresAt`. The pin lasts 7 days, or `--days N` days. `unpin` removes both.
-A pin does not change the stored `priority`.
+A pin does not change the stored `priority`. A `pinExpiresAt` in the past is
+refused with `invalid_pin`.
+
+An edit cannot remove the owner of a delegated item (`owner_required`).
 
 Refusals include `nothing_to_edit`, `invalid_edit`, `invalid_title`,
 `invalid_owner`, `invalid_due`, `invalid_due_authority`, `invalid_status`,
 `invalid_importance`, `invalid_snooze`, `invalid_priority`, `invalid_pin`,
-`task_closed`, `task_missing` and `service_too_old`.
+`invalid_chased`, `owner_required`, `task_closed`, `task_missing` and
+`service_too_old`.
 
-There is no command that deletes an item. Use the `dropped` outcome. For 30
-days after an item is dropped, brief ingest does not create the same item
-again and does not reopen it.
+There is no command that deletes an item. Use the `dropped` outcome. For 14
+days after the drop, ingest does not create the same item again and does not
+reopen it. `ingest` gives the number of such items in `tombstoned`. The 14
+days start at the drop: a later title, link or priority change on the dropped
+item keeps its `updatedAt` and does not extend them.
 
 ## Item fields added for reminders
 
@@ -129,30 +138,56 @@ unreadable, as before.
 
 `harnessy jarvis tasks sync` prints
 `{ "ok": true, "revision", "replayed", "remaining", "pulled", "rejected" }`.
+It adds `heldBack` and `rejectedQuarantined` in the cases below.
+
+Install order: install a new release on the Mac first, then deploy the task
+service. The new Mac release works with the old service for every earlier
+operation. An old Mac release cannot install the items that the new service
+sends, so its commands fail after the write has arrived on the service.
 
 - **Timeout.** A request to the hosted store has 10 seconds. A slower answer
   counts as "not reachable": the change is applied to the cache and queued.
 - **Old service.** Before the client sends an edit, it reads `GET /v1/health`.
   The answer is `{ "ok": true, "api": 2, "build": "...", "capabilities": ["edit", "promote"] }`
   (plus `"priority-batch"` when that route is on). If the service does not list
-  the capability, the command fails with `service_too_old` and a `message`
-  that names the capability. The queue and the cache do not change. Deploy a
-  newer task service, then run the sync again.
-- **Rejected changes.** If the hosted store refuses one queued change for a
-  reason that a retry cannot solve (for example `task_missing` or
-  `task_closed`), the sync moves that change to `tasks-sync-rejected.json`
+  the capability, a new `edit` fails with `service_too_old` and a `message`
+  that names the capability. Nothing is written. An edit that is already in
+  the queue does not block other work: a sync sends the changes before it,
+  keeps the edit and every change after it in the queue (the order is kept),
+  and reports `"heldBack": { "count": N, "missing": ["edit"] }`. A new change
+  of another kind is then applied to the cache and queued behind them, and
+  its output also has `heldBack`. Deploy a newer task service, then run the
+  sync again.
+- **Rejected changes.** If the hosted store refuses one queued change with a
+  code that means "this change can never succeed" (a validation code such as
+  `invalid_title`, or `task_missing`, `task_closed`, `owner_required`,
+  `duplicate_id`), the sync moves that change to `tasks-sync-rejected.json`
   next to `tasks.json` and continues with the other changes. Each entry has
   the change, the error `code`, a `message` and the time (`at`). The file has
-  mode `0600`. The sync result gives the number in `rejected`. A network
-  failure, a 401, a busy store or a server error does not move a change; the
-  queue stays and the next sync tries again.
+  mode `0600`. Every other failure keeps the queue for the next sync: a
+  network failure, a proxy error page, a 401, a busy or full store, a server
+  error and a code that this version does not know.
+  - Each write command and `sync` give the number in `rejected`.
+  - `tasks list` and `followup list` always add `rejectedWarning` and print
+    one line to stderr while the file has entries. The `showSyncFailure`
+    setting does not turn this off.
+  - `harnessy jarvis tasks rejected list` prints each entry: `op`, a short
+    `description`, `code`, `message` and `at`.
+  - `harnessy jarvis tasks rejected clear --confirm` moves the file to
+    `tasks-sync-rejected.<UTC time>.json`. It deletes nothing.
+  - If a change in the file later succeeds, the sync removes its entry.
+  - If the file is damaged, the sync moves it to
+    `tasks-sync-rejected.damaged-<UTC time>.json`, starts a new file and
+    gives the path in `rejectedQuarantined`.
 - **Safety copies.** A sync replaces the cache with the hosted copy. If the
-  cache has changes that were never queued, the sync first copies the cache to
+  cache has changes that were never queued, also when the queue holds other
+  changes, the sync first copies the cache to
   `tasks.json.pre-sync-<UTC time>` (mode `0600`), for example
   `tasks.json.pre-sync-20261201T101502123Z`. The five newest copies are kept.
   If the copy cannot be written, the sync stops with `pre_sync_copy_failed`
   and does not replace the cache. The file `tasks.json.last-install.json`
-  records what the last sync wrote; do not edit it.
+  records the cache as the last sync or the last queued change left it; do
+  not edit it. A sync of queued changes only makes no copy.
 
 ## Follow-ups
 
