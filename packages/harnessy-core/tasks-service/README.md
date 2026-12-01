@@ -56,7 +56,7 @@ Default URL: `https://tasks.187-77-170-118.sslip.io`
 `GET /health` and `GET /v1/health` need no token. The answer is:
 
 ```json
-{ "ok": true, "api": 2, "build": "dev", "capabilities": ["edit", "promote"] }
+{ "ok": true, "api": 2, "build": "dev", "capabilities": ["edit", "promote"], "reminders": { "enabled": false } }
 ```
 
 - `api` is the API generation. Generation 2 added `build` and `capabilities`.
@@ -64,12 +64,45 @@ Default URL: `https://tasks.187-77-170-118.sslip.io`
   commit of the image, for example in the compose file. The default is `dev`.
 - `capabilities` always has `edit` and `promote`. It also has `priority-batch`
   when `TASKS_ENABLE_PRIORITY_BATCH=1`.
+  It has `reminders` when the reminder timer is on.
+- `reminders.enabled` is true when the reminder timer is on. The answer never
+  shows the ntfy URL or the topic.
 
 The Mac reads this route before it sends an edit or a promote. If the service
 does not list the capability, a new edit fails with `service_too_old` and
 nothing is written. A queued edit, and each change that was queued after it,
 stays in the queue; the sync sends the earlier changes and reports the rest
 as `heldBack`.
+
+## Phone reminders (off by default)
+
+The service can send the task digest to a phone through an ntfy service, at
+three Lagos times each day. A timer wakes each minute. Each slot is sent once;
+the keys are in `reminders-state.json` in the data directory. The rules are in
+"Reminders" in `docs/tasks-local-store.md`.
+
+The timer is on only when all these variables are set and valid. The compose
+file leaves them unset.
+
+| Variable                | Value                                                                 |
+| ----------------------- | --------------------------------------------------------------------- |
+| `TASKS_REMINDER_SLOTS`  | Three increasing Lagos times, for example `08:00,13:00,18:30`         |
+| `TASKS_NTFY_URL`        | The base URL of the ntfy service (`https`, or `http` to the same machine only) |
+| `TASKS_NTFY_TOPIC`      | The topic name: 1 to 64 letters, digits, `-` or `_`                   |
+| `TASKS_NTFY_TOKEN_FILE` | The path, in the container, of a file with the ntfy access token      |
+| `TASKS_OWNER_NAMES`     | The names that mean "me" in an owner field, with commas between them  |
+| `TASKS_PORTAL_URL`      | Optional. A portal URL that a phone can open                          |
+
+- Put the ntfy token in a file with mode 0600 on the host, and mount it read
+  only, as the bearer token of the service is mounted. Do not put the token in
+  an environment variable or in this repository.
+- `TASKS_NTFY_URL` must be the `https` address of ntfy. An `http` address on
+  the Docker network is refused, so that the token never travels in clear text.
+- Without `TASKS_OWNER_NAMES` the service sends nothing.
+- At start the service logs `tasks-service reminders: on` or
+  `tasks-service reminders: off (<reason>)`. A log line has no task text, no
+  URL, no topic and no token.
+- The push text contains task titles. It goes only to the one ntfy topic.
 
 ## Deploy order: the Mac first, then the service
 

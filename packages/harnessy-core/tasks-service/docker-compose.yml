@@ -15,9 +15,20 @@ services:
       PORT: "8787"
       TASKS_FILE: /data/tasks.json
       TASKS_TOKEN_FILE: /run/secrets/tasks-token
+      # Phone reminders are off by default. To turn them on, set all five
+      # variables below and mount the ntfy token file. See "Phone reminders"
+      # in README.md. TASKS_PORTAL_URL is optional.
+      # TASKS_REMINDER_SLOTS: "08:00,13:00,18:30"
+      # TASKS_NTFY_URL: https://ntfy.example.com
+      # TASKS_NTFY_TOPIC: <random topic name>
+      # TASKS_NTFY_TOKEN_FILE: /run/secrets/ntfy-token
+      # TASKS_OWNER_NAMES: "<your names, with commas>"
+      # TASKS_PORTAL_URL: https://portal.example.com/#/tasks
     volumes:
       - ./data:/data
       - ./tasks.token:/run/secrets/tasks-token:ro
+      # The ntfy access token, mode 0600 on the host. It is not committed.
+      # - ./ntfy.token:/run/secrets/ntfy-token:ro
     networks:
       - coolify
     labels:

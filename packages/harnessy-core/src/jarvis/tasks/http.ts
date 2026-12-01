@@ -37,6 +37,8 @@ export interface TasksHttpOptions {
 	readonly enablePriorityBatch?: boolean;
 	/** A short build label for `GET /health`, for example a commit hash. Defaults to `dev`. */
 	readonly build?: string;
+	/** True when the reminder timer of the service is on. `GET /health` reports only this boolean. */
+	readonly remindersEnabled?: boolean;
 	readonly token: string;
 	readonly host?: string;
 	readonly port?: number;
@@ -180,10 +182,11 @@ const followupInput = (value: unknown): FollowupInput & { id?: string; index?: n
 const snapshot = (state: TasksState): TasksStore => state.read();
 
 /** What the service can do, for the sync client's check before it sends a newer mutation. */
-export const tasksServiceCapabilities = (enablePriorityBatch: boolean): string[] => [
+export const tasksServiceCapabilities = (enablePriorityBatch: boolean, remindersEnabled = false): string[] => [
 	"edit",
 	"promote",
 	...(enablePriorityBatch ? ["priority-batch"] : []),
+	...(remindersEnabled ? ["reminders"] : []),
 ];
 
 const handle = async (
@@ -191,6 +194,7 @@ const handle = async (
 	token: string,
 	enablePriorityBatch: boolean,
 	build: string,
+	remindersEnabled: boolean,
 	req: IncomingMessage,
 	res: ServerResponse,
 ): Promise<void> => {
@@ -202,7 +206,9 @@ const handle = async (
 			ok: true,
 			api: TASKS_SERVICE_API,
 			build,
-			capabilities: tasksServiceCapabilities(enablePriorityBatch),
+			capabilities: tasksServiceCapabilities(enablePriorityBatch, remindersEnabled),
+			// Only the boolean: the topic and the ntfy URL are never shown here.
+			reminders: { enabled: remindersEnabled },
 		});
 		return;
 	}
@@ -410,8 +416,10 @@ export const startTasksHttpServer = (options: TasksHttpOptions): Promise<TasksHt
 		const state = new TasksState(options.file);
 		const label = options.build?.trim() ?? "";
 		const build = /^[\w.+-]{1,64}$/u.test(label) ? label : "dev";
+		const reminders = options.remindersEnabled === true;
 		const server: Server = createServer((req, res) => {
-			void handle(state, token, options.enablePriorityBatch === true, build, req, res).catch((error: unknown) => {
+			const handled = handle(state, token, options.enablePriorityBatch === true, build, reminders, req, res);
+			void handled.catch((error: unknown) => {
 				const code = error instanceof TaskRefused ? error.code : "failed";
 				const revision = code === "stale_revision" ? state.read().revision : undefined;
 				send(
