@@ -10,7 +10,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 
 import * as Result from "effect/Result";
 import { extractBriefTasks } from "../../read-model/followups.ts";
-import { candidatesFromExtracted } from "./ingest.ts";
+import { candidatesFromExtracted, parsePromote, promoteTask } from "./ingest.ts";
 import { applyMeetingFollowupBatch, parseMeetingFollowupBatch } from "./meeting-followups.ts";
 import { commitPriorityBatch } from "./priority-apply.ts";
 import {
@@ -18,7 +18,9 @@ import {
 	type FollowupView,
 	followupsForView,
 	lagosCalendarDate,
+	parseTaskEdit,
 	type ResolveEntry,
+	type TaskDueAuthority,
 	type TaskOutcome,
 	TaskRefused,
 	TasksState,
@@ -26,10 +28,14 @@ import {
 } from "./store.ts";
 
 export const TASKS_SERVICE_PORT = 8787;
+/** The API generation that `GET /health` reports. Generation 2 adds `build` and `capabilities`. */
+export const TASKS_SERVICE_API = 2;
 
 export interface TasksHttpOptions {
 	readonly file: string;
 	readonly enablePriorityBatch?: boolean;
+	/** A short build label for `GET /health`, for example a commit hash. Defaults to `dev`. */
+	readonly build?: string;
 	readonly token: string;
 	readonly host?: string;
 	readonly port?: number;
@@ -145,11 +151,15 @@ const textField = (row: Record<string, unknown>, key: string): string | null | u
 const followupInput = (value: unknown): FollowupInput & { id?: string; index?: number } => {
 	if (!isRecord(value) || typeof value.title !== "string") throw new TaskRefused("invalid_title");
 	if (value.priority !== undefined && !Number.isInteger(value.priority)) throw new TaskRefused("invalid_priority");
+	const authority = value.dueAuthority;
+	if (authority !== undefined && authority !== null && authority !== "human" && authority !== "candidate")
+		throw new TaskRefused("invalid_due_authority");
 	return {
 		title: value.title,
 		owner: textField(value, "owner") ?? null,
 		waitingOn: textField(value, "waitingOn") ?? null,
 		due: textField(value, "due") ?? null,
+		...(authority === undefined || authority === null ? {} : { dueAuthority: authority as TaskDueAuthority }),
 		link: textField(value, "link") ?? null,
 		project: textField(value, "project") ?? null,
 		...(value.priority === undefined ? {} : { priority: value.priority as number }),
@@ -160,10 +170,18 @@ const followupInput = (value: unknown): FollowupInput & { id?: string; index?: n
 
 const snapshot = (state: TasksState): TasksStore => state.read();
 
+/** What the service can do, for the sync client's check before it sends a newer mutation. */
+export const tasksServiceCapabilities = (enablePriorityBatch: boolean): string[] => [
+	"edit",
+	"promote",
+	...(enablePriorityBatch ? ["priority-batch"] : []),
+];
+
 const handle = async (
 	state: TasksState,
 	token: string,
 	enablePriorityBatch: boolean,
+	build: string,
 	req: IncomingMessage,
 	res: ServerResponse,
 ): Promise<void> => {
@@ -171,7 +189,12 @@ const handle = async (
 	const url = new URL(req.url ?? "/", `http://${host}`);
 	const method = req.method ?? "GET";
 	if (method === "GET" && (url.pathname === "/health" || url.pathname === "/v1/health")) {
-		send(res, 200, { ok: true });
+		send(res, 200, {
+			ok: true,
+			api: TASKS_SERVICE_API,
+			build,
+			capabilities: tasksServiceCapabilities(enablePriorityBatch),
+		});
 		return;
 	}
 	if (!authorised(req, token)) {
@@ -233,6 +256,28 @@ const handle = async (
 		});
 		const store = snapshot(state);
 		send(res, 200, { ok: true, revision: store.revision, item }, store.revision);
+		return;
+	}
+	if (method === "POST" && url.pathname === "/v1/tasks/edit") {
+		const body = await readBody(req);
+		const expected = requireRevision(req, body);
+		if (!isRecord(body) || typeof body.id !== "string" || !isRecord(body.set)) throw new TaskRefused("invalid_body");
+		const item = state.edit(body.id, parseTaskEdit(body.set), expected);
+		const store = snapshot(state);
+		send(res, 200, { ok: true, revision: store.revision, item }, store.revision);
+		return;
+	}
+	if (method === "POST" && url.pathname === "/v1/tasks/promote") {
+		const body = await readBody(req);
+		const expected = requireRevision(req, body);
+		const result = promoteTask(state, parsePromote(body), expected);
+		const store = snapshot(state);
+		send(
+			res,
+			200,
+			{ ok: true, revision: store.revision, item: result.item, created: result.created ? 1 : 0 },
+			store.revision,
+		);
 		return;
 	}
 	if (method === "POST" && url.pathname === "/v1/tasks/closeout") {
@@ -347,8 +392,10 @@ export const startTasksHttpServer = (options: TasksHttpOptions): Promise<TasksHt
 			return;
 		}
 		const state = new TasksState(options.file);
+		const label = options.build?.trim() ?? "";
+		const build = /^[\w.+-]{1,64}$/u.test(label) ? label : "dev";
 		const server: Server = createServer((req, res) => {
-			void handle(state, token, options.enablePriorityBatch === true, req, res).catch((error: unknown) => {
+			void handle(state, token, options.enablePriorityBatch === true, build, req, res).catch((error: unknown) => {
 				const code = error instanceof TaskRefused ? error.code : "failed";
 				const revision = code === "stale_revision" ? state.read().revision : undefined;
 				send(
