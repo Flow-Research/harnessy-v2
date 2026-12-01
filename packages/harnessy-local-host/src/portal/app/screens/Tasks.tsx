@@ -117,11 +117,25 @@ const SyncChip = ({
 	return (
 		<div className="task-sync">
 			<StatusDot tone={status.tone} label={status.label} />
+			{/* A write can wait for the task service for some seconds; say that it is in progress. */}
+			{busy ? (
+				<output>
+					<StatusDot tone="attention" label="Saving…" pulse />
+				</output>
+			) : null}
 			{sync.rejected > 0 ? (
 				<>
 					<StatusDot tone="danger" label={`${sync.rejected} rejected`} />
 					<span className="fine-print">
 						To see them, run <code>harnessy jarvis tasks rejected list</code>
+					</span>
+				</>
+			) : null}
+			{sync.safetyCopies !== null ? (
+				<>
+					<StatusDot tone="attention" label="A local change was set aside" />
+					<span className="fine-print">
+						For details, run <code>harnessy jarvis tasks list</code>
 					</span>
 				</>
 			) : null}
@@ -265,7 +279,8 @@ const TaskEdit = ({
 	if (editable && owner.trim() !== (task.owner ?? "")) set.owner = owner.trim() === "" ? null : owner.trim();
 	if (editable && waitingOn.trim() !== (task.waitingOn ?? ""))
 		set.waitingOn = waitingOn.trim() === "" ? null : waitingOn.trim();
-	const setDue = (due: string | null) => onAct({ action: "edit", id: task.id, set: { due } });
+	// A due-date choice also saves what is typed in the fields above, so that text is not lost.
+	const setDue = (due: string | null) => onAct({ action: "edit", id: task.id, set: { ...set, due } });
 	const save = (event: FormEvent) => {
 		event.preventDefault();
 		if (Object.keys(set).length > 0) onAct({ action: "edit", id: task.id, set });
@@ -404,9 +419,10 @@ const TaskDetail = ({
 			<p className="label">Copy the task</p>
 			<CommandChip command={task.title} />
 			{client !== undefined && task.inStore ? (
-				// A saved change remounts the form, so its fields show what the store holds.
+				// A saved title, owner or waiting-on text remounts the form, so its fields show what the store holds.
+				// A new due date does not: text that is typed and not saved stays in the fields.
 				<TaskEdit
-					key={`${task.title}\n${task.owner ?? ""}\n${task.waitingOn ?? ""}\n${task.due ?? ""}`}
+					key={`${task.title}\n${task.owner ?? ""}\n${task.waitingOn ?? ""}`}
 					task={task}
 					onAct={onAct}
 					busy={busy}
@@ -666,9 +682,19 @@ const TaskCard = ({
 	</li>
 );
 
-const AddForm = ({ onAdd, busy }: { onAdd: (body: Record<string, unknown>) => void; busy: boolean }) => {
+const AddForm = ({
+	onAdd,
+	busy,
+}: {
+	/** Resolves to true when the add is confirmed. */
+	onAdd: (body: Record<string, unknown>) => Promise<boolean>;
+	busy: boolean;
+}) => {
 	const [openForm, setOpen] = useState(false);
 	const [title, setTitle] = useState("");
+	// The id of this entry, made at its first submission. A submission that is sent again after a
+	// failure has the same id, so the store keeps one item. A new title is a new entry.
+	const [entryId, setEntryId] = useState<string | undefined>(undefined);
 	const [owner, setOwner] = useState("");
 	const [due, setDue] = useState("");
 	const [priority, setPriority] = useState("0");
@@ -695,17 +721,24 @@ const AddForm = ({ onAdd, busy }: { onAdd: (body: Record<string, unknown>) => vo
 				body.index = value;
 			}
 		}
-		onAdd(body);
-		// Start the next add clean, so an owner, due date or position is never reused unseen.
-		setTitle("");
-		setOwner("");
-		setDue("");
-		setPriority("0");
-		setIndex("");
-		setFollowup(false);
-		setWaitingOn("");
-		setLink("");
-		setOpen(false);
+		const id = entryId ?? globalThis.crypto.randomUUID();
+		setEntryId(id);
+		body.id = id;
+		void onAdd(body).then((saved) => {
+			// A failed add keeps the entry and its id, so the same item can be sent again.
+			if (!saved) return;
+			// Start the next add clean, so an owner, due date or position is never reused unseen.
+			setTitle("");
+			setEntryId(undefined);
+			setOwner("");
+			setDue("");
+			setPriority("0");
+			setIndex("");
+			setFollowup(false);
+			setWaitingOn("");
+			setLink("");
+			setOpen(false);
+		});
 	};
 	if (!openForm)
 		return (
@@ -720,7 +753,10 @@ const AddForm = ({ onAdd, busy }: { onAdd: (body: Record<string, unknown>) => vo
 				<input
 					className="input"
 					value={title}
-					onChange={(event) => setTitle(event.target.value)}
+					onChange={(event) => {
+						setTitle(event.target.value);
+						setEntryId(undefined);
+					}}
 					required
 					maxLength={300}
 				/>
@@ -804,17 +840,19 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 	const tile = tasks.data?.tiles.tasks;
 	const all = tile?.state === "ok" ? (tile.data?.tasks ?? []) : [];
 	/** Send each change in order, stopping at the first refusal; refresh after any success. */
-	const actAll = (bodies: ReadonlyArray<Record<string, unknown>>) => {
-		if (client === undefined) return;
+	const actAll = (bodies: ReadonlyArray<Record<string, unknown>>): Promise<boolean> => {
+		if (client === undefined) return Promise.resolve(false);
 		setBusy(true);
 		setError(undefined);
 		const run = async () => {
 			let changed = false;
+			let saved = true;
 			for (const body of bodies) {
 				const result = await client.taskAction(body);
 				if (result.kind !== "ok") {
 					// A refused write can still have stored a derived row or changed the queue.
 					changed = true;
+					saved = false;
 					if (result.kind === "error") setError(result.message);
 					break;
 				}
@@ -826,8 +864,9 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 			}
 			setBusy(false);
 			if (changed) tasks.refresh();
+			return saved;
 		};
-		void run();
+		return run();
 	};
 	const act = (body: Record<string, unknown>) => actAll([body]);
 	const move = (id: string, direction: -1 | 1) => {

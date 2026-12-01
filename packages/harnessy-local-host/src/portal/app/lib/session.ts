@@ -333,11 +333,15 @@ export class SessionClient {
 						invalid_sync_config: "The task sync settings are not valid. Nothing was changed.",
 						invalid_queue: "The file of queued changes cannot be read. Nothing was changed.",
 						invalid_rejected: "The file of refused changes cannot be read. Nothing was changed.",
-						pre_sync_copy_failed: "The safety copy of the local list could not be written. Nothing was changed.",
+						pre_sync_copy_failed:
+							"The safety copy of the local list could not be written. The change may already be saved. Refresh before you try again.",
+						invalid_id: "The entry has no valid id. Refresh and enter it again.",
 					};
 					return {
 						kind: "error",
-						message: messages[failure.error ?? ""] ?? "Could not update the task. Your entry is kept; try again.",
+						message:
+							messages[failure.error ?? ""] ??
+							"Could not update the task. The change may already be saved. Refresh before you try again.",
 					};
 				}
 				if (path === "/v1/links/action") {

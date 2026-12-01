@@ -78,6 +78,7 @@ const SYNCED: TaskSync = {
 	pending: 0,
 	rejected: 0,
 	heldBack: null,
+	safetyCopies: null,
 	lastError: null,
 	revision: 4,
 };
@@ -432,4 +433,120 @@ it("lets a closed stored item change its title only", async () => {
 	await type(field("Title"), "Finished well");
 	await click(button("Save changes"));
 	await waitFor(() => expect(calls).toEqual([{ action: "edit", id: ID(1), set: { title: "Finished well" } }]));
+});
+
+it("saves what is typed together with a due-date choice, and keeps the fields when the save is refused", async () => {
+	let refuse = true;
+	const { client, calls } = portal([task({ id: ID(1), title: "Draft" })], SYNCED, (payload, state) => {
+		if (refuse) return { kind: "error", message: "The task service did not answer." };
+		state.tasks = state.tasks.map((entry) => ({ ...entry, ...(payload.set as Partial<Task>) }));
+		return undefined;
+	});
+	await render(client);
+	await waitFor(() => expect(container.textContent).toContain("Draft"));
+	await click(button("Draft"));
+	await type(field("Title"), "Draft, half typed");
+	await type(field("Waiting on"), "Ada");
+	const tomorrow = dueChoices(lagosToday())[1]!.day;
+	await click(button("Tomorrow"));
+	// The due date and the typed text go in one edit.
+	const expected = { action: "edit", id: ID(1), set: { title: "Draft, half typed", waitingOn: "Ada", due: tomorrow } };
+	await waitFor(() => expect(calls).toEqual([expected]));
+	await waitFor(() => expect(container.querySelector('.task-detail [role="alert"]')).not.toBeNull());
+	// A refused save keeps what was typed.
+	expect(field("Title").value).toBe("Draft, half typed");
+	expect(field("Waiting on").value).toBe("Ada");
+	refuse = false;
+	await click(button("Tomorrow"));
+	await waitFor(() => expect(calls).toEqual([expected, expected]));
+	await waitFor(() => expect(button("Draft, half typed")).toBeDefined());
+	expect(field("Title").value).toBe("Draft, half typed");
+	expect(field("Waiting on").value).toBe("Ada");
+	expect(button("Tomorrow").disabled).toBe(true);
+	// With nothing typed, a due-date choice sends the date only, and a typed date is kept in its field.
+	await type(field("Another date"), "2027-01-15");
+	await click(button("Today"));
+	await waitFor(() =>
+		expect(calls.at(-1)).toEqual({ action: "edit", id: ID(1), set: { due: dueChoices(lagosToday())[0]!.day } }),
+	);
+	await waitFor(() => expect(button("Today").disabled).toBe(true));
+	expect(field("Another date").value).toBe("2027-01-15");
+});
+
+it("keeps a failed add in the form and sends it again with the same id", async () => {
+	let refuse = true;
+	const { client, calls } = portal([task({ id: ID(1), title: "Here" })], SYNCED, (payload, state) => {
+		if (payload.action !== "add") return undefined;
+		if (refuse) return { kind: "error", message: "The change may already be saved. Refresh before you try again." };
+		state.tasks = [...state.tasks, task({ id: String(payload.id), title: String(payload.title) })];
+		return undefined;
+	});
+	await render(client);
+	await waitFor(() => expect(container.textContent).toContain("Here"));
+	await click(button("Add task"));
+	await type(field("Title"), "Buy milk");
+	const submit = () =>
+		act(async () => {
+			container.querySelector<HTMLFormElement>(".task-add")!.requestSubmit();
+		});
+	await submit();
+	await waitFor(() => expect(calls).toHaveLength(1));
+	await waitFor(() =>
+		expect(container.querySelector('.screen-header [role="alert"]')?.textContent).toContain("may already be saved"),
+	);
+	// The form is still open with the entry, and the second submission is the same item.
+	expect(field("Title").value).toBe("Buy milk");
+	await submit();
+	await waitFor(() => expect(calls).toHaveLength(2));
+	const id = calls[0]!.id as string;
+	expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
+	expect(calls[1]).toEqual(calls[0]);
+	// A new title is a new entry with a new id.
+	await type(field("Title"), "Buy bread");
+	refuse = false;
+	await submit();
+	await waitFor(() => expect(calls).toHaveLength(3));
+	expect(calls[2]).toMatchObject({ action: "add", title: "Buy bread" });
+	expect(calls[2]!.id).not.toBe(id);
+	// The confirmed add closes the form, and the next entry starts clean with another id.
+	await waitFor(() => expect(button("Add task")).toBeDefined());
+	await waitFor(() => expect(container.textContent).toContain("Buy bread"));
+	await click(button("Add task"));
+	expect(field("Title").value).toBe("");
+	await type(field("Title"), "Buy eggs");
+	await submit();
+	await waitFor(() => expect(calls).toHaveLength(4));
+	expect(new Set(calls.map((call) => call.id)).size).toBe(3);
+});
+
+it("says Saving while a write is in flight", async () => {
+	let finish: (result: ApiResult) => void = () => undefined;
+	const { client } = portal([task({ id: ID(1), title: "Slow one" })], SYNCED, () => ({
+		kind: "ok",
+		body: { mode: "remote" },
+	}));
+	(client as { taskAction: unknown }).taskAction = () =>
+		new Promise<ApiResult>((resolve) => {
+			finish = resolve;
+		});
+	await render(client);
+	await waitFor(() => expect(chip()).toContain("Synced"));
+	expect(chip()).not.toContain("Saving");
+	await click(container.querySelector<HTMLButtonElement>('button[aria-label="Mark Slow one done"]')!);
+	await waitFor(() => expect(container.querySelector(".task-sync output")?.textContent).toBe("Saving…"));
+	expect(button("Sync now").disabled).toBe(true);
+	await act(async () => finish({ kind: "ok", body: { mode: "remote" } }));
+	await waitFor(() => expect(chip()).not.toContain("Saving"));
+	expect(button("Sync now").disabled).toBe(false);
+});
+
+it("says that a local change was set aside while a recent safety copy exists", async () => {
+	const { client } = portal([task({ id: ID(1), title: "Here" })], {
+		...SYNCED,
+		safetyCopies: { count: 1, newest: "2026-11-26T08:00:00.000Z" },
+	});
+	await render(client);
+	await waitFor(() => expect(chip()).toContain("A local change was set aside"));
+	expect(container.querySelector(".task-sync code")?.textContent).toBe("harnessy jarvis tasks list");
+	expect(chip()).toContain("Synced");
 });
