@@ -1130,6 +1130,10 @@ export const jarvisMeetingFathomPollCommand = Command.make(
 							result.tasksSync.state === "synced" && result.tasksSync.heldBack !== undefined
 								? `, held back ${result.tasksSync.heldBack.count} (the task service lacks: ${result.tasksSync.heldBack.missing.join(", ")})`
 								: ""
+						}${
+							result.tasksSync.state === "synced" && result.tasksSync.safetyCopy !== undefined
+								? `, unsent local changes set aside in ${result.tasksSync.safetyCopy}`
+								: ""
 						}`,
 					);
 			}

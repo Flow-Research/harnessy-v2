@@ -49,6 +49,8 @@ import {
 	lastSuccessfulSync,
 	readQueue,
 	readRejected,
+	recentSafetyCopies,
+	rejectFirstQueued,
 	type TasksSyncConfig,
 } from "../jarvis/tasks/sync.ts";
 import { targetOption } from "./shared.ts";
@@ -179,10 +181,30 @@ const syncBeforeList = async (file: string, config: TasksSyncConfig | undefined)
 };
 
 /** What a write must not hide: refused queued changes, and changes that wait for a newer service. */
-const syncNotes = (applied: { readonly rejected: number; readonly heldBack?: unknown }) => ({
+const syncNotes = (applied: {
+	readonly rejected: number;
+	readonly heldBack?: unknown;
+	readonly rejectedQuarantined?: string;
+	readonly safetyCopy?: string;
+}) => ({
 	...(applied.rejected > 0 ? { rejected: applied.rejected } : {}),
 	...(applied.heldBack === undefined ? {} : { heldBack: applied.heldBack }),
+	...(applied.rejectedQuarantined === undefined ? {} : { rejectedQuarantined: applied.rejectedQuarantined }),
+	...(applied.safetyCopy === undefined ? {} : { safetyCopy: applied.safetyCopy }),
 });
+
+/**
+ * A safety copy holds a local change that was never sent to the service. A list
+ * says so for 7 days after the copy was made, whatever the `showSyncFailure` setting.
+ */
+const safetyCopyWarning = (file: string) => {
+	const copies = recentSafetyCopies(file);
+	const newest = copies[0];
+	if (newest === undefined) return {};
+	const message = `A local task change that was never sent to the task service was set aside before a sync replaced the local file. ${copies.length === 1 ? "The copy is" : `There are ${copies.length} copies; the newest is`}: ${newest}`;
+	console.warn(`Warning: ${message}`);
+	return { safetyCopyWarning: { count: copies.length, newest, message } };
+};
 
 /**
  * Changes that the task service refused are never silent: a list always says
@@ -224,7 +246,7 @@ export const jarvisTasksListCommand = Command.make(
 			const items = new TasksState(file)
 				.read()
 				.items.filter((item) => includeDone || (item.status !== "done" && item.status !== "dropped"));
-			return { items, ...warning, ...rejectedWarning(file) };
+			return { items, ...warning, ...rejectedWarning(file), ...safetyCopyWarning(file) };
 		}),
 );
 
@@ -808,7 +830,16 @@ export const jarvisFollowupListCommand = Command.make(
 			const overdue = items.filter(
 				(item) => item.status !== "done" && item.status !== "dropped" && item.due !== null && item.due < day,
 			).length;
-			return { view: chosen, today: day, count: items.length, overdue, items, ...warning, ...rejectedWarning(file) };
+			return {
+				view: chosen,
+				today: day,
+				count: items.length,
+				overdue,
+				items,
+				...warning,
+				...rejectedWarning(file),
+				...safetyCopyWarning(file),
+			};
 		}),
 );
 
@@ -895,9 +926,60 @@ export const jarvisTasksRejectedClearCommand = Command.make(
 
 export const jarvisTasksRejectedCommand = Command.make("rejected").pipe(
 	Command.withDescription(
-		"List the changes that the task service refused, or move the list aside after you have read it.",
+		"List the changes that the task service refused, or move the list aside after you have read it. An entry with task_closed for an item that is already closed can be a harmless repeat of a change that the service has.",
 	),
 	Command.withSubcommands([jarvisTasksRejectedListCommand, jarvisTasksRejectedClearCommand] as const),
+);
+
+export const jarvisTasksQueueListCommand = Command.make(
+	"list",
+	{ homeRoot: homeRootOption, stateDir: stateDirOption, tasksFile: tasksFileOption },
+	({ homeRoot, stateDir, tasksFile }) =>
+		runAsync(async () => {
+			const file = defaultQueuePath(resolveFile(homeRoot, stateDir, tasksFile));
+			// The queue file does not record when a change was queued, so `queuedAt` is null.
+			const items = readQueue(file).items.map((mutation, index) => ({
+				position: index + 1,
+				op: mutation.op,
+				description: describeMutation(mutation),
+				queuedAt: null,
+			}));
+			return { count: items.length, file, items };
+		}),
+);
+
+export const jarvisTasksQueueRejectFirstCommand = Command.make(
+	"reject-first",
+	{
+		homeRoot: homeRootOption,
+		stateDir: stateDirOption,
+		tasksFile: tasksFileOption,
+		confirm: Options.Boolean("confirm").pipe(
+			Options.withDefault(false),
+			Options.withDescription(
+				"Required. The first queued change moves to the rejected file with code moved_by_user. It is not deleted.",
+			),
+		),
+	},
+	({ homeRoot, stateDir, tasksFile, confirm }) =>
+		runAsync(async () => {
+			if (!confirm) throw new TaskRefused("confirm_required");
+			const moved = rejectFirstQueued(resolveFile(homeRoot, stateDir, tasksFile));
+			return {
+				moved: moved.moved,
+				remaining: moved.remaining,
+				...(moved.entry === undefined
+					? {}
+					: { op: moved.entry.mutation.op, description: describeMutation(moved.entry.mutation) }),
+			};
+		}),
+);
+
+export const jarvisTasksQueueCommand = Command.make("queue").pipe(
+	Command.withDescription(
+		"List the changes that wait for the task service, or move the first one to the rejected file when it blocks the queue.",
+	),
+	Command.withSubcommands([jarvisTasksQueueListCommand, jarvisTasksQueueRejectFirstCommand] as const),
 );
 
 export const jarvisTasksCommand = Command.make("tasks").pipe(
@@ -918,6 +1000,7 @@ export const jarvisTasksCommand = Command.make("tasks").pipe(
 		jarvisFollowupCommand,
 		jarvisTasksSyncCommand,
 		jarvisTasksRejectedCommand,
+		jarvisTasksQueueCommand,
 		taskPriorityCommand,
 	] as const),
 );

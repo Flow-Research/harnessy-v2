@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NodeServices } from "@effect/platform-node";
@@ -442,5 +442,88 @@ describe("harnessy jarvis tasks edit, snooze, chased, pin and unpin", () => {
 			matched: 1,
 			tombstoned: 1,
 		});
+	});
+
+	it("lists the queue and moves its first entry to the rejected file on reject-first --confirm", async () => {
+		const { file, id } = await seeded("queue");
+		const queuePath = defaultQueuePath(file);
+		expect(await printed(["queue", "list", "--tasks-file", file])).toEqual({
+			ok: true,
+			count: 0,
+			file: queuePath,
+			items: [],
+		});
+		const state = new TasksState(file);
+		enqueueMutation(queuePath, { op: "edit", id, set: { owner: "Ada" } }, state);
+		enqueueMutation(queuePath, { op: "add", fields: { title: "Second" } }, state);
+		expect(await printed(["queue", "list", "--tasks-file", file])).toEqual({
+			ok: true,
+			count: 2,
+			file: queuePath,
+			items: [
+				{ position: 1, op: "edit", description: `edit ${id}: owner`, queuedAt: null },
+				{ position: 2, op: "add", description: 'add task "Second"', queuedAt: null },
+			],
+		});
+		expect(await printed(["queue", "reject-first", "--tasks-file", file])).toEqual({
+			ok: false,
+			error: "confirm_required",
+		});
+		expect(readQueue(queuePath).items).toHaveLength(2);
+		expect(await printed(["queue", "reject-first", "--tasks-file", file, "--confirm"])).toEqual({
+			ok: true,
+			moved: 1,
+			remaining: 1,
+			op: "edit",
+			description: `edit ${id}: owner`,
+		});
+		expect(readQueue(queuePath).items.map((item) => item.op)).toEqual(["add"]);
+		const rejected = await printed(["rejected", "list", "--tasks-file", file]);
+		expect(rejected).toMatchObject({ count: 1, items: [{ op: "edit", code: "moved_by_user" }] });
+		await run(["queue", "reject-first", "--tasks-file", file, "--confirm"]);
+		expect(await printed(["queue", "reject-first", "--tasks-file", file, "--confirm"])).toEqual({
+			ok: true,
+			moved: 0,
+			remaining: 0,
+		});
+	});
+
+	it("names a safety copy in the sync and write outputs and warns in lists for 7 days", async () => {
+		const root = mkdtempSync(join(tmpdir(), "harnessy-tasks-cli-copy-"));
+		const remoteFile = join(root, "remote.json");
+		const file = join(root, "tasks.json");
+		const tokenFile = join(root, "token");
+		const token = "test-token-not-a-secret-for-unit-tests";
+		writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
+		const server = await startTasksHttpServer({ file: remoteFile, token, host: "127.0.0.1", port: 0 });
+		servers.push(server);
+		const online = ["--tasks-file", file, "--endpoint", server.url, "--token-file", tokenFile];
+		await run(["add", ...online, "--title", "Hosted"]);
+		expect((await printed(["list", ...online])).safetyCopyWarning).toBeUndefined();
+
+		new TasksState(file).add({ title: "Typed in the portal, never queued" });
+		const synced = await printed(["sync", ...online]);
+		expect(String(synced.safetyCopy)).toMatch(/tasks\.json\.pre-sync-\d{8}T\d{9}Z$/u);
+		new TasksState(file).add({ title: "Typed again" });
+		const added = await printed(["add", ...online, "--title", "Second"]);
+		expect(added).toMatchObject({ ok: true, mode: "remote" });
+		expect(String(added.safetyCopy)).toContain(".pre-sync-");
+
+		vi.stubEnv("HARNESSY_TASKS_SHOW_SYNC_FAILURE", "0");
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		try {
+			for (const args of [["list"], ["followup", "list"]]) {
+				const listed = await printed([...args, ...online]);
+				expect(listed.safetyCopyWarning).toMatchObject({ count: 2, newest: added.safetyCopy });
+				expect(String(warn.mock.calls.at(-1)?.[0])).toContain("never sent to the task service");
+				expect(String(warn.mock.calls.at(-1)?.[0])).toContain(String(added.safetyCopy));
+			}
+		} finally {
+			warn.mockRestore();
+		}
+		// A copy older than 7 days gives no warning.
+		for (const name of readdirSync(root).filter((entry) => entry.includes(".pre-sync-")))
+			renameSync(join(root, name), join(root, "tasks.json.pre-sync-20261101T000000000Z"));
+		expect((await printed(["list", ...online])).safetyCopyWarning).toBeUndefined();
 	});
 });
