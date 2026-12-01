@@ -267,7 +267,8 @@ export const jobDefinitions = (context: JobsContext): ReadonlyArray<JobDefinitio
 				"The time is in the time zone of this Mac.",
 			],
 			controls: [
-				copy("Run now", `harnessy jarvis tasks digest --slot ${slot} --send --channels desktop`),
+				// The same clock and the same key as the job: the time zone and the calendar day of this Mac.
+				copy("Run now", `harnessy jarvis tasks digest --slot ${slot} --send --scheduled --channels desktop`),
 				copy("Status", "harnessy jarvis tasks reminders status"),
 				reinstall("harnessy jarvis tasks schedule install --apply --cli-entry <path to dist/cli.js>"),
 			],

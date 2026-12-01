@@ -814,7 +814,7 @@ describe("jobs", () => {
 			expect.arrayContaining([expect.stringMatching(/^tasks-digest-/u)]),
 		);
 		expect(byId.get("tasks-digest-morning")?.controls.map((control) => control.target)).toEqual([
-			"harnessy jarvis tasks digest --slot morning --send --channels desktop",
+			"harnessy jarvis tasks digest --slot morning --send --scheduled --channels desktop",
 			"harnessy jarvis tasks reminders status",
 			"harnessy jarvis tasks schedule install --apply --cli-entry <path to dist/cli.js>",
 		]);
