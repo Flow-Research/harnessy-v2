@@ -1,8 +1,9 @@
 /**
  * Merge derived follow-ups with the local task store for the portal Tasks page.
  *
- * Today's brief items and store-native or still-open store items are `primary`.
- * Reminders, the first-week register and project status.md items are `other`.
+ * Today's brief items, store-native items and stored meeting follow-ups are
+ * `primary`. Reminders, the first-week register and project status.md items are
+ * `other`.
  */
 import type { TaskData, TaskListData } from "../../read-model/app-schemas.ts";
 import { type StoredTask, TASKS_MAX, type TasksStore, taskFingerprint } from "./store.ts";
@@ -20,11 +21,28 @@ const groupOfDerived = (task: TaskData): "primary" | "other" => (task.source.kin
 const groupOfStored = (item: StoredTask, _today: string | null): "primary" | "other" => {
 	if (item.source.kind === "native") return "primary";
 	if (item.source.kind === "brief") return "primary";
+	// A stored meeting follow-up is the owner's own list item, so it shows without Other sources.
+	if (item.source.kind === "meeting") return "primary";
 	return "other";
 };
 
+/** The store-only fields that the Tasks page shows or edits. */
+const storedFields = (item: StoredTask) => ({
+	createdAt: item.createdAt,
+	dueAuthority: item.dueAuthority,
+	snoozedUntil: item.snoozedUntil,
+	chasedAt: item.chasedAt,
+	chaseCount: item.chaseCount,
+	manualPriority: item.manualPriority,
+	pinExpiresAt: item.pinExpiresAt,
+	importance: item.importance,
+	editedAt: item.editedAt,
+	captureKind: item.captureKind,
+});
+
 const overlay = (derived: TaskData, stored: StoredTask, group: "primary" | "other"): TaskData => ({
 	...derived,
+	...storedFields(stored),
 	id: stored.id,
 	title: stored.title,
 	status: stored.status,
@@ -80,6 +98,7 @@ const fromStoreOnly = (
 		resolution: item.resolution,
 		fingerprint: item.fingerprint,
 		inStore: true,
+		...storedFields(item),
 		source: {
 			kind: item.source.kind,
 			path: item.source.path ?? "store",

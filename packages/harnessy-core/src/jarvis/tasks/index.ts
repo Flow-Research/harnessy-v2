@@ -107,6 +107,7 @@ export {
 	enqueueMutation,
 	fetchTransport,
 	homeTasksSyncConfig,
+	lastSuccessfulSync,
 	PRE_SYNC_COPIES_MAX,
 	type QueuedMutation,
 	type RejectedMutation,
