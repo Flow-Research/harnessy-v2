@@ -69,6 +69,10 @@ export class JarvisFathomConfig extends Schema.Class<JarvisFathomConfig>("Jarvis
 	nextSteps: Schema.optional(Schema.Boolean),
 	/** Names that mean the user in the owner of a meeting commitment, for example the full name that Fathom shows. */
 	ownerNames: Schema.optional(Schema.Array(Schema.String)),
+	/** The user's email addresses in Fathom, to check that the recorder of a meeting is the user. */
+	ownerEmails: Schema.optional(Schema.Array(Schema.String)),
+	/** Names that are always read as an owner in a Next Steps line. */
+	knownNames: Schema.optional(Schema.Array(Schema.String)),
 	accounts: Schema.Record(Schema.String, JarvisFathomAccountConfig),
 }) {}
 
@@ -224,6 +228,8 @@ export const JarvisLegacyConfig = Schema.Struct({
 			poll_accounts: Schema.optional(Schema.Array(Schema.String)),
 			next_steps: Schema.optional(LegacyBoolean),
 			owner_names: Schema.optional(Schema.Array(Schema.String)),
+			owner_emails: Schema.optional(Schema.Array(Schema.String)),
+			known_names: Schema.optional(Schema.Array(Schema.String)),
 			accounts: Schema.optional(Schema.Record(Schema.String, LegacyFathomAccountConfig)),
 		}),
 	),
@@ -357,6 +363,8 @@ export const resolveJarvisConfig = Effect.fn("JarvisConfig.resolve")((config: Ja
 				...(config.fathom?.poll_accounts === undefined ? {} : { pollAccounts: config.fathom.poll_accounts }),
 				...(config.fathom?.next_steps === undefined ? {} : { nextSteps: config.fathom.next_steps }),
 				...(config.fathom?.owner_names === undefined ? {} : { ownerNames: config.fathom.owner_names }),
+				...(config.fathom?.owner_emails === undefined ? {} : { ownerEmails: config.fathom.owner_emails }),
+				...(config.fathom?.known_names === undefined ? {} : { knownNames: config.fathom.known_names }),
 				accounts: Object.fromEntries(
 					Object.entries(config.fathom?.accounts ?? {}).map(([name, account]) => [
 						name,

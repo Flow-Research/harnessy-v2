@@ -5,9 +5,14 @@ import { join } from "node:path";
 import { Effect, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 import { JarvisLegacyConfig, resolveJarvisConfig } from "../src/jarvis/config-model.ts";
-import { runConfiguredFathomPoll } from "../src/jarvis/fathom/host.ts";
+import { RECORDER_ASSUMED_NOTICE, runConfiguredFathomPoll } from "../src/jarvis/fathom/host.ts";
 import { JarvisPaths } from "../src/jarvis/paths.ts";
-import { meetingPendingPath, readMeetingPending, renderMeetingNotePlan } from "../src/jarvis/tasks/capture.ts";
+import {
+	meetingPendingPath,
+	readMeetingPending,
+	readMeetingPendingList,
+	renderMeetingNotePlan,
+} from "../src/jarvis/tasks/capture.ts";
 import { startTasksHttpServer, type TasksHttpServer } from "../src/jarvis/tasks/http.ts";
 import { TasksState, taskDayAfter } from "../src/jarvis/tasks/store.ts";
 import { defaultQueuePath, fetchTransport, readQueue, type TasksTransport } from "../src/jarvis/tasks/sync.ts";
@@ -22,7 +27,12 @@ const fixture = (selection?: ReadonlyArray<string>, fathom: Record<string, unkno
 				fathom: {
 					...fathom,
 					...(selection === undefined ? {} : { poll_accounts: selection }),
-					accounts: { research: {}, excluded: {}, personal: {} },
+					accounts: {
+						research: {},
+						excluded: {},
+						personal: {},
+						...(fathom.accounts as object | undefined),
+					},
 				},
 			}),
 		),
@@ -206,6 +216,7 @@ describe("runConfiguredFathomPoll", () => {
 			/** False: the poll takes the names from the configuration. */
 			readonly passOwnerNames?: boolean;
 			readonly recordedBy?: string;
+			readonly recorderEmail?: string;
 		} = {},
 	) => {
 		const setup = fixture(["research"], options.fathom);
@@ -239,7 +250,12 @@ describe("runConfiguredFathomPoll", () => {
 									default_summary: { markdown_formatted: NEXT_STEPS },
 									...(options.recordedBy === undefined
 										? {}
-										: { recorded_by: { name: options.recordedBy, email: "recorder@example.com" } }),
+										: {
+												recorded_by: {
+													name: options.recordedBy,
+													email: options.recorderEmail ?? "recorder@example.com",
+												},
+											}),
 									...(options.actionItems === undefined ? {} : { action_items: options.actionItems }),
 								},
 							],
@@ -514,8 +530,8 @@ describe("runConfiguredFathomPoll", () => {
 		);
 		expect(new TasksState(remoteFile).read().items).toHaveLength(2);
 		expect(readQueue(defaultQueuePath(tasksFile)).items).toEqual([]);
-		expect(readMeetingPending(tasksFile)).toEqual([
-			{ path: first.importedNotes!.paths[0]!, fingerprint: first.importedNotes!.notes[0]!.fingerprint },
+		expect(readMeetingPending(tasksFile)).toMatchObject([
+			{ path: first.importedNotes!.paths[0]!, fingerprint: first.importedNotes!.notes[0]!.fingerprint, attempts: 0 },
 		]);
 		// A later pass against the old service has no new note. The note stays pending and nothing is held back.
 		const again = await poll(false, { syncConfig, transport: old });
@@ -551,5 +567,109 @@ describe("runConfiguredFathomPoll", () => {
 		const last = await poll(false, { syncConfig });
 		expect(last).toMatchObject({ pending: null, pendingNotes: 0, followups: { created: 0 } });
 		expect(new TasksState(tasksFile).read().items).toHaveLength(8);
+	});
+
+	it("takes the recorder as the user only when the email is the account's or a configured one", async () => {
+		const env = { USER: "office-mac" };
+		const base = { passOwnerNames: false, actionItems: ACTIONS, recordedBy: "Tunde Bello" } as const;
+		// No email is known: the recorder is taken as the user, and the receipt says that this is an assumption.
+		const assumed = pollSetup(base);
+		const first = await assumed.poll(false, { env });
+		expect(first).toMatchObject({ recorderAssumed: true, importedNotes: { recorderAssumed: 1 } });
+		expect(first.importedNotes!.notes[0]).toMatchObject({ recorder: "Tunde Bello", recorderCheck: "assumed" });
+		expect(RECORDER_ASSUMED_NOTICE).toContain("fathom.owner_names on a team plan");
+		expect(ownStatuses(assumed.tasksFile)).toEqual(["todo", "todo", "todo"]);
+		// The account email is configured and the recorder has it.
+		const own = pollSetup({
+			...base,
+			recorderEmail: "Tunde@Example.com",
+			fathom: { accounts: { research: { email: "tunde@example.com" } } },
+		});
+		const verified = await own.poll(false, { env });
+		expect(verified.recorderAssumed).toBe(false);
+		expect(verified.importedNotes!.notes[0]).toMatchObject({ recorder: "Tunde Bello", recorderCheck: "verified" });
+		expect(ownStatuses(own.tasksFile)).toEqual(["todo", "todo", "todo"]);
+		// A colleague recorded the meeting (a team plan lists it too). The colleague is not the user, and the
+		// colleague's name is not written to the note.
+		const team = pollSetup({
+			...base,
+			recordedBy: "Kemi Ade",
+			recorderEmail: "kemi@example.com",
+			fathom: { owner_emails: ["tunde@example.com"] },
+		});
+		const other = await team.poll(false, { env });
+		expect(other.recorderAssumed).toBe(false);
+		expect(other.importedNotes!.notes[0]).toMatchObject({ recorder: null, recorderCheck: "other" });
+		expect(readFileSync(other.importedNotes!.paths[0]!, "utf8")).not.toContain("Recorded By");
+		expect(new TasksState(team.tasksFile).read().items.find((item) => item.owner === "Kemi Ade")).toMatchObject({
+			status: "waiting",
+		});
+		expect(other.followups!.ownerNamesSources).toEqual(["login"]);
+		// `fathom.owner_emails` checks the recorder too, and `fathom.known_names` reaches the configuration.
+		const listed = pollSetup({
+			...base,
+			recorderEmail: "tb@example.com",
+			fathom: { owner_emails: ["TB@example.com"], known_names: ["May"] },
+		});
+		expect(listed.setup.config.fathom).toMatchObject({ ownerEmails: ["TB@example.com"], knownNames: ["May"] });
+		expect((await listed.poll(false, { env })).importedNotes!.notes[0]).toMatchObject({ recorderCheck: "verified" });
+	});
+
+	it("moves a pending note with no file to the stuck list, names it once, and then reads the service no more", async () => {
+		const { poll, tasksFile, setup } = pollSetup({ actionItems: ACTIONS });
+		const remoteFile = join(setup.paths.targetDir, "remote.json");
+		const tokenFile = join(setup.paths.targetDir, "token");
+		const token = "test-token-not-a-secret-for-unit-tests";
+		writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
+		const server = await startTasksHttpServer({ file: remoteFile, token, host: "127.0.0.1", port: 0 });
+		servers.push(server);
+		const syncConfig = { endpoint: server.url, tokenFile };
+		const health = { count: 0 };
+		const counting = (capabilities?: ReadonlyArray<string>): TasksTransport => ({
+			request: async (request) => {
+				if (request.path === "/v1/health") {
+					health.count += 1;
+					if (capabilities !== undefined) return { status: 200, body: { ok: true, capabilities } };
+				}
+				return fetchTransport.request(request);
+			},
+		});
+		const day = (date: string) => () => new Date(`${date}T09:00:00.000Z`);
+		const first = await poll(false, {
+			syncConfig,
+			transport: counting(["edit", "promote"]),
+			clock: day("2026-12-01"),
+		});
+		expect(first).toMatchObject({ serviceCapable: false, pendingNotes: 1, stuckNotes: 0 });
+		// The meetings folder was moved after the first pass, so the listed path has no file. The service is upgraded.
+		const moved = join(setup.paths.targetDir, "old-place", "note.md");
+		const list = JSON.parse(readFileSync(meetingPendingPath(tasksFile), "utf8"));
+		list.items[0].path = moved;
+		writeFileSync(meetingPendingPath(tasksFile), JSON.stringify(list));
+		health.count = 0;
+		const pass = (date: string) => poll(false, { syncConfig, transport: counting(), clock: day(date) });
+		expect(await pass("2026-12-01")).toMatchObject({
+			pendingNotes: 1,
+			stuckNotes: 0,
+			pending: { captured: 0, newlyStuck: [] },
+		});
+		expect(await pass("2026-12-02")).toMatchObject({ pendingNotes: 1, stuckNotes: 0, pending: { newlyStuck: [] } });
+		const third = await pass("2026-12-03");
+		expect(third).toMatchObject({
+			pendingNotes: 0,
+			stuckNotes: 1,
+			stuckDropped: 0,
+			pending: { captured: 0, remaining: 0, stuck: 1, newlyStuck: [moved] },
+		});
+		expect(health.count).toBe(3);
+		// Later passes: the stuck note starts no health read and is not named again. It stays in the file.
+		for (const date of ["2026-12-04", "2026-12-05"])
+			expect(await pass(date)).toMatchObject({ pending: null, pendingNotes: 0, stuckNotes: 1 });
+		expect(health.count).toBe(3);
+		expect(readMeetingPendingList(tasksFile).stuck).toMatchObject([
+			{ path: moved, attempts: 3, stuckAt: "2026-12-03T09:00:00.000Z" },
+		]);
+		// The action items of the first pass are still there.
+		expect(new TasksState(tasksFile).read().items).toHaveLength(2);
 	});
 });

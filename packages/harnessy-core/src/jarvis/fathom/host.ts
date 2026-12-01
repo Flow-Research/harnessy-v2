@@ -16,7 +16,7 @@ import {
 	type MeetingNotePlan,
 	type MeetingPendingResult,
 	planMeetingCapture,
-	readMeetingPending,
+	readMeetingPendingList,
 	resolveMeetingOwnerNames,
 	type TasksFlushResult,
 	type TasksTransport,
@@ -52,6 +52,8 @@ export interface ConfiguredFathomPollOptions {
 		readonly syncConfigFile?: string;
 		/** For tests: the environment that gives `HARNESSY_TASKS_OWNER_NAMES` and the login name. */
 		readonly env?: NodeJS.ProcessEnv;
+		/** For tests: the time of this pass, for the pending list. */
+		readonly clock?: () => Date;
 	};
 	/**
 	 * Fetch and extract, and write nothing: no inbox envelope, no checkpoint, no
@@ -74,14 +76,30 @@ export interface ConfiguredFathomPollReceipt {
 	readonly pending: MeetingPendingResult | null;
 	/** Notes in the pending list after this pass (before it, in a dry run). */
 	readonly pendingNotes: number;
+	/** Pending notes that cannot be captured (the file is gone or changed). They are kept in the list file. */
+	readonly stuckNotes: number;
+	/** Stuck entries that left the list file because of its limit, in total. */
+	readonly stuckDropped: number;
+	/**
+	 * True when a recorder was taken as the user with no email to check it:
+	 * neither the account email nor `fathom.owner_emails` is configured.
+	 */
+	readonly recorderAssumed: boolean;
 }
+
+/** The line that the poll prints one time when `recorderAssumed` is true. */
+export const RECORDER_ASSUMED_NOTICE =
+	"The recorder of a meeting is read as you, with no email to check it. Set the email of the Fathom account or fathom.owner_emails, and fathom.owner_names on a team plan.";
 
 /**
  * Read one note file that the Fathom import wrote, for follow-up capture.
  * Null when the file cannot be read, is larger than 2 MB or is not such a
  * note. `capture-note` and the pending list both read a note through this.
  */
-export const readFathomNoteForCapture = (file: string): MeetingFollowupNote | null => {
+export const readFathomNoteForCapture = (
+	file: string,
+	options: { readonly knownNames?: ReadonlyArray<string> } = {},
+): MeetingFollowupNote | null => {
 	// The same spelling of the path as the poll stores: resolved, with links not followed.
 	const path = resolve(file);
 	const content = Result.getOrUndefined(
@@ -90,7 +108,7 @@ export const readFathomNoteForCapture = (file: string): MeetingFollowupNote | nu
 			return readFileSync(path, "utf8");
 		}),
 	);
-	const parsed = content === undefined ? null : parseFathomNote(content);
+	const parsed = content === undefined ? null : parseFathomNote(content, options);
 	return parsed === null ? null : { path, ...parsed };
 };
 
@@ -154,12 +172,21 @@ export const runConfiguredFathomPoll = async (
 				accounts: result.accounts,
 				project: options.config.meetingPublication.project,
 				routing: meetingRouteRulesForInbox(options.inboxRoot, options.config.meetingPublication.project),
+				// The recorder of a meeting is the user only when the email is the account's or a configured one.
+				ownerEmails: (account) => [
+					options.config.fathom.accounts[account]?.email ?? "",
+					...(options.config.fathom.ownerEmails ?? []),
+				],
+				knownNames: options.config.fathom.knownNames,
 				...(dryRun ? { dryRun, extraEnvelopes: stores.flatMap((store) => store.plannedEnvelopes()) } : {}),
 			})
 		: null;
 	const store = options.followups;
 	const notes = store === undefined || importedNotes === null ? [] : importedNotes.notes;
-	const waiting = store === undefined ? [] : readMeetingPending(store.tasksFile);
+	const listed = store === undefined ? undefined : readMeetingPendingList(store.tasksFile);
+	// Stuck notes are not in `waiting`, so they start no health read.
+	const waiting = listed?.items ?? [];
+	const recorderAssumed = (importedNotes?.recorderAssumed ?? 0) > 0;
 	// One health read for the pass, and only when there is something to capture.
 	const serviceCapable =
 		store === undefined || !capture.nextSteps || (notes.length === 0 && waiting.length === 0)
@@ -179,17 +206,23 @@ export const runConfiguredFathomPoll = async (
 			serviceCapable,
 			pending: null,
 			pendingNotes: waiting.length,
+			stuckNotes: listed?.stuck.length ?? 0,
+			stuckDropped: listed?.stuckDropped ?? 0,
+			recorderAssumed,
 		};
 	// Notes that waited for the service come first, through the same reader as `capture-note`.
 	const pending =
 		store === undefined || !serviceCapable || !capture.nextSteps || waiting.length === 0
 			? null
-			: captureMeetingPending({ ...store, ...capture }, (entry) => readFathomNoteForCapture(entry.path));
+			: captureMeetingPending({ ...store, ...capture }, (entry) =>
+					readFathomNoteForCapture(entry.path, { knownNames: options.config.fathom.knownNames }),
+				);
 	const followups =
 		store === undefined || importedNotes === null
 			? null
 			: captureMeetingFollowups(notes, { ...store, ...capture, serviceCapable });
 	const tasksSync = store === undefined ? null : await flushTasksQueue(store);
+	const after = store === undefined ? undefined : readMeetingPendingList(store.tasksFile);
 	return {
 		accounts: result.accounts,
 		results: result.results,
@@ -198,6 +231,9 @@ export const runConfiguredFathomPoll = async (
 		tasksSync,
 		serviceCapable,
 		pending,
-		pendingNotes: store === undefined ? 0 : readMeetingPending(store.tasksFile).length,
+		pendingNotes: after?.items.length ?? 0,
+		stuckNotes: after?.stuck.length ?? 0,
+		stuckDropped: after?.stuckDropped ?? 0,
+		recorderAssumed,
 	};
 };

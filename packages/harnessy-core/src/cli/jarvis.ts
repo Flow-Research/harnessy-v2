@@ -32,7 +32,7 @@ import {
 import { JarvisConfigReader } from "../jarvis/config.ts";
 import { JarvisCredentialResolver } from "../jarvis/credentials.ts";
 import { JarvisDiagnostic } from "../jarvis/diagnostic.ts";
-import { meetingRouteRulesForInbox, runConfiguredFathomPoll } from "../jarvis/fathom/host.ts";
+import { meetingRouteRulesForInbox, RECORDER_ASSUMED_NOTICE, runConfiguredFathomPoll } from "../jarvis/fathom/host.ts";
 import { installFathomSchedule, planFathomSchedule } from "../jarvis/fathom/schedule.ts";
 import { inspectFathomStatus, listFathomInbox, planFathomImport } from "../jarvis/fathom/status.ts";
 import { resolveLifeOrchestratorSettings } from "../jarvis/life-orchestrator/config.ts";
@@ -52,8 +52,10 @@ import { JarvisPathResolver } from "../jarvis/paths.ts";
 import {
 	defaultTasksFile,
 	homeTasksSyncConfig,
+	type MeetingCaptureResult,
 	meetingOwnerNamesNotice,
 	renderMeetingNotePlan,
+	tasksSyncConfigPath,
 } from "../jarvis/tasks/index.ts";
 import { jarvisCalendarCommand } from "./calendar.ts";
 import { communityDraftCommand, communityReviewServeCommand } from "./community-draft.ts";
@@ -1050,14 +1052,21 @@ export const jarvisMeetingFathomImportPlanCommand = Command.make(
  * `~/.harnessy/portal/tasks.json`, queued for the VPS when sync is configured.
  * An unreadable sync configuration keeps follow-ups local rather than failing the poll.
  */
+/** "failed 2 (pending_full 1, tasks_full 1)": the reasons, with no note path and no title. */
+const failedText = (result: MeetingCaptureResult): string => {
+	if (result.failed === 0) return "";
+	const codes = new Map<string, number>();
+	for (const failure of result.failures) codes.set(failure.code, (codes.get(failure.code) ?? 0) + 1);
+	return `, failed ${result.failed} (${[...codes].map(([code, count]) => `${code} ${count}`).join(", ")})`;
+};
+
 const pollFollowupStore = () => {
 	const home = homedir();
 	const syncConfig = Result.try(() => homeTasksSyncConfig(home));
 	return {
 		tasksFile: process.env.HARNESSY_TASKS_FILE?.trim() || defaultTasksFile(home),
 		syncConfig: Result.isSuccess(syncConfig) ? syncConfig.success : undefined,
-		syncConfigFile:
-			process.env.HARNESSY_TASKS_SYNC_CONFIG?.trim() || join(home, ".config", "harnessy", "tasks-sync.json"),
+		syncConfigFile: tasksSyncConfigPath(home),
 	};
 };
 
@@ -1136,6 +1145,7 @@ export const jarvisMeetingFathomPollCommand = Command.make(
 				yield* Console.log(`notes: would import ${result.importedNotes?.imported ?? 0}`);
 				const notice = meetingOwnerNamesNotice((result.plan ?? []).map((note) => note.ownerNamesSource));
 				if (notice !== null) yield* Console.log(notice);
+				if (result.recorderAssumed) yield* Console.log(RECORDER_ASSUMED_NOTICE);
 				for (const note of result.plan ?? [])
 					for (const line of renderMeetingNotePlan(note)) yield* Console.log(line);
 				if (result.pendingNotes > 0)
@@ -1161,12 +1171,27 @@ export const jarvisMeetingFathomPollCommand = Command.make(
 				}
 				if (result.followups !== null)
 					yield* Console.log(
-						`follow-ups: created ${result.followups.created}, existing ${result.followups.existing}, queued ${result.followups.queued}${result.followups.failed === 0 ? "" : `, failed ${result.followups.failed}`}${result.followups.duplicates === 0 ? "" : `, same as an action item ${result.followups.duplicates}`}${result.followups.suggestions.length === 0 ? "" : `, marked complete in Fathom and still open ${result.followups.suggestions.length} (nothing was closed)`}`,
+						`follow-ups: created ${result.followups.created}, existing ${result.followups.existing}, queued ${result.followups.queued}${failedText(result.followups)}${result.followups.duplicates === 0 ? "" : `, same as an action item ${result.followups.duplicates}`}${result.followups.suggestions.length === 0 ? "" : `, marked complete in Fathom and still open ${result.followups.suggestions.length} (nothing was closed)`}`,
 					);
 				if (result.pending !== null)
 					yield* Console.log(
-						`pending notes: captured ${result.pending.captured} (follow-ups created ${result.pending.result.created}), still pending ${result.pending.remaining}`,
+						`pending notes: captured ${result.pending.captured} (follow-ups created ${result.pending.result.created}${failedText(result.pending.result)}), still pending ${result.pending.remaining}`,
 					);
+				// A stuck note is named one time, in the pass that moves it to the stuck list.
+				for (const path of result.pending?.newlyStuck ?? [])
+					yield* Console.log(
+						`pending note is stuck (its file is gone or holds another note; run capture-note --apply on the note to capture it): ${path}`,
+					);
+				if (result.stuckNotes > 0 || result.stuckDropped > 0)
+					yield* Console.log(
+						`stuck notes: ${result.stuckNotes} kept in the pending list file${result.stuckDropped === 0 ? "" : `, ${result.stuckDropped} older entries dropped from the file`}`,
+					);
+				for (const moved of [result.followups?.pendingDamaged, result.pending?.result.pendingDamaged])
+					if (moved !== undefined)
+						yield* Console.log(
+							`the pending list was damaged; it was moved to ${moved} and a new list was started`,
+						);
+				if (result.recorderAssumed) yield* Console.log(RECORDER_ASSUMED_NOTICE);
 				if (!result.serviceCapable)
 					yield* Console.log(
 						`Next Steps wait for the task service (it does not offer meeting-next-steps): ${result.pendingNotes} ${result.pendingNotes === 1 ? "note" : "notes"} pending, action items captured as before`,
