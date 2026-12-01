@@ -20,6 +20,8 @@ export interface OutgoingNotification {
 	readonly nextStep: string;
 	/** True for events that need the person to act; ntfy shows these with high priority. */
 	readonly needsYou: boolean;
+	/** Where a click on the notification goes. Present only after `allowedClickUrl` accepted it. */
+	readonly url?: string;
 }
 
 /** Wait before the single retry of a failed remote send. */
@@ -40,6 +42,27 @@ export const allowedPushUrl = (value: string): boolean => {
 	);
 };
 
+/** The longest click URL, in characters, after it is normalised. */
+export const CLICK_URL_MAX = 2048;
+
+/**
+ * The normalised form of a click target, or undefined when the value is
+ * refused. The rule is the rule for a push URL: `https:`, or `http:` only to
+ * this machine, and no user name or password. Every other scheme (`file:`,
+ * `javascript:`, an app scheme) is refused, because a click opens the target.
+ * The result is the parsed `href`, which is visible ASCII with no control
+ * character, so it is safe as one process argument and as one header value.
+ */
+export const allowedClickUrl = (value: string | undefined): string | undefined => {
+	if (value === undefined || !allowedPushUrl(value)) return undefined;
+	const href = new URL(value).href;
+	return href.length <= CLICK_URL_MAX && /^[!-~]+$/u.test(href) ? href : undefined;
+};
+
+/** True when a click target is on this machine. Such a target is useless on a phone. */
+export const isLoopbackUrl = (value: string): boolean =>
+	URL.canParse(value) && ["localhost", "127.0.0.1", "[::1]"].includes(new URL(value).hostname);
+
 /**
  * A token must be one visible ASCII word, so it cannot inject another header,
  * and long enough that the sanitiser redacts it wherever it appears.
@@ -54,6 +77,37 @@ export interface SendResult {
 }
 
 /**
+ * POST exactly once, bounded by `timeoutMs`. `retry` says that the failure is
+ * one a later attempt can pass: a network error, a timeout, HTTP 429 or a 5xx.
+ */
+export const postOnce = (
+	fetch: Fetch,
+	url: string,
+	headers: Readonly<Record<string, string>>,
+	body: string,
+	timeoutMs: number,
+): Promise<SendResult & { readonly retry: boolean }> =>
+	Promise.resolve()
+		.then(() =>
+			fetch(url, { method: "POST", headers, body, signal: AbortSignal.timeout(timeoutMs), redirect: "error" }),
+		)
+		.then(
+			(response) => ({
+				ok: response.status >= 200 && response.status < 300,
+				detail: `HTTP ${response.status}`,
+				retry: response.status === 429 || response.status >= 500,
+			}),
+			(error: unknown) => ({
+				ok: false,
+				detail:
+					error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")
+						? "timed out"
+						: "network error",
+				retry: true,
+			}),
+		);
+
+/**
  * POST once, and retry once after `RETRY_DELAY_MS` on a network error, a
  * timeout, HTTP 429 or a 5xx. Other statuses are final. Each attempt is
  * bounded by `timeoutMs`.
@@ -66,26 +120,7 @@ export const postWithRetry = async (
 	body: string,
 	timeoutMs: number,
 ): Promise<SendResult> => {
-	const attempt = (): Promise<SendResult & { readonly retry: boolean }> =>
-		Promise.resolve()
-			.then(() =>
-				fetch(url, { method: "POST", headers, body, signal: AbortSignal.timeout(timeoutMs), redirect: "error" }),
-			)
-			.then(
-				(response) => ({
-					ok: response.status >= 200 && response.status < 300,
-					detail: `HTTP ${response.status}`,
-					retry: response.status === 429 || response.status >= 500,
-				}),
-				(error: unknown) => ({
-					ok: false,
-					detail:
-						error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")
-							? "timed out"
-							: "network error",
-					retry: true,
-				}),
-			);
+	const attempt = () => postOnce(fetch, url, headers, body, timeoutMs);
 	const first = await attempt();
 	if (first.ok || !first.retry) return { ok: first.ok, detail: first.detail };
 	await sleep(RETRY_DELAY_MS);
@@ -96,7 +131,7 @@ export const postWithRetry = async (
 /**
  * ntfy publish: the message (with its next step) is the body; title,
  * priority and tags go in headers; the access token, when set, only in the
- * `Authorization` header.
+ * `Authorization` header. A click target goes in the `Click` header.
  */
 export const ntfyRequest = (
 	notification: OutgoingNotification,
@@ -107,13 +142,14 @@ export const ntfyRequest = (
 		Title: headerText(`Harnessy: ${notification.title}`),
 		Priority: notification.needsYou ? "high" : "default",
 		Tags: headerText(`harnessy,${notification.event}`),
+		...(notification.url === undefined ? {} : { Click: notification.url }),
 		...(token === undefined ? {} : { Authorization: `Bearer ${token}` }),
 	},
 	body:
 		notification.nextStep === "" ? notification.message : `${notification.message}\nNext: ${notification.nextStep}`,
 });
 
-/** Generic webhook: one JSON object with exactly these fields. */
+/** Generic webhook: one JSON object with exactly these fields, and `url` when the notification has a click target. */
 export const webhookRequest = (
 	notification: OutgoingNotification,
 	now: number,
@@ -124,6 +160,7 @@ export const webhookRequest = (
 		title: notification.title,
 		message: notification.message,
 		next_step: notification.nextStep,
+		...(notification.url === undefined ? {} : { url: notification.url }),
 		ts: new Date(now).toISOString(),
 	}),
 });

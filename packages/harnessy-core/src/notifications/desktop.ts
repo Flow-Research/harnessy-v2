@@ -114,7 +114,8 @@ export const flagSet = (value: string | undefined): boolean =>
 export interface DesktopBackend {
 	readonly name: "terminal-notifier" | "osascript" | "notify-send" | "powershell";
 	readonly file: string;
-	readonly args: (title: string, body: string, event: string) => ReadonlyArray<string>;
+	/** `url` is a click target that `allowedClickUrl` accepted. Only terminal-notifier can open one. */
+	readonly args: (title: string, body: string, event: string, url?: string) => ReadonlyArray<string>;
 	readonly env: (title: string, body: string) => Readonly<Record<string, string>>;
 }
 
@@ -169,13 +170,22 @@ export const desktopBackend = (environment: NotifyEnvironment): DesktopBackend |
 			return {
 				name: "terminal-notifier",
 				file: terminalNotifier,
-				args: (title, body, event) => ["-title", title, "-message", body, "-group", `harnessy-${event}`],
+				args: (title, body, event, url) => [
+					"-title",
+					title,
+					"-message",
+					body,
+					"-group",
+					`harnessy-${event}`,
+					...(url === undefined ? [] : ["-open", url]),
+				],
 				env: () => ({ PATH: "/usr/bin:/bin", ...pick(env, ["HOME"]) }),
 			};
 		if (environment.isExecutable("/usr/bin/osascript"))
 			return {
 				name: "osascript",
 				file: "/usr/bin/osascript",
+				// `display notification` has no click target, so a URL is ignored here.
 				args: (title, body) => [
 					"-e",
 					`display notification ${appleScriptString(body)} with title ${appleScriptString(title)}`,

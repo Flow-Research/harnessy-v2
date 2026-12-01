@@ -114,3 +114,55 @@ export const cleanText = (text: string, limit: number, options: SanitizeOptions 
 
 /** HTTP header values must be visible ASCII; anything else becomes `?`. */
 export const headerText = (text: string): string => text.replace(/[^\u0020-\u007e]/gu, "?");
+
+/**
+ * Bounds for a notification whose text comes from the task store: the title
+ * in UTF-16 code units, the body in lines and in bytes of UTF-8.
+ */
+export const TASK_CONTENT_LIMITS = { title: 80, bodyLines: 12, bodyBytes: 900 } as const;
+
+/**
+ * Clean a body that has more than one line, for text that the user wrote in
+ * the task store. Each line passes through `redact`, so every rule of
+ * `cleanText` still applies to it: secrets, URL credentials, token formats and
+ * long opaque strings become `<redacted>`, the home directory becomes `~`,
+ * other absolute paths become `<path>`, and control and direction-changing
+ * characters are removed. The differences from `cleanText` are these: a line
+ * break stays a line break, empty lines are dropped, and the bound is
+ * `maxLines` lines and `maxBytes` bytes of UTF-8. Whole lines are dropped from
+ * the end to keep the bound. Only a first line that is itself too long is cut.
+ */
+export const cleanLines = (text: string, maxLines: number, maxBytes: number, options: SanitizeOptions = {}): string => {
+	// Secrets first, on the whole text, so a secret that spans lines still matches.
+	const safe = withoutSecrets(text, [...(options.secrets ?? []), ...registered]);
+	const lines = safe
+		.split(/\r\n|[\n\r\p{Zl}\p{Zp}]/u)
+		.map((line) => redact(line, options).replace(/\s+/gu, " ").trim())
+		.filter((line) => line !== "")
+		.slice(0, maxLines);
+	// A notifier could read a leading dash as an option.
+	if (lines[0] !== undefined) lines[0] = lines[0].replace(/^-+\s*/u, "");
+	const kept: string[] = [];
+	let bytes = 0;
+	for (const line of lines) {
+		const size = Buffer.byteLength(line, "utf8") + (kept.length === 0 ? 0 : 1);
+		if (bytes + size > maxBytes) break;
+		kept.push(line);
+		bytes += size;
+	}
+	if (kept.length > 0 || lines[0] === undefined) return kept.join("\n");
+	let cut = "";
+	for (const char of Array.from(lines[0])) {
+		if (Buffer.byteLength(cut + char, "utf8") > maxBytes - 3) break;
+		cut += char;
+	}
+	return `${cut.trimEnd()}...`;
+};
+
+/**
+ * One HTTP header value that can carry any text. Visible ASCII is sent as it
+ * is. Other text is sent as an RFC 2047 encoded word (UTF-8, base64), which
+ * is visible ASCII and which ntfy decodes.
+ */
+export const encodedHeaderText = (text: string): string =>
+	/^[ -~]*$/u.test(text) ? text : `=?UTF-8?B?${Buffer.from(text, "utf8").toString("base64")}?=`;
