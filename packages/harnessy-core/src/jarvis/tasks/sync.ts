@@ -7,8 +7,19 @@
  * replays them with conflict retry on stale revisions.
  */
 
-import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+	chmodSync,
+	constants,
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -16,11 +27,13 @@ import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 
 import { extractBriefTasks } from "../../read-model/followups.ts";
-import { candidatesFromExtracted } from "./ingest.ts";
+import { candidatesFromExtracted, type PromoteRequest, parsePromote, promoteTask } from "./ingest.ts";
 import { applyMeetingFollowupBatch, type MeetingFollowupBatch } from "./meeting-followups.ts";
 import {
 	defaultTasksFile,
 	type FollowupInput,
+	parseTasksStore,
+	type TaskEdit,
 	type TaskOutcome,
 	TaskRefused,
 	TasksState,
@@ -30,6 +43,11 @@ import {
 export const DEFAULT_SYNC_CONFIG_PATH = join(homedir(), ".config", "harnessy", "tasks-sync.json");
 export const DEFAULT_SYNC_TOKEN_PATH = join(homedir(), ".config", "harnessy", "tasks-sync.token");
 export const DEFAULT_SYNC_QUEUE_NAME = "tasks-sync-queue.json";
+export const DEFAULT_SYNC_REJECTED_NAME = "tasks-sync-rejected.json";
+/** One request to the task service may take this long. A slower service counts as unreachable. */
+export const TASKS_REQUEST_TIMEOUT_MS = 10_000;
+/** How many `tasks.json.pre-sync-*` safety copies are kept. */
+export const PRE_SYNC_COPIES_MAX = 5;
 
 export interface TasksSyncConfig {
 	readonly endpoint: string;
@@ -77,7 +95,55 @@ export type QueuedMutation =
 			/** Follow-ups from one meeting note's action items. */
 			readonly op: "ingestMeeting";
 			readonly batch: MeetingFollowupBatch;
+	  }
+	| {
+			/** Change fields of one item. Needs the service capability `edit`. */
+			readonly op: "edit";
+			readonly id: string;
+			readonly set: TaskEdit;
+	  }
+	| {
+			/** Store one item derived from Markdown, with its source. Needs the service capability `promote`. */
+			readonly op: "promote";
+			readonly candidate: PromoteRequest["candidate"];
+			readonly source: PromoteRequest["source"];
 	  };
+
+/** A queued mutation that the service refused for good, kept for the user to read. */
+export interface RejectedMutation {
+	readonly mutation: QueuedMutation;
+	readonly code: string;
+	readonly message: string;
+	/** When the refusal was recorded (ISO time, UTC). */
+	readonly at: string;
+}
+
+export interface TasksSyncRejected {
+	readonly version: 1;
+	readonly items: readonly RejectedMutation[];
+}
+
+/** The service does not offer a capability that a mutation needs. Nothing was sent or written. */
+export class TaskServiceTooOld extends TaskRefused {
+	readonly missing: readonly string[];
+	constructor(missing: readonly string[]) {
+		super(
+			"service_too_old",
+			`The task service is too old for this change. It does not offer: ${missing.join(", ")}. Deploy a newer task service, then run the sync again.`,
+		);
+		this.name = "TaskServiceTooOld";
+		this.missing = missing;
+	}
+}
+
+/** A refusal from the service. `permanent` means that a retry of the same mutation cannot succeed. */
+class RemoteRefusal extends TaskRefused {
+	readonly permanent: boolean;
+	constructor(code: string, permanent: boolean) {
+		super(code);
+		this.permanent = permanent;
+	}
+}
 
 export interface TasksSyncQueue {
 	readonly version: 1;
@@ -94,6 +160,10 @@ export interface TasksRemoteResult {
 	readonly matched?: number;
 	readonly updated?: unknown;
 	readonly unchanged?: number;
+	/** From `GET /v1/health`. A service older than API 2 does not send it. */
+	readonly capabilities?: readonly string[];
+	/** The response body was not a JSON object, so it did not come from the task service code. */
+	readonly unparsed?: boolean;
 }
 
 export interface TasksTransport {
@@ -116,6 +186,12 @@ export const defaultQueuePath = (tasksFile: string): string => {
 	// Keep the historical queue name next to the default tasks.json.
 	if (name === "tasks.json") return join(dir, DEFAULT_SYNC_QUEUE_NAME);
 	return join(dir, `${name}.sync-queue.json`);
+};
+
+/** The file of refused mutations, next to the queue. */
+export const defaultRejectedPath = (tasksFile: string): string => {
+	const name = basename(tasksFile);
+	return join(dirname(tasksFile), name === "tasks.json" ? DEFAULT_SYNC_REJECTED_NAME : `${name}.sync-rejected.json`);
 };
 
 export const parseSyncConfig = (value: unknown): TasksSyncConfig => {
@@ -213,6 +289,21 @@ export const lastSuccessfulSync = (file: string): string | null => {
 	return Number.isFinite(time.getTime()) && time.toISOString() === value.success ? value.success : null;
 };
 
+/** The refused mutations, oldest first. An absent file is an empty list. */
+export const readRejected = (path: string): TasksSyncRejected => {
+	const raw = Result.try(() => readFileSync(path, "utf8"));
+	if (Result.isFailure(raw)) {
+		if (isEnoent(raw.failure)) return { version: 1, items: [] };
+		throw new TaskRefused("invalid_rejected");
+	}
+	const parsed = Result.try((): unknown => JSON.parse(raw.success));
+	if (Result.isFailure(parsed)) throw new TaskRefused("invalid_rejected");
+	const value = parsed.success;
+	if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.items))
+		throw new TaskRefused("invalid_rejected");
+	return { version: 1, items: value.items as RejectedMutation[] };
+};
+
 export const writeQueue = (path: string, queue: TasksSyncQueue): void => {
 	if (queue.items.length === 0) {
 		if (!existsSync(path)) return;
@@ -267,7 +358,54 @@ const applyQueuedMutation = (state: TasksState, mutation: QueuedMutation): void 
 		}
 		case "ingestMeeting":
 			applyMeetingFollowupBatch(state, mutation.batch);
+			return;
+		case "edit":
+			state.edit(mutation.id, mutation.set);
+			return;
+		case "promote":
+			promoteTask(state, parsePromote({ candidate: mutation.candidate, source: mutation.source }));
 	}
+};
+
+const sha256File = (file: string): string => createHash("sha256").update(readFileSync(file)).digest("hex");
+
+/** The sha256 of the cache file as the last sync wrote it, or undefined when that is not known. */
+const lastInstalledSha = (file: string): string | undefined => {
+	const value = Result.try((): unknown => JSON.parse(readFileSync(`${file}.last-install.json`, "utf8")));
+	return Result.isSuccess(value) && isRecord(value.success) && typeof value.success.sha256 === "string"
+		? value.success.sha256
+		: undefined;
+};
+
+/**
+ * Before a snapshot replaces the cache, keep a copy of a cache that holds
+ * changes the queue does not know about. Such changes exist when the cache is
+ * not the file that the last sync wrote and is not equal to the snapshot. If
+ * the copy cannot be written, the cache is not replaced.
+ */
+const copyUnqueuedChanges = (state: TasksState, snapshot: TasksStore): void => {
+	if (!existsSync(state.file)) return;
+	const current = state.read();
+	if (current.items.length === 0 || sha256File(state.file) === lastInstalledSha(state.file)) return;
+	const incoming = parseTasksStore(JSON.parse(JSON.stringify(snapshot)));
+	// An invalid snapshot is refused by the install, so the cache stays.
+	if (incoming === undefined || JSON.stringify(incoming) === JSON.stringify(current)) return;
+	const stamp = new Date().toISOString().replaceAll(/[-:.]/gu, "");
+	const prefix = `${state.file}.pre-sync-`;
+	const copy = (target: string) =>
+		Result.try(() => {
+			copyFileSync(state.file, target, constants.COPYFILE_EXCL);
+			chmodSync(target, 0o600);
+		});
+	// Two copies in the same millisecond get different names.
+	if (Result.isFailure(copy(`${prefix}${stamp}`)) && Result.isFailure(copy(`${prefix}${stamp}-${randomUUID()}`)))
+		throw new TaskRefused("pre_sync_copy_failed");
+	const name = basename(prefix);
+	const copies = readdirSync(dirname(state.file))
+		.filter((entry) => entry.startsWith(name))
+		.sort()
+		.reverse();
+	for (const old of copies.slice(PRE_SYNC_COPIES_MAX)) Result.try(() => unlinkSync(join(dirname(state.file), old)));
 };
 
 const commitReplay = (
@@ -276,16 +414,28 @@ const commitReplay = (
 	snapshot: TasksStore,
 	revisionBeforePull: number,
 	replayed: ReadonlyArray<QueuedMutation>,
+	rejected: ReadonlyArray<RejectedMutation> = [],
 ): void => {
 	state.runExclusive(() => {
-		const replayedKeys = new Set(replayed.map(mutationKey));
+		const replayedKeys = new Set([...replayed, ...rejected.map((entry) => entry.mutation)].map(mutationKey));
 		const pending = readQueue(queuePath).items;
 		const localRevision = state.read().revision;
 		// A concurrent online edit can commit locally while the older GET response is in flight.
 		if (!pending.length && localRevision !== revisionBeforePull && localRevision > snapshot.revision) return;
 		const remaining = pending.filter((item) => !replayedKeys.has(mutationKey(item)));
+		// Read the rejected file first: if it is damaged, stop before the cache or the queue changes.
+		const rejectedPath = defaultRejectedPath(state.file);
+		const known = rejected.length > 0 ? readRejected(rejectedPath).items : [];
+		const knownKeys = new Set(known.map((entry) => mutationKey(entry.mutation)));
+		const fresh = rejected.filter((entry) => !knownKeys.has(mutationKey(entry.mutation)));
+		// With an empty queue, a cache that differs from the last install holds changes that were never queued.
+		if (pending.length === 0) copyUnqueuedChanges(state, snapshot);
 		state.installSnapshot(snapshot);
+		// If this record cannot be written, the next sync makes a copy that it did not need. It loses nothing.
+		Result.try(() => atomicWrite(`${state.file}.last-install.json`, { sha256: sha256File(state.file) }));
 		for (const mutation of remaining) applyQueuedMutation(state, mutation);
+		// The refused mutations are recorded before they leave the queue.
+		if (fresh.length > 0) atomicWrite(rejectedPath, { version: 1, items: [...known, ...fresh] });
 		writeQueue(queuePath, { version: 1, items: remaining });
 		// Diagnostic metadata must never turn a committed sync into a failed mutation.
 		if (remaining.length === 0)
@@ -293,7 +443,12 @@ const commitReplay = (
 	});
 };
 
-export const fetchTransport: TasksTransport = {
+/**
+ * The HTTP transport. Each request is bounded by `timeoutMs`; a request that
+ * takes longer rejects with a `TimeoutError`, which callers treat like an
+ * unreachable network (not like a refusal from the service).
+ */
+export const createFetchTransport = (timeoutMs: number = TASKS_REQUEST_TIMEOUT_MS): TasksTransport => ({
 	request: async ({ method, path, body, revision, token, endpoint }) => {
 		const headers: Record<string, string> = {
 			authorization: `Bearer ${token}`,
@@ -301,15 +456,13 @@ export const fetchTransport: TasksTransport = {
 		};
 		if (body !== undefined) headers["content-type"] = "application/json";
 		if (revision !== undefined) headers["if-match"] = `"${revision}"`;
-		const init: RequestInit = { method, headers };
+		const init: RequestInit = { method, headers, signal: AbortSignal.timeout(timeoutMs) };
 		if (body !== undefined && method !== "GET" && method !== "HEAD") init.body = JSON.stringify(body);
 		const response = await fetch(`${endpoint}${path}`, init);
 		const text = await response.text();
-		let parsed: unknown = {};
-		if (text.trim() !== "") {
-			const parsedResult = Result.try((): unknown => JSON.parse(text));
-			parsed = Result.isSuccess(parsedResult) ? parsedResult.success : { ok: false, error: "invalid_body" };
-		}
+		const parsed = text.trim() === "" ? {} : Result.getOrUndefined(Result.try((): unknown => JSON.parse(text)));
+		// A proxy error page is not JSON. It must not look like a refusal from the service.
+		const unparsed = !isRecord(parsed);
 		const record = isRecord(parsed) ? parsed : { ok: false, error: "invalid_body" };
 		const created = Array.isArray(record.created) || typeof record.created === "number" ? record.created : undefined;
 		return {
@@ -324,9 +477,41 @@ export const fetchTransport: TasksTransport = {
 				matched: typeof record.matched === "number" ? record.matched : undefined,
 				updated: record.updated,
 				unchanged: typeof record.unchanged === "number" ? record.unchanged : undefined,
+				capabilities: Array.isArray(record.capabilities)
+					? record.capabilities.filter((entry): entry is string => typeof entry === "string")
+					: undefined,
+				...(unparsed ? { unparsed } : {}),
 			},
 		};
 	},
+});
+
+export const fetchTransport: TasksTransport = createFetchTransport();
+
+/** The service capability that a queued mutation needs. Older mutations need none. */
+const capabilityOf = (mutation: QueuedMutation): string | undefined =>
+	mutation.op === "edit" || mutation.op === "promote" ? mutation.op : undefined;
+
+/**
+ * Before a mutation that needs a capability is sent, read the health route once
+ * and refuse `service_too_old` when the service does not list the capability.
+ * A service older than API 2 lists none. Older mutations skip the check.
+ */
+const requireCapabilities = async (
+	transport: TasksTransport,
+	config: TasksSyncConfig,
+	token: string,
+	mutations: ReadonlyArray<QueuedMutation>,
+): Promise<void> => {
+	const needed = [...new Set(mutations.flatMap((mutation) => capabilityOf(mutation) ?? []))];
+	if (needed.length === 0) return;
+	const response = await transport.request({ method: "GET", path: "/v1/health", token, endpoint: config.endpoint });
+	// No health answer means that the service is not reachable through this endpoint now.
+	if (response.status !== 200 || !response.body.ok || response.body.unparsed === true)
+		throw new Error("tasks_health_unavailable");
+	const offered = new Set(response.body.capabilities ?? []);
+	const missing = needed.filter((capability) => !offered.has(capability));
+	if (missing.length > 0) throw new TaskServiceTooOld(missing);
 };
 
 const getStore = async (
@@ -385,8 +570,29 @@ const pathFor = (mutation: QueuedMutation): { method: string; path: string; body
 			};
 		case "ingestMeeting":
 			return { method: "POST", path: "/v1/followups/ingest", body: mutation.batch };
+		case "edit":
+			return { method: "POST", path: "/v1/tasks/edit", body: { id: mutation.id, set: mutation.set } };
+		case "promote":
+			return {
+				method: "POST",
+				path: "/v1/tasks/promote",
+				body: { candidate: mutation.candidate, source: mutation.source },
+			};
 	}
 };
+
+/**
+ * A refusal is permanent when the service itself answered with a client error
+ * that a retry cannot change. 401, a stale revision (409), a busy store (423),
+ * a server error and an answer that is not from the service are not permanent.
+ */
+const isPermanentRefusal = (response: { readonly status: number; readonly body: TasksRemoteResult }): boolean =>
+	response.status >= 400 &&
+	response.status < 500 &&
+	![401, 408, 409, 423, 429].includes(response.status) &&
+	response.body.unparsed !== true &&
+	response.body.error !== undefined &&
+	response.body.error !== "stale_revision";
 
 const replayOne = async (
 	transport: TasksTransport,
@@ -420,9 +626,51 @@ const replayOne = async (
 		if (retry.status === 401) throw new TaskRefused("unauthorized");
 		if (retry.body.ok && retry.body.revision !== undefined)
 			return { status: retry.status, revision: retry.body.revision, body: retry.body };
-		throw new TaskRefused(retry.body.error ?? "sync_conflict");
+		throw new RemoteRefusal(retry.body.error ?? "sync_conflict", isPermanentRefusal(retry));
 	}
-	throw new TaskRefused(response.body.error ?? "sync_failed");
+	throw new RemoteRefusal(response.body.error ?? "sync_failed", isPermanentRefusal(response));
+};
+
+/**
+ * Replay queued mutations in order. A mutation that the service refuses for
+ * good is set aside with its error and the replay continues. Any other failure
+ * (network, 401, a conflict that a retry did not solve, a server error) stops
+ * the replay and leaves the queue as it is.
+ */
+const replayQueue = async (
+	transport: TasksTransport,
+	config: TasksSyncConfig,
+	token: string,
+	mutations: ReadonlyArray<QueuedMutation>,
+	startRevision: number,
+): Promise<{
+	readonly revision: number;
+	readonly replayed: QueuedMutation[];
+	readonly rejected: RejectedMutation[];
+}> => {
+	let revision = startRevision;
+	const replayed: QueuedMutation[] = [];
+	const rejected: RejectedMutation[] = [];
+	for (const mutation of mutations) {
+		const outcome = await replayOne(transport, config, token, mutation, revision).then(
+			(result) => ({ revision: result.revision }),
+			(error: unknown) => ({ error }),
+		);
+		if ("revision" in outcome) {
+			revision = outcome.revision;
+			replayed.push(mutation);
+			continue;
+		}
+		const error = outcome.error;
+		if (!(error instanceof RemoteRefusal) || !error.permanent) throw error;
+		rejected.push({
+			mutation,
+			code: error.code,
+			message: `The task service refused the queued "${mutation.op}" change with "${error.code}". The change was not saved on the service.`,
+			at: new Date().toISOString(),
+		});
+	}
+	return { revision, replayed, rejected };
 };
 
 export const syncTasks = async (input: {
@@ -437,20 +685,17 @@ export const syncTasks = async (input: {
 	readonly replayed: number;
 	readonly remaining: number;
 	readonly pulled: number;
+	/** Queued mutations that the service refused for good in this run. They are in the rejected file. */
+	readonly rejected: number;
 }> => {
 	const transport = input.transport ?? fetchTransport;
 	const token = input.token ?? readSyncToken(input.config.tokenFile);
 	const queuePath = input.queuePath ?? defaultQueuePath(input.tasksFile);
 	const state = new TasksState(input.tasksFile);
 	const queue = readQueue(queuePath);
+	await requireCapabilities(transport, input.config, token, queue.items);
 	const remote = await getStore(transport, input.config, token);
-	let revision = remote.revision;
-	const replayedItems: QueuedMutation[] = [];
-	for (const mutation of queue.items) {
-		const result = await replayOne(transport, input.config, token, mutation, revision);
-		revision = result.revision;
-		replayedItems.push(mutation);
-	}
+	const replay = await replayQueue(transport, input.config, token, queue.items, remote.revision);
 	const revisionBeforePull = state.read().revision;
 	const latest = await getStore(transport, input.config, token);
 	commitReplay(
@@ -458,15 +703,17 @@ export const syncTasks = async (input: {
 		queuePath,
 		{ version: 1, revision: latest.revision, items: latest.items },
 		revisionBeforePull,
-		replayedItems,
+		replay.replayed,
+		replay.rejected,
 	);
 	const remaining = readQueue(queuePath).items.length;
 	return {
 		ok: true,
 		revision: state.read().revision,
-		replayed: replayedItems.length,
+		replayed: replay.replayed.length,
 		remaining,
 		pulled: latest.items.length,
+		rejected: replay.rejected.length,
 	};
 };
 
@@ -490,17 +737,13 @@ export const applyMutation = async (input: {
 		Effect.tryPromise({
 			try: async () => {
 				const token = readSyncToken(input.config!.tokenFile);
+				const queue = readQueue(queuePath);
+				// An old service refuses here, before anything is sent or written.
+				await requireCapabilities(transport, input.config!, token, [...queue.items, input.mutation]);
 				const remote = await getStore(transport, input.config!, token);
 				// Replay any queued work first so this mutation lands on a consistent primary.
-				let revision = remote.revision;
-				const queue = readQueue(queuePath);
-				const replayedItems: QueuedMutation[] = [];
-				for (const pending of queue.items) {
-					const result = await replayOne(transport, input.config!, token, pending, revision);
-					revision = result.revision;
-					replayedItems.push(pending);
-				}
-				const applied = await replayOne(transport, input.config!, token, input.mutation, revision);
+				const replay = await replayQueue(transport, input.config!, token, queue.items, remote.revision);
+				const applied = await replayOne(transport, input.config!, token, input.mutation, replay.revision);
 				const revisionBeforePull = state.read().revision;
 				const latest = await getStore(transport, input.config!, token);
 				commitReplay(
@@ -508,7 +751,8 @@ export const applyMutation = async (input: {
 					queuePath,
 					{ version: 1, revision: latest.revision, items: latest.items },
 					revisionBeforePull,
-					[...replayedItems, input.mutation],
+					[...replay.replayed, input.mutation],
+					replay.rejected,
 				);
 				return { revision: applied.revision, result: applied.body };
 			},
