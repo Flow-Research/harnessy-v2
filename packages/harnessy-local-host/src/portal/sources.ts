@@ -225,11 +225,14 @@ export const readTaskSync = (
 	const pending = guarded(0, () => readQueue(defaultQueuePath(tasks.file)).items.length);
 	const rejected = guarded(0, () => readRejected(defaultRejectedPath(tasks.file)).items.length);
 	const revision = guarded<number | null>(null, () => tasks.read().revision);
+	const held = status?.heldBack() ?? null;
 	return {
 		configured,
 		lastSyncedAt: lastSuccessfulSync(tasks.file),
 		pending,
 		rejected,
+		// Only queued changes can wait for a newer service.
+		heldBack: pending > 0 && held !== null ? { count: held.count, missing: [...held.missing] } : null,
 		lastError: unreadable === undefined ? (status?.read() ?? null) : { code: unreadable, at: now.toISOString() },
 		revision,
 	};

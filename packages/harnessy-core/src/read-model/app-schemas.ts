@@ -187,6 +187,11 @@ export const TaskSyncSchema = Type.Object(
 		pending: count,
 		/** Queued changes that the hosted store refused for good. */
 		rejected: count,
+		/**
+		 * Queued changes that wait because the hosted store is too old for one of them, with the
+		 * capabilities that it does not offer. Null when none wait, or when the portal has not asked yet.
+		 */
+		heldBack: nullable(Type.Object({ count, missing: Type.Array(code, { maxItems: 16 }) }, strict)),
 		/** The last failed portal write or sync since the portal started. A later success clears it. */
 		lastError: nullable(Type.Object({ code, at: instant }, strict)),
 		/** The revision of the local store, or null when it cannot be read. */

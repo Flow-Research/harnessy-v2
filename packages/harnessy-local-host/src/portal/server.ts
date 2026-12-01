@@ -516,43 +516,38 @@ export const startPortalServer = async (options: PortalServerOptions): Promise<P
 				 * Send one change to the hosted store and install its answer, or apply it locally and queue
 				 * it when that store cannot be reached. Without sync settings the change is local only.
 				 */
-				const write = async (
-					config: TasksSyncConfig | undefined,
-					mutation: QueuedMutation,
-					applyLocal: () => unknown,
-				): Promise<{
-					readonly mode: "remote" | "queued" | "local";
-					readonly revision: number;
-					readonly item: unknown;
-				}> => {
-					if (config === undefined) {
-						const item = applyLocal();
-						return { mode: "local", revision: tasks.read().revision, item };
-					}
-					// The local change uses the portal's own store object, so both share one clock and one lock.
-					const applied = await applyMutation({ tasksFile: tasks.file, config, mutation, applyLocal });
-					if (applied.mode === "queued") {
+				const write = async (mutation: QueuedMutation, applyLocal: (state: TasksState) => unknown) => {
+					// `applyLocal` gets the store object that holds the lock, and must write through it.
+					const applied = await applyMutation({
+						tasksFile: tasks.file,
+						config: options.tasksSync?.(),
+						mutation,
+						applyLocal,
+					});
+					// A change that is queued behind a change for a newer service reached the service: it is no failure.
+					if (applied.mode === "queued" && applied.heldBack === undefined)
 						status?.fail("unreachable", new Date(clock()));
-						return { mode: "queued", revision: applied.revision, item: applied.result };
-					}
-					status?.clear();
+					else if (applied.mode !== "local") status?.reached(applied.heldBack);
 					return {
-						mode: "remote",
+						mode: applied.mode,
 						revision: applied.revision,
-						item: (applied.result as { item?: unknown }).item,
+						// The service answers `{ item }`; a local change returns the item itself.
+						item: applied.mode === "remote" ? (applied.result as { item?: unknown }).item : applied.result,
+						rejected: applied.rejected,
+						...(applied.heldBack === undefined ? {} : { heldBack: applied.heldBack }),
 					};
 				};
 				/** The store id for a row. A row derived from Markdown is stored first, with its source. */
-				const resolveId = (config: TasksSyncConfig | undefined, id: string): Promise<string> => {
+				const resolveId = (id: string): Promise<string> => {
 					if (TASK_ID.test(id)) return Promise.resolve(id);
 					// Two requests for one row at the same time store it once: the second waits for the first.
 					const running = promoting.get(id);
 					if (running !== undefined) return running;
-					const next = storeDerived(config, id).finally(() => promoting.delete(id));
+					const next = storeDerived(id).finally(() => promoting.delete(id));
 					promoting.set(id, next);
 					return next;
 				};
-				const storeDerived = async (config: TasksSyncConfig | undefined, id: string): Promise<string> => {
+				const storeDerived = async (id: string): Promise<string> => {
 					// A second action on the same row, sent before the page read the list again, reuses the stored item.
 					const known = promoted.get(id);
 					if (known !== undefined && tasks.read().items.some((item) => item.id === known)) return known;
@@ -584,11 +579,8 @@ export const startPortalServer = async (options: PortalServerOptions): Promise<P
 							briefDate: kind === "brief" ? lagosCalendarDate(new Date(clock())) : null,
 						},
 					});
-					const stored = await write(
-						config,
-						{ op: "promote", ...request },
-						() => promoteTask(tasks, request).item,
-					);
+					// Online, the answer is the item that the service holds, which can be an older item with another id.
+					const stored = await write({ op: "promote", ...request }, (state) => promoteTask(state, request).item);
 					const storedId = (stored.item as { id?: unknown } | undefined)?.id;
 					if (typeof storedId !== "string") throw new TaskRefused("task_missing");
 					if (promoted.size >= 1000) promoted.clear();
@@ -605,7 +597,7 @@ export const startPortalServer = async (options: PortalServerOptions): Promise<P
 							// A refusal keeps its code. Any other failure means that the service did not answer.
 							throw error instanceof TaskRefused ? error : new TaskRefused("sync_unreachable");
 						});
-						status?.clear();
+						status?.reached(result.heldBack);
 						await invalidate();
 						return {
 							ok: true,
@@ -614,6 +606,8 @@ export const startPortalServer = async (options: PortalServerOptions): Promise<P
 							rejected: result.rejected,
 							remaining: result.remaining,
 							revision: result.revision,
+							heldBack: result.heldBack ?? null,
+							rejectedQuarantined: result.rejectedQuarantined ?? null,
 						};
 					}
 					if (fields.action === "add" || fields.action === "insert") {
@@ -645,10 +639,8 @@ export const startPortalServer = async (options: PortalServerOptions): Promise<P
 						};
 						syncFailure = true;
 						// The task route of the service ignores `kind`, so a follow-up uses the follow-up route.
-						const result = await write(
-							options.tasksSync?.(),
-							{ op: followup ? "addFollowup" : "add", fields: added },
-							() => (followup ? tasks.addFollowup(added) : tasks.add(added)),
+						const result = await write({ op: followup ? "addFollowup" : "add", fields: added }, (state) =>
+							followup ? state.addFollowup(added) : state.add(added),
 						);
 						await invalidate();
 						return result;
@@ -684,11 +676,10 @@ export const startPortalServer = async (options: PortalServerOptions): Promise<P
 						isTaskRef(fields.id) &&
 						(fields.note === undefined || typeof fields.note === "string")
 					) {
-						const config = options.tasksSync?.();
 						const note = optionalString("note") ?? null;
 						syncFailure = true;
-						const id = await resolveId(config, fields.id);
-						const result = await write(config, { op: "resolve", id, note }, () => tasks.resolve(id, note));
+						const id = await resolveId(fields.id);
+						const result = await write({ op: "resolve", id, note }, (state) => state.resolve(id, note));
 						await invalidate();
 						return result;
 					}
@@ -696,26 +687,22 @@ export const startPortalServer = async (options: PortalServerOptions): Promise<P
 						const outcome = fields.action === "complete" ? "done" : fields.outcome;
 						if (outcome !== "done" && outcome !== "carried" && outcome !== "dropped" && outcome !== "delegated")
 							throw new RequestRefused(400, "invalid_outcome");
-						const config = options.tasksSync?.();
 						const owner = optionalString("owner") ?? null;
-						// With sync, the day is fixed here, so the service and a later replay record the same day.
-						const date =
-							optionalString("date") ??
-							(config === undefined ? undefined : lagosCalendarDate(new Date(clock())));
+						// The day is fixed here, so the service and a later replay record the same day.
+						const date = optionalString("date") ?? lagosCalendarDate(new Date(clock()));
 						syncFailure = true;
-						const id = await resolveId(config, fields.id);
-						const result = await write(config, { op: "outcome", id, outcome, owner, date }, () =>
-							tasks.applyOutcome(id, outcome, { owner, date }),
+						const id = await resolveId(fields.id);
+						const result = await write({ op: "outcome", id, outcome, owner, date }, (state) =>
+							state.applyOutcome(id, outcome, { owner, date }),
 						);
 						await invalidate();
 						return result;
 					}
 					if (fields.action === "edit" && keys === "action,id,set" && isTaskRef(fields.id)) {
 						const set = parseTaskEdit(fields.set);
-						const config = options.tasksSync?.();
 						syncFailure = true;
-						const id = await resolveId(config, fields.id);
-						const result = await write(config, { op: "edit", id, set }, () => tasks.edit(id, set));
+						const id = await resolveId(fields.id);
+						const result = await write({ op: "edit", id, set }, (state) => state.edit(id, set));
 						await invalidate();
 						return result;
 					}
