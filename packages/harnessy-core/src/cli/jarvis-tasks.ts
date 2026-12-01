@@ -40,7 +40,7 @@ import {
 	parseTaskEdit,
 	planMeetingCapture,
 	type ResolveEntry,
-	readMeetingPending,
+	readMeetingPendingList,
 	renderMeetingNotePlan,
 	resolveMeetingOwnerNames,
 	resolveSyncConfig,
@@ -51,11 +51,11 @@ import {
 	TaskRefused,
 	TasksState,
 	taskDayAfter,
+	tasksSyncConfigPath,
 	validateCloseoutNote,
 } from "../jarvis/tasks/index.ts";
 import {
 	archiveRejected,
-	DEFAULT_SYNC_CONFIG_PATH,
 	defaultQueuePath,
 	defaultRejectedPath,
 	describeMutation,
@@ -958,7 +958,7 @@ export const jarvisTasksCaptureNoteCommand = Command.make(
 						"note_too_large",
 						"The file is larger than 2 MB. It is not a note that the Fathom import wrote.",
 					);
-				const followupNote = readFathomNoteForCapture(path);
+				const followupNote = readFathomNoteForCapture(path, { knownNames: fathom?.knownNames });
 				// Without the metadata and the fingerprint the ids of the poll cannot be derived, so nothing is captured.
 				if (followupNote === null)
 					throw new TaskRefused(
@@ -968,10 +968,8 @@ export const jarvisTasksCaptureNoteCommand = Command.make(
 				const names = resolveMeetingOwnerNames({
 					explicit: (Option.getOrUndefined(ownerNames) ?? "").split(","),
 					configured: fathom?.ownerNames,
-					syncConfigFile:
-						Option.getOrUndefined(syncConfig) ??
-						process.env.HARNESSY_TASKS_SYNC_CONFIG ??
-						DEFAULT_SYNC_CONFIG_PATH,
+					// The same path as the poll reads: the option, then the trimmed environment value, then the default.
+					syncConfigFile: Option.getOrUndefined(syncConfig)?.trim() || tasksSyncConfigPath(),
 				});
 				const config = configFrom(endpoint, tokenFile, syncConfig);
 				const store = { tasksFile: file, ...(config === undefined ? {} : { syncConfig: config }) };
@@ -1015,7 +1013,15 @@ export const jarvisTasksCaptureNoteCommand = Command.make(
 				if (!writes) return { mode: "dry-run", ...report };
 				const result = captureMeetingFollowups([followupNote], { ...store, ...capture });
 				const tasksSync = await flushTasksQueue(store);
-				return { mode: "applied", ...report, result, tasksSync, pendingNotes: readMeetingPending(file).length };
+				const listed = readMeetingPendingList(file);
+				return {
+					mode: "applied",
+					...report,
+					result,
+					tasksSync,
+					pendingNotes: listed.items.length,
+					stuckNotes: listed.stuck.length,
+				};
 			});
 		}),
 ).pipe(

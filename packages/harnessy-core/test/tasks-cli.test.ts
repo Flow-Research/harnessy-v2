@@ -17,12 +17,15 @@ import {
 	defaultRejectedPath,
 	enqueueMutation,
 	lagosCalendarDate,
+	meetingPendingPath,
+	readMeetingPendingList,
 	readQueue,
 	snoozeDay,
 	startTasksHttpServer,
 	type TasksHttpServer,
 	TasksState,
 	taskDayAfter,
+	tasksSyncConfigPath,
 } from "../src/jarvis/tasks/index.ts";
 
 const run = (args: ReadonlyArray<string>) =>
@@ -933,5 +936,74 @@ describe("harnessy jarvis tasks capture-note", () => {
 		const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
 		await expect(run(["capture-note", "--note", big, "--tasks-file", file, "--apply"])).rejects.toThrow();
 		expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toMatchObject({ ok: false, error: "note_too_large" });
+	});
+
+	it("takes a note off the stuck list on --apply, and reads the sync configuration path as the poll does", async () => {
+		const root = mkdtempSync(join(tmpdir(), "harnessy-capture-note-stuck-"));
+		const note = importNote(root);
+		const file = join(root, "tasks.json");
+		const entry = {
+			path: note.path,
+			fingerprint: note.fingerprint,
+			firstSeenAt: "2026-11-30T12:00:00.000Z",
+			attempts: 3,
+			lastFailedDay: "2026-12-03",
+		};
+		const elsewhere = { ...entry, path: join(root, "other.md"), fingerprint: "fathom:902:2026-11-30T11:02:03Z" };
+		writeFileSync(
+			meetingPendingPath(file),
+			JSON.stringify({
+				version: 1,
+				items: [],
+				stuck: [
+					{ ...entry, stuckAt: "2026-12-03T09:00:00.000Z" },
+					{ ...elsewhere, stuckAt: "2026-12-03T09:00:00.000Z" },
+				],
+				stuckDropped: 4,
+			}),
+		);
+		// A dry run changes nothing.
+		await output(["--note", note.path, "--tasks-file", file, "--owner-names", "Tunde Bello"]);
+		expect(readMeetingPendingList(file).stuck).toHaveLength(2);
+		const applied = await output([
+			"--note",
+			note.path,
+			"--tasks-file",
+			file,
+			"--owner-names",
+			"Tunde Bello",
+			"--apply",
+		]);
+		expect(applied).toMatchObject({
+			mode: "applied",
+			result: { created: 4, failed: 0 },
+			pendingNotes: 0,
+			stuckNotes: 1,
+		});
+		expect(readMeetingPendingList(file)).toMatchObject({
+			items: [],
+			stuck: [{ path: elsewhere.path }],
+			stuckDropped: 4,
+		});
+
+		// The path of the sync configuration: trimmed, and an empty value is the same as no value.
+		const home = join(root, "home");
+		expect(tasksSyncConfigPath(home, { HARNESSY_TASKS_SYNC_CONFIG: "  /x/sync.json \n" })).toBe("/x/sync.json");
+		for (const value of ["", "   ", undefined])
+			expect(tasksSyncConfigPath(home, { HARNESSY_TASKS_SYNC_CONFIG: value })).toBe(
+				join(home, ".config", "harnessy", "tasks-sync.json"),
+			);
+		// capture-note reads `ownerNames` from that path, also when the environment value has spaces around it.
+		const syncFile = join(root, "names-only.json");
+		writeFileSync(syncFile, JSON.stringify({ ownerNames: ["Kemi (Ward 4)"] }));
+		vi.stubEnv("HARNESSY_TASKS_SYNC_CONFIG", `  ${syncFile}  `);
+		vi.stubEnv("HARNESSY_TASKS_ENDPOINT", "http://127.0.0.1:1");
+		vi.stubEnv("HARNESSY_TASKS_TOKEN_FILE", join(root, "absent-token"));
+		const named = await output(["--note", note.path, "--tasks-file", join(root, "second.json")]);
+		expect(named).toMatchObject({
+			ownerNames: ["Kemi (Ward 4)"],
+			ownerNamesSource: "sync-config",
+			serviceCapable: false,
+		});
 	});
 });
