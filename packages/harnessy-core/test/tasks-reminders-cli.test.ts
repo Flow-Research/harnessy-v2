@@ -1,0 +1,698 @@
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { NodeServices } from "@effect/platform-node";
+import { Command } from "effect/cli";
+import * as Effect from "effect/Effect";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { makeJarvisTasksCommand, type TasksCliDeps } from "../src/cli/jarvis-tasks.ts";
+import type { HealthGet } from "../src/jarvis/tasks/health.ts";
+import {
+	defaultQueuePath,
+	defaultRejectedPath,
+	type ReminderChannel,
+	type ReminderMessage,
+	readReminderState,
+	writeQueue,
+} from "../src/jarvis/tasks/index.ts";
+
+const lagos = (time: string, day = "2026-12-01") => new Date(`${day}T${time}:00+01:00`);
+const DAILY = "com.flow-harness.life-orchestrator.daily-brief";
+const FATHOM = "com.flow-harness.meeting-fathom-poll";
+const MORNING = "com.flow-harness.tasks-digest.morning";
+
+/** A machine of fakes: a clock, senders that record, a `launchctl list` text and an HTTP read. */
+const machine = () => {
+	const home = mkdtempSync(join(tmpdir(), "harnessy-tasks-reminders-cli-"));
+	const file = join(home, ".harnessy", "portal", "tasks.json");
+	const state = {
+		at: lagos("08:05"),
+		fail: {} as Partial<Record<ReminderChannel, string>>,
+		launchctl: "PID\tStatus\tLabel\n" as string | "unsupported",
+		launchctlCalls: 0,
+		get: (async () => {
+			throw new Error("no network in this test");
+		}) as HealthGet,
+	};
+	const sent: Array<{ readonly channel: ReminderChannel } & ReminderMessage> = [];
+	const sender = (channel: ReminderChannel) => async (message: ReminderMessage) => {
+		const code = state.fail[channel];
+		if (code !== undefined) return { ok: false as const, code };
+		sent.push({ channel, ...message });
+		return { ok: true as const };
+	};
+	const deps: TasksCliDeps = {
+		now: () => state.at,
+		home: () => home,
+		launchctlList: () => {
+			state.launchctlCalls += 1;
+			return state.launchctl === "unsupported" ? "unsupported" : { status: 0, stdout: state.launchctl };
+		},
+		senders: () => ({ desktop: sender("desktop"), push: sender("push") }),
+		get: (url, token) => state.get(url, token),
+	};
+	const command = makeJarvisTasksCommand(deps);
+	/** Run a command. Gives what it printed last, and whether the exit code was not 0. */
+	const run = async (args: ReadonlyArray<string>) => {
+		const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		try {
+			const failed = await Effect.runPromise(
+				Command.runWith(command, { version: "test" })(args).pipe(Effect.provide(NodeServices.layer)),
+			).then(
+				() => false,
+				() => true,
+			);
+			return { failed, text: String(log.mock.calls.at(-1)?.[0] ?? "") };
+		} finally {
+			log.mockRestore();
+			warn.mockRestore();
+		}
+	};
+	const json = async (args: ReadonlyArray<string>) => {
+		const out = await run(args);
+		return { failed: out.failed, value: JSON.parse(out.text) as Record<string, unknown> };
+	};
+	const seed = async () => {
+		await run(["add", "--tasks-file", file, "--title", "Pay the cloud invoice", "--due", "2026-11-28"]);
+		await run(["add", "--tasks-file", file, "--title", "Send the board note", "--due", "2026-12-01"]);
+	};
+	const digest = (...extra: string[]) => ["digest", "--tasks-file", file, "--owner-names", "Julian Duru", ...extra];
+	return {
+		home,
+		file,
+		stateFile: join(home, ".harnessy", "portal", "reminders-state.json"),
+		state,
+		sent,
+		run,
+		json,
+		seed,
+		digest,
+	};
+};
+
+beforeEach(() => {
+	vi.stubEnv("HARNESSY_TASKS_SYNC_CONFIG", join(tmpdir(), "harnessy-missing-tasks-sync.json"));
+	for (const name of [
+		"HARNESSY_TASKS_ENDPOINT",
+		"HARNESSY_TASKS_TOKEN_FILE",
+		"HARNESSY_TASKS_FILE",
+		"HARNESSY_TASKS_OWNER_NAMES",
+		"HARNESSY_TASKS_PORTAL_URL",
+		"HARNESSY_TASKS_PUBLIC_PORTAL_URL",
+	])
+		vi.stubEnv(name, "");
+});
+afterEach(() => {
+	vi.unstubAllEnvs();
+});
+
+describe("tasks digest --send", () => {
+	it("without --send prints the digest as before, sends nothing and writes no state", async () => {
+		const m = machine();
+		await m.seed();
+		const out = await m.run(m.digest("--slot", "evening"));
+		expect(out.failed).toBe(false);
+		expect(out.text.split("\n")[0]).toBe("1 overdue · 1 due today still open");
+		expect(m.sent).toEqual([]);
+		expect(existsSync(m.stateFile)).toBe(false);
+		// --channels and --force do nothing without --send.
+		await m.run(m.digest("--slot", "morning", "--channels", "push", "--force"));
+		expect(m.sent).toEqual([]);
+		expect(existsSync(m.stateFile)).toBe(false);
+	});
+
+	it("sends on the desktop by default, once, and prints one line for each channel", async () => {
+		const m = machine();
+		await m.seed();
+		const first = await m.run(m.digest("--slot", "morning", "--send"));
+		expect(first).toEqual({ failed: false, text: "desktop: sent" });
+		expect(m.sent).toEqual([
+			{
+				channel: "desktop",
+				title: "Tasks this morning · 1 Dec",
+				body: "1 overdue · 1 due today\n• Pay the cloud invoice · Overdue 3 days\n• Send the board note · Due today",
+				url: "http://127.0.0.1:8790/#/tasks",
+			},
+		]);
+		expect(await m.run(m.digest("--slot", "morning", "--send"))).toEqual({
+			failed: false,
+			text: "desktop: skipped (already_sent)",
+		});
+		expect(m.sent).toHaveLength(1);
+		expect(Object.keys(readReminderState(m.stateFile).entries)).toEqual(["2026-12-01:morning:desktop"]);
+	});
+
+	it("prints the result object as JSON, with no task text", async () => {
+		const m = machine();
+		await m.seed();
+		const { failed, value } = await m.json(m.digest("--slot", "morning", "--send", "--format", "json"));
+		expect(failed).toBe(false);
+		expect(value).toEqual({
+			ok: true,
+			slot: "morning",
+			day: "2026-12-01",
+			snapshotId: expect.stringMatching(/^[a-f0-9]{64}$/u),
+			channels: [{ channel: "desktop", status: "sent", late: false, recorded: true }],
+		});
+	});
+
+	it("sends on the channels of --channels and refuses an unknown one", async () => {
+		const m = machine();
+		await m.seed();
+		const both = await m.run(
+			m.digest(
+				"--slot",
+				"morning",
+				"--send",
+				"--channels",
+				"push, desktop",
+				"--public-portal-url",
+				"https://portal.example.com/#/tasks",
+			),
+		);
+		expect(both.text).toBe("desktop: sent\npush: sent");
+		expect(m.sent.map((entry) => [entry.channel, entry.url])).toEqual([
+			["desktop", "http://127.0.0.1:8790/#/tasks"],
+			["push", "https://portal.example.com/#/tasks"],
+		]);
+		for (const channels of ["email", "desktop,sms", ","]) {
+			const refused = await m.json(m.digest("--slot", "evening", "--send", "--channels", channels));
+			expect(refused.failed).toBe(true);
+			expect(refused.value).toMatchObject({ ok: false, error: "invalid_channels" });
+		}
+		expect(m.sent).toHaveLength(2);
+	});
+
+	it("applies the late, too-late and not-due rules with the clock of the machine", async () => {
+		const m = machine();
+		await m.seed();
+		m.state.at = lagos("07:30");
+		expect((await m.run(m.digest("--slot", "morning", "--send"))).text).toBe("desktop: skipped (not_due)");
+		expect(existsSync(m.stateFile)).toBe(false);
+		m.state.at = lagos("09:00");
+		expect((await m.run(m.digest("--slot", "morning", "--send"))).text).toBe("desktop: sent (late)");
+		expect(m.sent[0]?.title).toBe("Tasks this morning · 1 Dec (late)");
+		m.state.at = lagos("19:00");
+		expect((await m.run(m.digest("--slot", "midday", "--send"))).text).toBe("desktop: skipped (too_late)");
+		expect(m.sent).toHaveLength(1);
+	});
+
+	it("with --force sends before the time and again after a send", async () => {
+		const m = machine();
+		await m.seed();
+		m.state.at = lagos("07:30");
+		expect((await m.run(m.digest("--slot", "morning", "--send", "--force"))).text).toBe("desktop: sent");
+		m.state.at = lagos("08:00");
+		expect((await m.run(m.digest("--slot", "morning", "--send"))).text).toBe("desktop: skipped (already_sent)");
+		expect((await m.run(m.digest("--slot", "morning", "--send", "--force"))).text).toBe("desktop: sent");
+		expect(m.sent).toHaveLength(2);
+		expect(readReminderState(m.stateFile).entries["2026-12-01:morning:desktop"]).toMatchObject({ forced: true });
+	});
+
+	it("refuses --at with --send unless --force is given", async () => {
+		const m = machine();
+		await m.seed();
+		const at = ["--at", "2026-12-03T08:00:00+01:00"];
+		const refused = await m.json(m.digest("--slot", "morning", "--send", ...at));
+		expect(refused.failed).toBe(true);
+		expect(refused.value).toMatchObject({ ok: false, error: "at_refused_with_send" });
+		expect(m.sent).toEqual([]);
+		expect(existsSync(m.stateFile)).toBe(false);
+		// --at alone is still allowed, and so is --at with --send and --force.
+		expect((await m.run(m.digest("--slot", "morning", ...at))).failed).toBe(false);
+		expect((await m.run(m.digest("--slot", "morning", "--send", "--force", ...at))).text).toBe("desktop: sent");
+		expect(m.sent[0]?.title).toBe("Tasks this morning · 3 Dec");
+		expect(Object.keys(readReminderState(m.stateFile).entries)).toEqual(["2026-12-03:morning:desktop"]);
+	});
+
+	it("sends slot now each time and records nothing", async () => {
+		const m = machine();
+		await m.seed();
+		m.state.at = lagos("03:00");
+		expect((await m.run(m.digest("--send"))).text).toBe("desktop: sent");
+		expect((await m.run(m.digest("--send", "--channels", "desktop,push"))).text).toBe("desktop: sent\npush: sent");
+		expect(m.sent).toHaveLength(3);
+		expect(existsSync(m.stateFile)).toBe(false);
+	});
+
+	it("gives a non-zero exit code when a channel fails, keeps the other, and retries on the next run", async () => {
+		const m = machine();
+		await m.seed();
+		m.state.fail.desktop = "desktop_exit_1";
+		const args = m.digest("--slot", "morning", "--send", "--channels", "desktop,push");
+		const first = await m.run(args);
+		expect(first).toEqual({ failed: true, text: "desktop: failed (desktop_exit_1)\npush: sent" });
+		const asJson = await m.json([...args, "--format", "json"]);
+		expect(asJson.failed).toBe(true);
+		expect(asJson.value).toMatchObject({
+			ok: false,
+			channels: [
+				{ channel: "desktop", status: "failed", code: "desktop_exit_1" },
+				{ channel: "push", status: "skipped", reason: "already_sent" },
+			],
+		});
+		delete m.state.fail.desktop;
+		expect(await m.run(args)).toEqual({ failed: false, text: "desktop: sent\npush: skipped (already_sent)" });
+		expect(m.sent.map((entry) => entry.channel)).toEqual(["push", "desktop"]);
+	});
+
+	it("uses the state file of --reminders-state", async () => {
+		const m = machine();
+		await m.seed();
+		const other = join(m.home, "elsewhere", "state.json");
+		await m.run(m.digest("--slot", "morning", "--send", "--reminders-state", other));
+		expect(existsSync(other)).toBe(true);
+		expect(existsSync(m.stateFile)).toBe(false);
+	});
+});
+
+describe("morning digest faults", () => {
+	const rejectedFile = (file: string, count: number) =>
+		writeFileSync(
+			defaultRejectedPath(file),
+			JSON.stringify({
+				version: 1,
+				items: Array.from({ length: count }, () => ({
+					mutation: { op: "add", fields: { title: "Refused" } },
+					code: "invalid_title",
+					message: "",
+					at: "2026-12-01T06:00:00.000Z",
+				})),
+			}),
+		);
+
+	it("adds no line when nothing is broken", async () => {
+		const m = machine();
+		await m.seed();
+		m.state.launchctl = `-\t0\t${DAILY}\n-\t0\t${FATHOM}\n123\t0\t${MORNING}\n`;
+		const text = (await m.run(m.digest("--slot", "morning"))).text;
+		expect(text).not.toContain("Needs a look");
+		expect(text.split("\n").at(-1)).toMatch(/^Revision \d+ · snapshot/u);
+	});
+
+	it("adds one line for refused changes and for each scheduled job that failed, also in the push", async () => {
+		const m = machine();
+		await m.seed();
+		rejectedFile(m.file, 2);
+		m.state.launchctl = `-\t1\t${DAILY}\n-\t78\t${FATHOM}\n-\t0\t${MORNING}\n-\t-9\tcom.flow-harness.tasks-digest.evening\n-\t1\tcom.other.job\n`;
+		const line =
+			"Needs a look: 2 refused changes; daily brief job failed (exit 1); Fathom poll job failed (exit 78); evening reminder job failed (exit -9).";
+		const text = (await m.run(m.digest("--slot", "morning"))).text.split("\n");
+		expect(text.at(-2)).toBe(line);
+		const asJson = await m.json(m.digest("--slot", "morning", "--format", "json"));
+		expect((asJson.value.push as { body: string }).body.split("\n").at(-1)).toBe(
+			"Check: 2 refused changes; daily brief job failed (exit 1); Fathom poll job failed (exit 78); evening reminder job failed (exit -9)",
+		);
+		await m.run(m.digest("--slot", "morning", "--send", "--channels", "desktop,push"));
+		expect(m.sent.map((entry) => entry.body.split("\n").at(-1)?.slice(0, 31))).toEqual([
+			"Check: 2 refused changes; daily",
+			"Check: 2 refused changes; daily",
+		]);
+		// The other slots do not carry the line.
+		for (const slot of ["midday", "evening", "now"])
+			expect((await m.run(m.digest("--slot", slot))).text).not.toContain("Needs a look");
+	});
+
+	it("says one refused change in the singular, and works where launchd does not exist", async () => {
+		const m = machine();
+		await m.seed();
+		rejectedFile(m.file, 1);
+		m.state.launchctl = "unsupported";
+		expect((await m.run(m.digest("--slot", "morning"))).text.split("\n").at(-2)).toBe(
+			"Needs a look: 1 refused change.",
+		);
+	});
+});
+
+describe("tasks reminders status", () => {
+	it("prints the entries of the last 3 days", async () => {
+		const m = machine();
+		await m.seed();
+		for (const day of ["2026-11-27", "2026-11-29", "2026-11-30", "2026-12-01"]) {
+			m.state.at = lagos("08:00", day);
+			await m.run(m.digest("--slot", "morning", "--send", "--channels", "desktop,push"));
+		}
+		m.state.at = lagos("13:00");
+		await m.run(["add", "--tasks-file", m.file, "--title", "Later"]);
+		const { failed, value } = await m.json(["reminders", "status", "--tasks-file", m.file]);
+		expect(failed).toBe(false);
+		expect(value).toMatchObject({ ok: true, file: m.stateFile, day: "2026-12-01" });
+		const entries = value.entries as Array<Record<string, unknown>>;
+		expect(entries.map((entry) => `${entry.day} ${entry.slot} ${entry.channel}`)).toEqual([
+			"2026-11-29 morning desktop",
+			"2026-11-29 morning push",
+			"2026-11-30 morning desktop",
+			"2026-11-30 morning push",
+			"2026-12-01 morning desktop",
+			"2026-12-01 morning push",
+		]);
+		expect(entries[0]).toMatchObject({ sentAt: "2026-11-29T07:00:00.000Z" });
+		expect(JSON.stringify(value)).not.toContain("invoice");
+	});
+
+	it("prints no entry when there is no state file, and fails on a file that is not a state", async () => {
+		const m = machine();
+		expect((await m.json(["reminders", "status", "--tasks-file", m.file])).value).toMatchObject({
+			ok: true,
+			entries: [],
+		});
+		mkdirSync(join(m.home, ".harnessy", "portal"), { recursive: true });
+		writeFileSync(m.stateFile, "{ broken");
+		const bad = await m.json(["reminders", "status", "--tasks-file", m.file]);
+		expect(bad.failed).toBe(true);
+		expect(bad.value).toMatchObject({ ok: false, error: "reminders_state_invalid" });
+	});
+});
+
+describe("tasks schedule", () => {
+	const entry = (home: string) => {
+		const cli = join(home, "cli.js");
+		writeFileSync(cli, "cli");
+		return ["--home-root", home, "--cli-entry", cli];
+	};
+	const launch = (home: string) => join(home, "Library", "LaunchAgents");
+
+	it("plan prints the three plists, the target paths and the time zone limit, and changes nothing", async () => {
+		const m = machine();
+		const before = readdirSync(m.home).sort();
+		const out = await m.run(["schedule", "plan", ...entry(m.home)]);
+		expect(out.failed).toBe(false);
+		const lines = out.text.split("\n");
+		expect(lines[0]).toBe("Planned 3 task reminder LaunchAgents.");
+		expect(lines.slice(1, 4)).toEqual(
+			[
+				["morning", "08:00"],
+				["midday", "13:00"],
+				["evening", "18:30"],
+			].map(
+				([slot, time]) =>
+					`com.flow-harness.tasks-digest.${slot} at ${time}: ${join(launch(m.home), `com.flow-harness.tasks-digest.${slot}.plist`)} (log: ${join(m.home, ".harnessy", "jarvis", "logs", `com.flow-harness.tasks-digest.${slot}.log`)})`,
+			),
+		);
+		expect(out.text).toContain("launchd uses the time zone of this Mac.");
+		expect(out.text).toContain("Nothing was written.");
+		expect(out.text.match(/<plist version="1.0">/gu)).toHaveLength(3);
+		expect(out.text).toContain("<string>--send</string>");
+		expect(readdirSync(m.home).sort()).toEqual([...before, "cli.js"].sort());
+		// plan never writes, also with --apply.
+		await m.run(["schedule", "plan", ...entry(m.home), "--apply"]);
+		expect(existsSync(launch(m.home))).toBe(false);
+		const asJson = await m.json(["schedule", "plan", ...entry(m.home), "--format", "json"]);
+		expect(asJson.value).toMatchObject({ ok: true, applied: false, loaded: false, backupDirectory: null });
+		expect(asJson.value.files).toHaveLength(3);
+	});
+
+	it("install writes nothing without --apply, and with --apply writes and backs up and never loads", async () => {
+		const m = machine();
+		const dry = await m.run(["schedule", "install", ...entry(m.home)]);
+		expect(dry.text).toContain("Nothing was written. Add --apply to write the files.");
+		expect(existsSync(launch(m.home))).toBe(false);
+
+		mkdirSync(launch(m.home), { recursive: true });
+		const morning = join(launch(m.home), `${MORNING}.plist`);
+		writeFileSync(morning, "old");
+		const applied = await m.json(["schedule", "install", ...entry(m.home), "--apply", "--format", "json"]);
+		expect(applied.failed).toBe(false);
+		expect(applied.value).toMatchObject({ ok: true, applied: true, loaded: false, backedUp: [morning] });
+		expect(readdirSync(launch(m.home)).sort()).toEqual([
+			"com.flow-harness.tasks-digest.evening.plist",
+			"com.flow-harness.tasks-digest.midday.plist",
+			"com.flow-harness.tasks-digest.morning.plist",
+		]);
+		expect(readFileSync(morning, "utf8")).toContain("<string>morning</string>");
+		expect(readFileSync(join(String(applied.value.backupDirectory), `${MORNING}.plist`), "utf8")).toBe("old");
+		const text = await m.run(["schedule", "install", ...entry(m.home), "--apply"]);
+		expect(text.text).toContain("The jobs are not loaded. Load each job by hand with launchctl.");
+		expect(text.text).not.toContain("<plist");
+		// No schedule command asks launchd for anything.
+		expect(m.state.launchctlCalls).toBe(0);
+	});
+
+	it("refuses a CLI entry that does not exist, and another directory can be given", async () => {
+		const m = machine();
+		const missing = await m.json(["schedule", "plan", "--home-root", m.home, "--cli-entry", join(m.home, "none.js")]);
+		expect(missing.failed).toBe(true);
+		expect(missing.value).toMatchObject({ ok: false, error: "schedule_refused" });
+		const staging = join(m.home, "staging");
+		await m.run(["schedule", "install", ...entry(m.home), "--apply", "--launch-agents-directory", staging]);
+		expect(readdirSync(staging)).toHaveLength(3);
+		expect(existsSync(launch(m.home))).toBe(false);
+	});
+});
+
+describe("tasks health", () => {
+	const service: HealthGet = async (url, token) => {
+		if (url.endsWith("/v1/health"))
+			return {
+				status: 200,
+				body: {
+					ok: true,
+					api: 2,
+					build: "abc1234",
+					capabilities: ["edit", "promote", "reminders"],
+					reminders: { enabled: true, topic: "must-not-appear" },
+				},
+			};
+		if (token !== "test-token-not-a-secret-for-unit-tests") return { status: 401, body: { ok: false } };
+		return { status: 200, body: { ok: true, revision: 7, items: [] } };
+	};
+	const synced = (m: ReturnType<typeof machine>) => {
+		const tokenFile = join(m.home, "token");
+		writeFileSync(tokenFile, "test-token-not-a-secret-for-unit-tests\n", { mode: 0o600 });
+		m.state.get = service;
+		return ["health", "--home-root", m.home, "--endpoint", "https://tasks.example.test", "--token-file", tokenFile];
+	};
+
+	it("reports a healthy system as JSON with exit code 0", async () => {
+		const m = machine();
+		await m.seed();
+		await m.run(m.digest("--slot", "morning", "--send"));
+		writeFileSync(`${m.file}.last-sync.json`, JSON.stringify("2026-12-01T06:55:00.000Z"));
+		const brief = join(m.home, ".agents", "life", "2026", "Nov", "30-daily-brief.md");
+		mkdirSync(join(brief, ".."), { recursive: true });
+		writeFileSync(brief, "# brief");
+		utimesSync(brief, new Date("2026-11-30T04:31:00Z"), new Date("2026-11-30T04:31:00Z"));
+		const log = join(m.home, ".harnessy", "jarvis", "logs", `${FATHOM}.log`);
+		mkdirSync(join(log, ".."), { recursive: true });
+		writeFileSync(log, "polled");
+		utimesSync(log, new Date("2026-12-01T07:00:00Z"), new Date("2026-12-01T07:00:00Z"));
+		const plist = join(m.home, "Library", "LaunchAgents", `${MORNING}.plist`);
+		mkdirSync(join(plist, ".."), { recursive: true });
+		writeFileSync(plist, "<plist/>");
+		m.state.launchctl = `-\t0\t${DAILY}\n412\t0\t${FATHOM}\n-\t0\t${MORNING}\n`;
+		const { failed, value } = await m.json(synced(m));
+		expect(failed).toBe(false);
+		expect(value).toEqual({
+			ok: true,
+			healthy: true,
+			problems: [],
+			sync: {
+				configured: true,
+				state: "ok",
+				reason: null,
+				lastSuccessfulSyncAt: "2026-12-01T06:55:00.000Z",
+				queue: 0,
+				rejected: 0,
+				heldBack: { count: 0, missing: [] },
+				safetyCopies: [],
+			},
+			cache: { file: m.file, revision: 2 },
+			service: {
+				reachable: true,
+				revision: 7,
+				api: 2,
+				build: "abc1234",
+				capabilities: ["edit", "promote", "reminders"],
+				reminders: { enabled: true },
+			},
+			reminders: {
+				stateFile: m.stateFile,
+				entries: [
+					{
+						day: "2026-12-01",
+						slot: "morning",
+						channel: "desktop",
+						sentAt: "2026-12-01T07:05:00.000Z",
+						snapshotId: expect.stringMatching(/^[a-f0-9]{64}$/u),
+					},
+				],
+				plists: [plist],
+			},
+			jobs: [
+				{ label: DAILY, name: "daily brief", loaded: true, lastExit: 0 },
+				{ label: FATHOM, name: "Fathom poll", loaded: true, lastExit: 0 },
+				{ label: MORNING, name: "morning reminder", loaded: true, lastExit: 0 },
+				{ label: "com.flow-harness.tasks-digest.midday", name: "midday reminder", loaded: false, lastExit: null },
+				{ label: "com.flow-harness.tasks-digest.evening", name: "evening reminder", loaded: false, lastExit: null },
+			],
+			dailyBrief: { path: brief, modifiedAt: "2026-11-30T04:31:00.000Z" },
+			fathomPollLog: { path: log, modifiedAt: "2026-12-01T07:00:00.000Z" },
+		});
+		expect(JSON.stringify(value)).not.toMatch(/must-not-appear|not-a-secret|invoice/u);
+
+		const text = await m.run([...synced(m), "--format", "text"]);
+		expect(text.failed).toBe(false);
+		const lines = text.text.split("\n");
+		expect(lines).toContain("Healthy: yes");
+		expect(lines).toContain("Sync: ok");
+		expect(lines).toContain("Last successful sync: 2026-12-01T06:55:00.000Z");
+		expect(lines).toContain("Queue: 0");
+		expect(lines).toContain("Rejected: 0");
+		expect(lines).toContain("Mac cache revision: 2");
+		expect(lines).toContain("Service revision: 7");
+		expect(lines).toContain("Service reminders: on");
+		expect(lines).toContain("Reminder 2026-12-01 morning desktop: sent 2026-12-01T07:05:00.000Z");
+		expect(lines).toContain("Job morning reminder: last exit 0");
+		expect(lines).toContain("Job midday reminder: not loaded");
+	});
+
+	it("is healthy with no sync set up and nothing installed, and says so", async () => {
+		const m = machine();
+		m.state.launchctl = "unsupported";
+		const { failed, value } = await m.json(["health", "--home-root", m.home]);
+		expect(failed).toBe(false);
+		expect(value).toMatchObject({
+			ok: true,
+			healthy: true,
+			sync: { configured: false, state: "not_configured", lastSuccessfulSyncAt: null, heldBack: null },
+			cache: { revision: null },
+			service: null,
+			reminders: { entries: [], plists: [] },
+			dailyBrief: null,
+			fathomPollLog: null,
+		});
+		expect((value.jobs as Array<{ loaded: unknown }>).every((job) => job.loaded === null)).toBe(true);
+	});
+
+	it("exits 1 when sync fails: the service is not reachable, refuses the token, or the config is not valid", async () => {
+		const m = machine();
+		const args = synced(m);
+		m.state.get = async () => {
+			throw new Error("connect ECONNREFUSED");
+		};
+		const down = await m.json(args);
+		expect(down.failed).toBe(true);
+		expect(down.value).toMatchObject({
+			ok: false,
+			healthy: false,
+			problems: ["sync_failing"],
+			sync: { state: "failing", reason: "unreachable", heldBack: null },
+			service: { reachable: false, revision: null },
+		});
+		expect((await m.run([...args, "--format", "text"])).text.split("\n").slice(0, 2)).toEqual([
+			"Healthy: no (sync_failing)",
+			"Sync: failing (unreachable)",
+		]);
+
+		writeFileSync(join(m.home, "token"), "another-token-for-the-401-case\n");
+		m.state.get = service;
+		expect((await m.json(args)).value).toMatchObject({
+			healthy: false,
+			sync: { state: "failing", reason: "http_401" },
+			service: { reachable: true, revision: null, build: "abc1234" },
+		});
+		m.state.get = async () => ({ status: 502, body: undefined });
+		expect((await m.json(args)).value).toMatchObject({ sync: { reason: "health_http_502" } });
+
+		const config = join(m.home, "bad-sync.json");
+		writeFileSync(config, "{ not json");
+		const invalid = await m.json(["health", "--home-root", m.home, "--sync-config", config]);
+		expect(invalid.failed).toBe(true);
+		expect(invalid.value).toMatchObject({ problems: ["sync_failing"], sync: { reason: "sync_config_invalid" } });
+	});
+
+	it("exits 1 when the queue has rejected items, and reports held-back changes", async () => {
+		const m = machine();
+		await m.seed();
+		writeFileSync(
+			defaultRejectedPath(m.file),
+			JSON.stringify({
+				version: 1,
+				items: [
+					{
+						mutation: { op: "add", fields: { title: "x" } },
+						code: "invalid_title",
+						message: "",
+						at: "2026-12-01T06:00:00.000Z",
+					},
+				],
+			}),
+		);
+		const args = synced(m);
+		m.state.get = async (url, token) =>
+			url.endsWith("/v1/health")
+				? { status: 200, body: { ok: true, api: 2, build: "old", capabilities: [] } }
+				: service(url, token);
+		writeQueue(defaultQueuePath(m.file), {
+			version: 1,
+			items: [
+				{ op: "add", fields: { title: "First" } },
+				{ op: "edit", id: "00000000-0000-4000-8000-000000000001", set: { title: "Second" } },
+				{ op: "add", fields: { title: "Third" } },
+			],
+		} as Parameters<typeof writeQueue>[1]);
+		const { failed, value } = await m.json(args);
+		expect(failed).toBe(true);
+		expect(value).toMatchObject({
+			healthy: false,
+			problems: ["rejected_changes"],
+			sync: { state: "ok", queue: 3, rejected: 1, heldBack: { count: 2, missing: ["edit"] } },
+			service: { reminders: null },
+		});
+		expect((await m.run([...args, "--format", "text"])).text).toContain("Held back: 2 (needs edit)");
+	});
+
+	it("exits 1 when the last run of a reminder job failed, and not for another job", async () => {
+		const m = machine();
+		m.state.launchctl = `-\t1\t${DAILY}\n-\t78\t${FATHOM}\n`;
+		const other = await m.json(["health", "--home-root", m.home]);
+		expect(other.failed).toBe(false);
+		expect(other.value).toMatchObject({ healthy: true });
+		m.state.launchctl = `-\t0\t${DAILY}\n-\t1\t${MORNING}\n`;
+		const { failed, value } = await m.json(["health", "--home-root", m.home]);
+		expect(failed).toBe(true);
+		expect(value).toMatchObject({ ok: false, healthy: false, problems: ["reminder_job_failed"] });
+		expect(
+			(value.jobs as Array<{ label: string; lastExit: number }>).find((job) => job.label === MORNING)?.lastExit,
+		).toBe(1);
+		expect((await m.run(["health", "--home-root", m.home, "--format", "text"])).text).toContain(
+			"Job morning reminder: last exit 1",
+		);
+	});
+
+	it("exits 1 when the reminder state file cannot be read, and takes each path from its option", async () => {
+		const m = machine();
+		const stateFile = join(m.home, "state.json");
+		writeFileSync(stateFile, "{ broken");
+		const brief = join(m.home, "briefs", "2026", "Dec", "01-daily-brief.md");
+		mkdirSync(join(brief, ".."), { recursive: true });
+		writeFileSync(brief, "# brief");
+		const log = join(m.home, "poll.log");
+		writeFileSync(log, "x");
+		const agents = join(m.home, "agents");
+		mkdirSync(agents);
+		writeFileSync(join(agents, "com.flow-harness.tasks-digest.evening.plist"), "<plist/>");
+		const { failed, value } = await m.json([
+			"health",
+			"--home-root",
+			m.home,
+			"--reminders-state",
+			stateFile,
+			"--brief-directory",
+			join(m.home, "briefs"),
+			"--fathom-log",
+			log,
+			"--launch-agents-directory",
+			agents,
+		]);
+		expect(failed).toBe(true);
+		expect(value).toMatchObject({
+			problems: ["reminders_state_unreadable"],
+			reminders: { stateFile, entries: null, plists: [join(agents, "com.flow-harness.tasks-digest.evening.plist")] },
+			dailyBrief: { path: brief },
+			fathomPollLog: { path: log },
+		});
+	});
+});

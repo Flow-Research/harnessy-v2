@@ -7,10 +7,11 @@
  * These commands never write brief, reminder, register or status Markdown.
  * `--write-note` is the only way a note file is appended, and only from the CLI.
  */
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import process from "node:process";
 
 import { Console } from "effect";
@@ -19,11 +20,22 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 
+import { FATHOM_LAUNCH_AGENT_LABEL } from "../jarvis/fathom/schedule.ts";
+import {
+	failedJobs,
+	type HealthGet,
+	inspectTasksHealth,
+	type LaunchctlList,
+	liveHealthGet,
+	readJobStatuses,
+	renderTasksHealthText,
+} from "../jarvis/tasks/health.ts";
 import {
 	appendCloseoutNote,
 	applyMutation,
 	buildFocus,
 	type CloseoutEntry,
+	defaultRemindersStatePath,
 	defaultTasksFile,
 	digestDocument,
 	type FocusSlot,
@@ -31,16 +43,26 @@ import {
 	type FollowupView,
 	followupsForView,
 	ingestBriefFile,
+	installTasksDigestSchedule,
 	isRealDay,
 	lagosCalendarDate,
 	parseTaskEdit,
+	planTasksDigestSchedule,
+	REMINDER_CHANNELS,
+	type ReminderChannel,
+	type ReminderChannelResult,
+	type ReminderSender,
 	type ResolveEntry,
+	readReminderState,
+	recentReminderEntries,
 	renderDigest,
 	renderFocusText,
 	resolveOwnerNames,
 	resolveSyncConfig,
+	sendDigest,
 	snoozeDay,
 	syncTasks,
+	TASKS_DIGEST_TIMEZONE_NOTE,
 	type TaskEdit,
 	type TaskOutcome,
 	TaskRefused,
@@ -48,6 +70,7 @@ import {
 	taskDayAfter,
 	validateCloseoutNote,
 } from "../jarvis/tasks/index.ts";
+import { liveReminderSenders } from "../jarvis/tasks/reminder-senders.ts";
 import {
 	archiveRejected,
 	defaultQueuePath,
@@ -63,6 +86,31 @@ import {
 import { targetOption } from "./shared.ts";
 
 import { taskPriorityCommand } from "./task-priority.ts";
+
+/**
+ * What the reminder, schedule and health commands take from the machine. The
+ * live values are below. A test gives its own, so that it sends no
+ * notification, runs no `launchctl` and reads no file of the real home.
+ */
+export interface TasksCliDeps {
+	readonly now: () => Date;
+	readonly home: () => string;
+	readonly launchctlList: LaunchctlList;
+	readonly senders: () => Readonly<Partial<Record<ReminderChannel, ReminderSender>>>;
+	readonly get: HealthGet;
+}
+
+export const liveTasksCliDeps: TasksCliDeps = {
+	now: () => new Date(),
+	home: () => homedir(),
+	launchctlList: () => {
+		if (process.platform !== "darwin") return "unsupported";
+		const listed = spawnSync("/bin/launchctl", ["list"], { encoding: "utf8", timeout: 5_000, shell: false });
+		return { status: listed.status, stdout: listed.stdout ?? "" };
+	},
+	senders: liveReminderSenders,
+	get: liveHealthGet,
+};
 
 const homeRootOption = Options.String("home-root").pipe(
 	Options.optional,
@@ -339,12 +387,13 @@ const readFocus = async (
 	},
 	defaultFormat: "text" | "json",
 	slot: FocusSlot,
+	now: () => Date = () => new Date(),
 ) => {
 	const asked = Option.getOrUndefined(flags.format)?.trim().toLowerCase() ?? defaultFormat;
 	if (asked !== "text" && asked !== "json") throw new TaskRefused("invalid_format");
 	const format: "text" | "json" = asked;
 	const instant = Option.getOrUndefined(flags.at);
-	const at = instant === undefined ? new Date() : parseInstant(instant.trim());
+	const at = instant === undefined ? now() : parseInstant(instant.trim());
 	const file = resolveFile(flags.homeRoot, flags.stateDir, flags.tasksFile);
 	const codes: string[] = [];
 	const notices: string[] = [];
@@ -386,6 +435,8 @@ const readFocus = async (
 	return {
 		format,
 		focus,
+		at,
+		file,
 		notices,
 		checks,
 		extra: {
@@ -397,15 +448,24 @@ const readFocus = async (
 	};
 };
 
-/** Print plain text, or the JSON object that `value` gives. */
+/**
+ * Print plain text, or the JSON object that `value` gives. With `failed`, the
+ * output is printed first, the JSON says `ok: false`, and the exit code is not 0.
+ */
 const runTextOrJson = (
-	body: () => Promise<{ readonly text: string } | { readonly value: Record<string, unknown> }>,
+	body: () => Promise<
+		({ readonly text: string } | { readonly value: Record<string, unknown> }) & { readonly failed?: string }
+	>,
 ): Effect.Effect<void> =>
 	Effect.tryPromise({
 		try: () => body(),
 		catch: (cause) => (cause instanceof Error ? cause : new Error("failed")),
 	}).pipe(
-		Effect.flatMap((out) => ("text" in out ? Console.log(out.text) : print({ ok: true, ...out.value }))),
+		Effect.flatMap((out) =>
+			("text" in out ? Console.log(out.text) : print({ ok: out.failed === undefined, ...out.value })).pipe(
+				Effect.flatMap(() => (out.failed === undefined ? Effect.void : Effect.die(new Error(out.failed)))),
+			),
+		),
 		Effect.catch((error) =>
 			error instanceof PlainFailure
 				? Console.log(error.message).pipe(Effect.flatMap(() => Effect.die(error)))
@@ -415,28 +475,147 @@ const runTextOrJson = (
 
 const DIGEST_SLOTS: ReadonlyArray<FocusSlot> = ["morning", "midday", "evening", "now"];
 
-export const jarvisTasksDigestCommand = Command.make(
-	"digest",
-	{
-		...focusOptions,
-		slot: Options.String("slot").pipe(
-			Options.withDefault("now"),
-			Options.withDescription("Which reminder to build: morning, midday, evening or now (the default)."),
+const parseChannels = (value: string): ReminderChannel[] => {
+	const asked = value
+		.split(",")
+		.map((entry) => entry.trim().toLowerCase())
+		.filter((entry) => entry !== "");
+	const channels = REMINDER_CHANNELS.filter((channel) => asked.includes(channel));
+	if (channels.length === 0 || asked.some((entry) => !REMINDER_CHANNELS.some((channel) => channel === entry)))
+		throw new TaskRefused("invalid_channels", "--channels must be desktop, push or desktop,push.");
+	return channels;
+};
+
+/**
+ * What the morning digest says when something is broken apart from sync:
+ * changes that the service refused, and a scheduled job (daily brief, Fathom
+ * poll, a reminder) whose last run did not end with status 0. One notice line
+ * for the text, and a few words each for the "Check:" line of the push. A
+ * failed sync has its own line, from `readFocus`, in every slot.
+ */
+const morningFaults = (file: string, deps: TasksCliDeps) => {
+	const rejected = Result.getOrUndefined(Result.try(() => readRejected(defaultRejectedPath(file)).items.length));
+	const checks = [
+		...(rejected === undefined
+			? ["refused changes file not readable"]
+			: rejected > 0
+				? [`${rejected} refused change${rejected === 1 ? "" : "s"}`]
+				: []),
+		...failedJobs(readJobStatuses(deps.launchctlList)).map((job) => `${job.name} job failed (exit ${job.lastExit})`),
+	];
+	return { checks, notices: checks.length === 0 ? [] : [`Needs a look: ${checks.join("; ")}.`] };
+};
+
+const channelLine = (result: ReminderChannelResult): string =>
+	`${result.channel}: ${
+		result.status === "sent"
+			? `sent${result.late ? " (late)" : ""}`
+			: result.status === "skipped"
+				? `skipped (${result.reason})`
+				: `failed (${result.code})`
+	}`;
+
+const portalUrlOptions = {
+	portalUrl: Options.String("portal-url").pipe(
+		Options.optional,
+		Options.withDescription(
+			"Where a click on the desktop reminder goes. Defaults to HARNESSY_TASKS_PORTAL_URL or http://127.0.0.1:8790/#/tasks.",
 		),
-	},
-	(flags) =>
-		runTextOrJson(async () => {
-			const slot = DIGEST_SLOTS.find((entry) => entry === flags.slot.trim().toLowerCase());
-			if (slot === undefined) throw new TaskRefused("invalid_slot");
-			const { format, focus, notices, checks, extra } = await readFocus(flags, "text", slot);
-			const digest = renderDigest(focus, slot, format, { notices, checks });
-			return format === "text" ? { text: digest.text } : { value: { ...digestDocument(digest, focus), ...extra } };
-		}),
-).pipe(
-	Command.withDescription(
-		"Print the task reminder text for one slot of the day: overdue, due today, to chase and next up, each with a reason. It syncs first, like tasks list, and sends no notification. The rank is not saved.",
 	),
+	publicPortalUrl: Options.String("public-portal-url").pipe(
+		Options.optional,
+		Options.withDescription(
+			"A portal URL that a phone can open, for the click on a push. Defaults to HARNESSY_TASKS_PUBLIC_PORTAL_URL. Without it a push has no click target.",
+		),
+	),
+};
+const remindersStateOption = Options.String("reminders-state").pipe(
+	Options.optional,
+	Options.withDescription("Path of the reminder state file. Defaults to reminders-state.json next to tasks.json."),
 );
+
+export const makeJarvisTasksDigestCommand = (deps: TasksCliDeps) =>
+	Command.make(
+		"digest",
+		{
+			...focusOptions,
+			...portalUrlOptions,
+			remindersState: remindersStateOption,
+			slot: Options.String("slot").pipe(
+				Options.withDefault("now"),
+				Options.withDescription("Which reminder to build: morning, midday, evening or now (the default)."),
+			),
+			send: Options.Boolean("send").pipe(
+				Options.withDefault(false),
+				Options.withDescription(
+					"Send the reminder, at most once for each day, slot and channel, and print what was sent. Slot now always sends and records nothing.",
+				),
+			),
+			channels: Options.String("channels").pipe(
+				Options.withDefault("desktop"),
+				Options.withDescription("With --send: desktop, push or desktop,push. The default is desktop."),
+			),
+			force: Options.Boolean("force").pipe(
+				Options.withDefault(false),
+				Options.withDescription(
+					"With --send: send also when the reminder was already sent, is not yet due, is over, or is an empty midday one. For a test by hand. The key is recorded.",
+				),
+			),
+		},
+		(flags) =>
+			runTextOrJson(async () => {
+				const slot = DIGEST_SLOTS.find((entry) => entry === flags.slot.trim().toLowerCase());
+				if (slot === undefined) throw new TaskRefused("invalid_slot");
+				if (flags.send && Option.isSome(flags.at) && !flags.force)
+					throw new TaskRefused(
+						"at_refused_with_send",
+						"--at cannot be used with --send: a reminder is sent for the real time. Add --force only for a test by hand.",
+					);
+				const channels = flags.send ? parseChannels(flags.channels) : [];
+				const read = await readFocus(flags, "text", slot, deps.now);
+				const { format, focus, extra } = read;
+				const faults = slot === "morning" ? morningFaults(read.file, deps) : { notices: [], checks: [] };
+				const notices = [...read.notices, ...faults.notices];
+				const checks = [...read.checks, ...faults.checks];
+				if (!flags.send) {
+					const digest = renderDigest(focus, slot, format, { notices, checks });
+					return format === "text"
+						? { text: digest.text }
+						: { value: { ...digestDocument(digest, focus), ...extra } };
+				}
+				const portalUrl = Option.getOrUndefined(flags.portalUrl) ?? process.env.HARNESSY_TASKS_PORTAL_URL?.trim();
+				const publicPortalUrl =
+					Option.getOrUndefined(flags.publicPortalUrl) ?? process.env.HARNESSY_TASKS_PUBLIC_PORTAL_URL?.trim();
+				const result = await sendDigest({
+					slot,
+					channels,
+					focus,
+					at: read.at,
+					stateFile: resolve(Option.getOrUndefined(flags.remindersState) ?? defaultRemindersStatePath(read.file)),
+					senders: deps.senders(),
+					force: flags.force,
+					digest: { notices, checks },
+					options: {
+						...(portalUrl ? { portalUrl } : {}),
+						...(publicPortalUrl ? { publicPortalUrl } : {}),
+					},
+				});
+				// A failed channel gives a non-zero exit code, so a failing reminder job shows on the Jobs page.
+				const failed = result.channels.some((entry) => entry.status === "failed") ? "reminder_failed" : undefined;
+				return {
+					...(format === "text"
+						? { text: result.channels.map(channelLine).join("\n") }
+						: { value: { ...result } }),
+					...(failed === undefined ? {} : { failed }),
+				};
+			}),
+	).pipe(
+		Command.withDescription(
+			"Print the task reminder text for one slot of the day: overdue, due today, to chase and next up, each with a reason. It syncs first, like tasks list. The rank is not saved. Without --send it sends no notification. With --send it sends the reminder on the given channels, once for each day, slot and channel, and prints the result.",
+		),
+	);
+
+export const jarvisTasksDigestCommand = makeJarvisTasksDigestCommand(liveTasksCliDeps);
 
 export const jarvisTasksFocusCommand = Command.make("focus", focusOptions, (flags) =>
 	runTextOrJson(async () => {
@@ -1181,27 +1360,208 @@ export const jarvisTasksQueueCommand = Command.make("queue").pipe(
 	Command.withSubcommands([jarvisTasksQueueListCommand, jarvisTasksQueueRejectFirstCommand] as const),
 );
 
-export const jarvisTasksCommand = Command.make("tasks").pipe(
-	Command.withDescription(
-		"List, focus, digest, ingest, add, edit, snooze, pin and close out local portal tasks (JSON in/out), and sync them with a hosted primary. Never writes source Markdown.",
+const remindersStatusCommand = (deps: TasksCliDeps) =>
+	Command.make(
+		"status",
+		{
+			homeRoot: homeRootOption,
+			stateDir: stateDirOption,
+			tasksFile: tasksFileOption,
+			remindersState: remindersStateOption,
+		},
+		({ homeRoot, stateDir, tasksFile, remindersState }) =>
+			runAsync(async () => {
+				const file = resolve(
+					Option.getOrUndefined(remindersState) ??
+						defaultRemindersStatePath(resolveFile(homeRoot, stateDir, tasksFile)),
+				);
+				const day = lagosCalendarDate(deps.now());
+				const entries = recentReminderEntries(readReminderState(file), day, 3).map(
+					({ key: _key, ...entry }) => entry,
+				);
+				return { file, day, entries };
+			}),
+	).pipe(
+		Command.withDescription(
+			"Print the reminder state of the last 3 days: for each day, slot and channel, when it was sent or why it was skipped.",
+		),
+	);
+
+const scheduleOptions = {
+	homeRoot: homeRootOption,
+	cliEntry: Options.String("cli-entry").pipe(
+		Options.withDescription("Absolute path of the installed V2 dist/cli.js entry."),
 	),
-	Command.withSubcommands([
-		jarvisTasksListCommand,
-		jarvisTasksFocusCommand,
-		jarvisTasksDigestCommand,
-		jarvisTasksIngestCommand,
-		jarvisTasksAddCommand,
-		jarvisTasksEditCommand,
-		jarvisTasksSnoozeCommand,
-		jarvisTasksChasedCommand,
-		jarvisTasksPinCommand,
-		jarvisTasksUnpinCommand,
-		jarvisTasksOutcomeCommand,
-		jarvisTasksCloseoutCommand,
-		jarvisFollowupCommand,
-		jarvisTasksSyncCommand,
-		jarvisTasksRejectedCommand,
-		jarvisTasksQueueCommand,
-		taskPriorityCommand,
-	] as const),
-);
+	nodePath: Options.String("node-path").pipe(
+		Options.withDefault(process.execPath),
+		Options.withDescription("Absolute path of the Node.js program for the LaunchAgents."),
+	),
+	launchAgentsDirectory: Options.String("launch-agents-directory").pipe(
+		Options.optional,
+		Options.withDescription("LaunchAgents directory. Defaults to ~/Library/LaunchAgents."),
+	),
+	format: Options.String("format").pipe(Options.optional, Options.withDescription("Output format: text or json.")),
+};
+
+const scheduleCommand = (deps: TasksCliDeps, name: "plan" | "install") =>
+	Command.make(
+		name,
+		{
+			...scheduleOptions,
+			apply: Options.Boolean("apply").pipe(
+				Options.withDefault(false),
+				Options.withDescription(
+					name === "install"
+						? "Write the three plist files, with a backup of each file that exists. Without it, install only prints the plan."
+						: "Not used by plan. plan never writes.",
+				),
+			),
+		},
+		({ homeRoot, cliEntry, nodePath, launchAgentsDirectory, format, apply }) =>
+			runTextOrJson(async () => {
+				const asked = Option.getOrUndefined(format)?.trim().toLowerCase() ?? "text";
+				if (asked !== "text" && asked !== "json") throw new TaskRefused("invalid_format");
+				const home = resolve(Option.getOrUndefined(homeRoot) ?? deps.home());
+				const options = {
+					nodePath: resolve(nodePath),
+					cliPath: resolve(cliEntry),
+					homeRoot: home,
+					launchAgentsDirectory: resolve(
+						Option.getOrUndefined(launchAgentsDirectory) ?? join(home, "Library", "LaunchAgents"),
+					),
+					now: deps.now(),
+				};
+				const planned = Result.try(() =>
+					name === "install" && apply
+						? installTasksDigestSchedule(options)
+						: { applied: false, backupDirectory: null, backedUp: [], files: planTasksDigestSchedule(options) },
+				);
+				if (Result.isFailure(planned))
+					throw new TaskRefused(
+						"schedule_refused",
+						planned.failure instanceof Error ? planned.failure.message : "The schedule cannot be planned.",
+					);
+				const result = planned.success;
+				const next = result.applied
+					? "The files are written. The jobs are not loaded. Load each job by hand with launchctl."
+					: name === "install"
+						? "Nothing was written. Add --apply to write the files."
+						: "Nothing was written.";
+				if (asked === "json")
+					return { value: { ...result, loaded: false, timezoneNote: TASKS_DIGEST_TIMEZONE_NOTE, next } };
+				return {
+					text: [
+						`${result.applied ? "Installed" : "Planned"} ${result.files.length} task reminder LaunchAgents.`,
+						...result.files.map((file) => `${file.label} at ${file.time}: ${file.path} (log: ${file.logPath})`),
+						...(result.backupDirectory === null ? [] : [`Backup: ${result.backupDirectory}`]),
+						TASKS_DIGEST_TIMEZONE_NOTE,
+						next,
+						...(result.applied
+							? []
+							: result.files.flatMap((file) => ["", `# ${file.path}`, file.content.trimEnd()])),
+					].join("\n"),
+				};
+			}),
+	).pipe(
+		Command.withDescription(
+			name === "plan"
+				? "Print the three reminder LaunchAgent plists (08:00, 13:00, 18:30) and where they go. It changes nothing."
+				: "With --apply, write the three reminder LaunchAgent plists and make a backup of each file that exists. It never loads a job: load each one by hand with launchctl.",
+		),
+	);
+
+const healthCommand = (deps: TasksCliDeps) =>
+	Command.make(
+		"health",
+		{
+			...shared,
+			remindersState: remindersStateOption,
+			launchAgentsDirectory: scheduleOptions.launchAgentsDirectory,
+			briefDirectory: Options.String("brief-directory").pipe(
+				Options.optional,
+				Options.withDescription("The folder of the daily briefs. Defaults to ~/.agents/life."),
+			),
+			fathomLog: Options.String("fathom-log").pipe(
+				Options.optional,
+				Options.withDescription(
+					"The log of the Fathom poll job. Defaults to ~/.harnessy/jarvis/logs/com.flow-harness.meeting-fathom-poll.log.",
+				),
+			),
+			format: Options.String("format").pipe(
+				Options.optional,
+				Options.withDescription("Output format: json or text."),
+			),
+		},
+		(flags) =>
+			runTextOrJson(async () => {
+				const asked = Option.getOrUndefined(flags.format)?.trim().toLowerCase() ?? "json";
+				if (asked !== "text" && asked !== "json") throw new TaskRefused("invalid_format");
+				const home = resolve(Option.getOrUndefined(flags.homeRoot) ?? deps.home());
+				const file = resolveFile(flags.homeRoot, flags.stateDir, flags.tasksFile);
+				const config = Result.try(() => configFrom(flags.endpoint, flags.tokenFile, flags.syncConfig));
+				const health = await inspectTasksHealth({
+					tasksFile: file,
+					config: Result.getOrUndefined(config),
+					configInvalid: Result.isFailure(config),
+					remindersStateFile: resolve(
+						Option.getOrUndefined(flags.remindersState) ?? defaultRemindersStatePath(file),
+					),
+					launchAgentsDirectory: resolve(
+						Option.getOrUndefined(flags.launchAgentsDirectory) ?? join(home, "Library", "LaunchAgents"),
+					),
+					briefDirectory: resolve(Option.getOrUndefined(flags.briefDirectory) ?? join(home, ".agents", "life")),
+					fathomLogPath: resolve(
+						Option.getOrUndefined(flags.fathomLog) ??
+							join(home, ".harnessy", "jarvis", "logs", `${FATHOM_LAUNCH_AGENT_LABEL}.log`),
+					),
+					now: deps.now(),
+					launchctlList: deps.launchctlList,
+					get: deps.get,
+				});
+				return {
+					...(asked === "text" ? { text: renderTasksHealthText(health) } : { value: { ...health } }),
+					...(health.healthy ? {} : { failed: "tasks_unhealthy" }),
+				};
+			}),
+	).pipe(
+		Command.withDescription(
+			"Print one report on sync, the queue, the service, the reminders and the scheduled jobs. It changes nothing and does not sync. The exit code is 1 when sync fails, a change was refused, or a reminder job failed.",
+		),
+	);
+
+export const makeJarvisTasksCommand = (deps: TasksCliDeps) =>
+	Command.make("tasks").pipe(
+		Command.withDescription(
+			"List, focus, digest, remind, ingest, add, edit, snooze, pin and close out local portal tasks (JSON in/out), and sync them with a hosted primary. Never writes source Markdown.",
+		),
+		Command.withSubcommands([
+			jarvisTasksListCommand,
+			jarvisTasksFocusCommand,
+			makeJarvisTasksDigestCommand(deps),
+			Command.make("reminders").pipe(
+				Command.withDescription("Show what the task reminders sent."),
+				Command.withSubcommands([remindersStatusCommand(deps)] as const),
+			),
+			Command.make("schedule").pipe(
+				Command.withDescription("Plan or write the three task reminder LaunchAgents. It never loads a job."),
+				Command.withSubcommands([scheduleCommand(deps, "plan"), scheduleCommand(deps, "install")] as const),
+			),
+			healthCommand(deps),
+			jarvisTasksIngestCommand,
+			jarvisTasksAddCommand,
+			jarvisTasksEditCommand,
+			jarvisTasksSnoozeCommand,
+			jarvisTasksChasedCommand,
+			jarvisTasksPinCommand,
+			jarvisTasksUnpinCommand,
+			jarvisTasksOutcomeCommand,
+			jarvisTasksCloseoutCommand,
+			jarvisFollowupCommand,
+			jarvisTasksSyncCommand,
+			jarvisTasksRejectedCommand,
+			jarvisTasksQueueCommand,
+			taskPriorityCommand,
+		] as const),
+	);
+
+export const jarvisTasksCommand = makeJarvisTasksCommand(liveTasksCliDeps);

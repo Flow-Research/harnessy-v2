@@ -718,7 +718,7 @@ export const createFetchTransport = (timeoutMs: number = TASKS_REQUEST_TIMEOUT_M
 export const fetchTransport: TasksTransport = createFetchTransport();
 
 /** The service capability that a queued mutation needs. Older mutations need none. */
-const capabilityOf = (mutation: QueuedMutation): string | undefined =>
+export const capabilityOf = (mutation: QueuedMutation): string | undefined =>
 	mutation.op === "edit" || mutation.op === "promote" ? mutation.op : undefined;
 
 /**
