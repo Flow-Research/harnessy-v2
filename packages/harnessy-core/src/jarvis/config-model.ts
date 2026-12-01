@@ -65,6 +65,10 @@ export class JarvisFathomAccountConfig extends Schema.Class<JarvisFathomAccountC
 export class JarvisFathomConfig extends Schema.Class<JarvisFathomConfig>("JarvisFathomConfig")({
 	defaultAccount: Schema.NullOr(Schema.String),
 	pollAccounts: Schema.optional(Schema.Array(Schema.String)),
+	/** False turns off the capture of "Next Steps" commitments from meeting summaries. Absent means on. */
+	nextSteps: Schema.optional(Schema.Boolean),
+	/** Names that mean the user in the owner of a meeting commitment, for example the full name that Fathom shows. */
+	ownerNames: Schema.optional(Schema.Array(Schema.String)),
 	accounts: Schema.Record(Schema.String, JarvisFathomAccountConfig),
 }) {}
 
@@ -218,6 +222,8 @@ export const JarvisLegacyConfig = Schema.Struct({
 		Schema.Struct({
 			default_account: Schema.optional(NullableString),
 			poll_accounts: Schema.optional(Schema.Array(Schema.String)),
+			next_steps: Schema.optional(LegacyBoolean),
+			owner_names: Schema.optional(Schema.Array(Schema.String)),
 			accounts: Schema.optional(Schema.Record(Schema.String, LegacyFathomAccountConfig)),
 		}),
 	),
@@ -349,6 +355,8 @@ export const resolveJarvisConfig = Effect.fn("JarvisConfig.resolve")((config: Ja
 			fathom: new JarvisFathomConfig({
 				defaultAccount: config.fathom?.default_account ?? null,
 				...(config.fathom?.poll_accounts === undefined ? {} : { pollAccounts: config.fathom.poll_accounts }),
+				...(config.fathom?.next_steps === undefined ? {} : { nextSteps: config.fathom.next_steps }),
+				...(config.fathom?.owner_names === undefined ? {} : { ownerNames: config.fathom.owner_names }),
 				accounts: Object.fromEntries(
 					Object.entries(config.fathom?.accounts ?? {}).map(([name, account]) => [
 						name,

@@ -17,6 +17,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 
 import type { FathomImportEnvelope } from "./ingest.ts";
+import { extractNextSteps, type NextStep } from "./next-steps.ts";
 import { type MeetingRoute, type MeetingRouteRules, routeMeeting } from "./routes.ts";
 
 export interface FathomNoteImportOptions {
@@ -35,6 +36,10 @@ export interface FathomNoteImportOptions {
 	readonly now?: Date;
 	readonly lookbackHours?: number;
 	readonly limit?: number;
+	/** Write no note and no folder. The receipt lists the notes that an import would write. */
+	readonly dryRun?: boolean;
+	/** Envelopes that are not in the inbox, for a dry run that fetched them without a write. */
+	readonly extraEnvelopes?: ReadonlyArray<{ readonly source: string; readonly envelope: FathomImportEnvelope }>;
 }
 
 /** One open or completed Fathom action item, as written to `## Action Items`. */
@@ -55,6 +60,8 @@ export interface ImportedFathomNote {
 	readonly shareUrl: string | null;
 	/** With the 1-based line of each item in the written note. */
 	readonly actionItems: ReadonlyArray<FathomActionItem & { readonly line: number }>;
+	/** The commitments under "Next Steps" in the summary, with the line of each in the written note. */
+	readonly nextSteps: ReadonlyArray<NextStep>;
 }
 
 export interface FathomNoteImportReceipt {
@@ -143,6 +150,25 @@ const actionItemLines = (content: string, items: ReadonlyArray<FathomActionItem>
 	return items.map((_item, index) => start + 3 + index);
 };
 
+/**
+ * The Next Steps commitments of a written note, with the line of each in the
+ * note. Only the text between `## Executive Summary` and `## Action Items` is
+ * read, so the title and the metadata of a note are never taken for a
+ * commitment. The poll and `capture-note` both call this on the note text, so
+ * they get the same items.
+ */
+export const noteNextSteps = (content: string, date: string | null): ReadonlyArray<NextStep> => {
+	const lines = content.split(/\r?\n/u);
+	const start = lines.indexOf("## Executive Summary");
+	if (start < 0) return [];
+	const actions = lines.lastIndexOf("## Action Items");
+	const end = actions > start ? actions : lines.length;
+	return extractNextSteps(lines.slice(start + 1, end).join("\n"), date).map((step) => ({
+		...step,
+		line: step.line + start + 1,
+	}));
+};
+
 /** The route for one Fathom payload, scored on the same fields the import writes. */
 export const routeFathomPayload = (rules: MeetingRouteRules, payload: Record<string, unknown>): MeetingRoute =>
 	routeMeeting(rules, {
@@ -212,8 +238,16 @@ export const importRecentFathomNotes = (options: FathomNoteImportOptions): Fatho
 	// Inspect every pending envelope before applying the import cap. Hash-based
 	// filenames are not chronological; slicing first can starve new calls behind
 	// an old backlog.
-	for (const file of pendingFiles(inboxRoot, options.accounts)) {
-		const envelope = parseEnvelope(readFileSync(file, "utf8"));
+	const planned = new Set<string>();
+	const sources: ReadonlyArray<{ readonly source: string; readonly read: () => FathomImportEnvelope | null }> = [
+		...pendingFiles(inboxRoot, options.accounts).map((file) => ({
+			source: relative(inboxRoot, file),
+			read: () => parseEnvelope(readFileSync(file, "utf8")),
+		})),
+		...(options.extraEnvelopes ?? []).map((extra) => ({ source: extra.source, read: () => extra.envelope })),
+	];
+	for (const { source, read } of sources) {
+		const envelope = read();
 		if (envelope === null) {
 			skipped += 1;
 			continue;
@@ -245,36 +279,32 @@ export const importRecentFathomNotes = (options: FathomNoteImportOptions): Fatho
 		const project = route === null ? (options.project ?? null) : route.project;
 		const directory = join(sourceRoot, date.slice(0, 4), month);
 		const destination = join(directory, filename);
-		if (existsSync(destination)) {
+		if (existsSync(destination) || planned.has(destination)) {
 			existing += 1;
 			continue;
 		}
-		mkdirSync(directory, { recursive: true, mode: 0o700 });
-		const content = markdownFor(
-			envelope,
-			date,
-			relative(inboxRoot, file),
-			project,
-			route?.aliasTags ?? [],
-			actionItems,
-		);
-		const temporary = `${destination}.${randomUUID()}.tmp`;
-		const fd = openSync(temporary, "wx", 0o600);
-		try {
-			writeFileSync(fd, content);
-			fsyncSync(fd);
-			const linked = Effect.runSyncExit(
-				Effect.try({ try: () => linkSync(temporary, destination), catch: (error) => error }),
-			);
-			if (Exit.isFailure(linked)) {
-				const error = Cause.squash(linked.cause);
-				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-				existing += 1;
-				continue;
+		const content = markdownFor(envelope, date, source, project, route?.aliasTags ?? [], actionItems);
+		if (options.dryRun === true) planned.add(destination);
+		else {
+			mkdirSync(directory, { recursive: true, mode: 0o700 });
+			const temporary = `${destination}.${randomUUID()}.tmp`;
+			const fd = openSync(temporary, "wx", 0o600);
+			try {
+				writeFileSync(fd, content);
+				fsyncSync(fd);
+				const linked = Effect.runSyncExit(
+					Effect.try({ try: () => linkSync(temporary, destination), catch: (error) => error }),
+				);
+				if (Exit.isFailure(linked)) {
+					const error = Cause.squash(linked.cause);
+					if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+					existing += 1;
+					continue;
+				}
+			} finally {
+				closeSync(fd);
+				unlinkSync(temporary);
 			}
-		} finally {
-			closeSync(fd);
-			unlinkSync(temporary);
 		}
 		paths.push(destination);
 		const lines = actionItemLines(content, actionItems);
@@ -287,9 +317,79 @@ export const importRecentFathomNotes = (options: FathomNoteImportOptions): Fatho
 			fingerprint: fingerprintOf(payload),
 			shareUrl: httpsUrl(payload.share_url) ?? httpsUrl(payload.url),
 			actionItems: actionItems.map((item, index) => ({ ...item, line: lines[index]! })),
+			// Read from the note text, so a later `capture-note` on the file gives the same items.
+			nextSteps: noteNextSteps(content, date),
 		});
 		imported += 1;
 		if (imported >= Math.max(1, Math.min(100, options.limit ?? 100))) break;
 	}
 	return { imported, existing, skipped, paths, notes };
+};
+
+/** A Fathom note file as follow-up capture needs it. Read from the Markdown that the import wrote. */
+export interface ParsedFathomNote {
+	readonly title: string;
+	readonly date: string;
+	readonly project: string | null;
+	/** The `Fingerprint:` metadata line. The ids of the note's follow-ups hash it. */
+	readonly fingerprint: string;
+	readonly shareUrl: string | null;
+	readonly actionItems: ReadonlyArray<FathomActionItem & { readonly line: number }>;
+	readonly nextSteps: ReadonlyArray<NextStep>;
+}
+
+/**
+ * One line that `actionItemLine` wrote: `- [ ] text` or `- [x] text (owner: Name)`.
+ * The owner is the text after the last " (owner: ", so a text that holds such
+ * words itself keeps them when the item has an owner. A text that ends with
+ * "(owner: …)" on an item with no owner cannot be told apart in the file.
+ */
+const parseActionItemLine = (line: string): FathomActionItem | null => {
+	if (!line.startsWith("- [ ] ") && !line.startsWith("- [x] ")) return null;
+	const rest = line.slice(6);
+	const at = rest.endsWith(")") ? rest.lastIndexOf(" (owner: ") : -1;
+	const owner = at < 0 ? "" : rest.slice(at + 9, -1).trim();
+	const text = owner.length > 0 && owner.length <= 64 ? rest.slice(0, at) : rest;
+	if (text.trim().length === 0) return null;
+	return { text, owner: text === rest ? null : owner, completed: line[3] === "x" };
+};
+
+/**
+ * Read a note that `importRecentFathomNotes` wrote. Null when the text has no
+ * `Fingerprint:` or no `Date:` metadata line: without them the follow-up ids of
+ * the poll cannot be derived, so nothing is captured from such a file.
+ */
+export const parseFathomNote = (content: string): ParsedFathomNote | null => {
+	const lines = content.split(/\r?\n/u);
+	const end = lines.indexOf("## Executive Summary");
+	const metadata = lines.slice(0, end < 0 ? lines.length : end);
+	const field = (name: string): string | null => {
+		const line = metadata.find((entry) => entry.startsWith(`- ${name}: `));
+		return line === undefined ? null : line.slice(name.length + 4).trim();
+	};
+	const fingerprint = field("Fingerprint");
+	const date = field("Date");
+	if (fingerprint === null || fingerprint.length === 0 || date === null || !/^\d{4}-\d{2}-\d{2}$/u.test(date))
+		return null;
+	const title = (lines.find((line) => line.startsWith("# ")) ?? "# Fathom meeting").slice(2).trim();
+	const actionItems: Array<FathomActionItem & { readonly line: number }> = [];
+	const start = lines.lastIndexOf("## Action Items");
+	for (let index = start < 0 ? lines.length : start + 1; index < lines.length; index += 1) {
+		if (/^#{1,6}\s/u.test(lines[index]!)) break;
+		// The import writes an item of at most 300 characters and an owner of at most 64.
+		if (lines[index]!.length > 1000) continue;
+		const item = parseActionItemLine(lines[index]!);
+		if (item !== null) actionItems.push({ ...item, line: index + 1 });
+	}
+	const share = /https:\/\/fathom\.video\/share\/[A-Za-z0-9_-]+/u.exec(content)?.[0] ?? null;
+	const project = field("Project");
+	return {
+		title: title.length > 0 ? title : "Fathom meeting",
+		date,
+		project: project === null || project.length === 0 ? null : project,
+		fingerprint,
+		shareUrl: httpsUrl(share),
+		actionItems,
+		nextSteps: noteNextSteps(content, date),
+	};
 };

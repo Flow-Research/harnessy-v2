@@ -49,7 +49,7 @@ import {
 } from "../jarvis/life-orchestrator/service.ts";
 import { JarvisParityReporter } from "../jarvis/parity-report.ts";
 import { JarvisPathResolver } from "../jarvis/paths.ts";
-import { defaultTasksFile, homeTasksSyncConfig } from "../jarvis/tasks/index.ts";
+import { defaultTasksFile, homeTasksSyncConfig, renderMeetingNotePlan } from "../jarvis/tasks/index.ts";
 import { jarvisCalendarCommand } from "./calendar.ts";
 import { communityDraftCommand, communityReviewServeCommand } from "./community-draft.ts";
 import { jarvisTasksCommand } from "./jarvis-tasks.ts";
@@ -1061,10 +1061,26 @@ export const jarvisMeetingFathomPollCommand = Command.make(
 		sourceRoot: fathomSourceRootOption,
 		limit: communityLimitOption,
 		accounts: fathomAccountOption,
+		dryRun: Options.Boolean("dry-run").pipe(
+			Options.withDefault(false),
+			Options.withDescription(
+				"Fetch and extract, and write nothing: no inbox file, no note, no task and no queue entry. Print the follow-ups that a real pass would create.",
+			),
+		),
+		ownerNames: Options.String("owner-names").pipe(
+			Options.optional,
+			Options.withDescription(
+				'Comma-separated names that mean "me" in an owner field. Default: HARNESSY_TASKS_OWNER_NAMES, then the login name.',
+			),
+		),
 		json: jsonOption,
 	},
-	({ target, sourceRoot, limit, accounts, json }) =>
+	({ target, sourceRoot, limit, accounts, dryRun, ownerNames, json }) =>
 		Effect.gen(function* () {
+			const names = (Option.getOrUndefined(ownerNames) ?? "")
+				.split(",")
+				.map((name) => name.trim())
+				.filter((name) => name.length > 0);
 			// Start a recent window with idempotent overlap. Ingest resumes any
 			// unfinished window with its saved filter before starting this new one.
 			const createdAfter = new Date(Date.now() - 72 * 60 * 60 * 1000).toISOString();
@@ -1086,7 +1102,8 @@ export const jarvisMeetingFathomPollCommand = Command.make(
 						limit,
 						createdAfter,
 						sourceRoot: config.meetingPublication.sourcePath,
-						followups: pollFollowupStore(),
+						followups: { ...pollFollowupStore(), ...(names.length === 0 ? {} : { ownerNames: names }) },
+						dryRun,
 						readApiKey: (resolvedConfig, resolvedPaths, account) =>
 							Effect.runPromise(
 								credentials
@@ -1098,7 +1115,20 @@ export const jarvisMeetingFathomPollCommand = Command.make(
 			});
 			const ok = result.results.every((receipt) => receipt.failure === null);
 			if (json) {
-				yield* Console.log(JSON.stringify({ command: "jarvis meeting fathom poll", ok, ...result }, null, 2));
+				yield* Console.log(
+					JSON.stringify({ command: "jarvis meeting fathom poll", ok, dryRun, ...result }, null, 2),
+				);
+			} else if (dryRun) {
+				// A dry run prints item titles. Run it by hand; the scheduled job never passes --dry-run.
+				yield* Console.log(`Fathom V2 poll (dry run, nothing written): ${result.accounts.join(", ")}`);
+				for (const receipt of result.results) {
+					yield* Console.log(
+						`${receipt.account}: fetched ${receipt.fetched}, new ${receipt.imported}, duplicates ${receipt.duplicates}${receipt.failure === null ? "" : `, failed (${receipt.failure.code})`}`,
+					);
+				}
+				yield* Console.log(`notes: would import ${result.importedNotes?.imported ?? 0}`);
+				for (const note of result.plan ?? [])
+					for (const line of renderMeetingNotePlan(note)) yield* Console.log(line);
 			} else {
 				// One short line per fact: the LaunchAgent log keeps this output, never payloads.
 				yield* Console.log(`Fathom V2 poll: ${result.accounts.join(", ")}`);
@@ -1118,7 +1148,7 @@ export const jarvisMeetingFathomPollCommand = Command.make(
 				}
 				if (result.followups !== null)
 					yield* Console.log(
-						`follow-ups: created ${result.followups.created}, existing ${result.followups.existing}, queued ${result.followups.queued}${result.followups.failed === 0 ? "" : `, failed ${result.followups.failed}`}`,
+						`follow-ups: created ${result.followups.created}, existing ${result.followups.existing}, queued ${result.followups.queued}${result.followups.failed === 0 ? "" : `, failed ${result.followups.failed}`}${result.followups.duplicates === 0 ? "" : `, same as an action item ${result.followups.duplicates}`}${result.followups.suggestions.length === 0 ? "" : `, marked complete in Fathom and still open ${result.followups.suggestions.length} (nothing was closed)`}`,
 					);
 				if (result.tasksSync !== null && result.tasksSync.state !== "skipped")
 					yield* Console.log(

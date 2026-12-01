@@ -7,6 +7,8 @@ import {
 	captureMeetingFollowups,
 	flushTasksQueue,
 	type MeetingCaptureResult,
+	type MeetingNotePlan,
+	planMeetingCapture,
 	type TasksFlushResult,
 	type TasksTransport,
 } from "../tasks/index.ts";
@@ -27,8 +29,17 @@ export interface ConfiguredFathomPollOptions {
 	readonly createdAfter?: string | null;
 	readonly sourceRoot?: string | null;
 	readonly fetch?: typeof globalThis.fetch;
-	/** When set, action items of newly imported notes become follow-ups in this store. */
-	readonly followups?: CaptureStoreOptions & { readonly transport?: TasksTransport };
+	/** When set, action items and Next Steps commitments of newly imported notes become follow-ups in this store. */
+	readonly followups?: CaptureStoreOptions & {
+		readonly transport?: TasksTransport;
+		/** Names that mean the user in an owner text. Default: `fathom.owner_names`, then `defaultMeetingOwnerNames()`. */
+		readonly ownerNames?: ReadonlyArray<string>;
+	};
+	/**
+	 * Fetch and extract, and write nothing: no inbox envelope, no checkpoint, no
+	 * note, no task and no queue entry. The receipt holds the plan for each new note.
+	 */
+	readonly dryRun?: boolean;
 }
 
 export interface ConfiguredFathomPollReceipt {
@@ -37,6 +48,8 @@ export interface ConfiguredFathomPollReceipt {
 	readonly importedNotes: FathomNoteImportReceipt | null;
 	readonly followups: MeetingCaptureResult | null;
 	readonly tasksSync: TasksFlushResult | null;
+	/** Only in a dry run: what a real pass would store for each new note. */
+	readonly plan?: ReadonlyArray<MeetingNotePlan>;
 }
 
 /**
@@ -61,6 +74,14 @@ export const runConfiguredFathomPoll = async (
 		throw new Error("Set fathom.poll_accounts or pass --account before polling.");
 	if (accounts.some((account) => !Object.hasOwn(options.config.fathom.accounts, account.trim())))
 		throw new Error("Selected Fathom account is not configured.");
+	const dryRun = options.dryRun === true;
+	const stores: FathomFileStore[] = [];
+	// `fathom.next_steps: false` gives the capture from before Next Steps: action items only, in the older shape.
+	const configured = (options.config.fathom.ownerNames ?? []).map((name) => name.trim()).filter(Boolean);
+	const capture = {
+		nextSteps: options.config.fathom.nextSteps !== false,
+		ownerNames: options.followups?.ownerNames ?? (configured.length > 0 ? configured : undefined),
+	};
 	const result = await runFathomPoll({
 		accounts,
 		createIngestOptions: (account) => ({
@@ -71,7 +92,9 @@ export const runConfiguredFathomPoll = async (
 				},
 				fetch: options.fetch,
 			}),
-			store: new FathomFileStore({ inboxRoot: options.inboxRoot, stateRoot: options.stateRoot }),
+			store: stores[
+				stores.push(new FathomFileStore({ inboxRoot: options.inboxRoot, stateRoot: options.stateRoot, dryRun })) - 1
+			]!,
 			limit: options.limit,
 			createdAfter: options.createdAfter,
 		}),
@@ -83,12 +106,25 @@ export const runConfiguredFathomPoll = async (
 				accounts: result.accounts,
 				project: options.config.meetingPublication.project,
 				routing: meetingRouteRulesForInbox(options.inboxRoot, options.config.meetingPublication.project),
+				...(dryRun ? { dryRun, extraEnvelopes: stores.flatMap((store) => store.plannedEnvelopes()) } : {}),
 			})
 		: null;
+	if (dryRun)
+		return {
+			accounts: result.accounts,
+			results: result.results,
+			importedNotes,
+			followups: null,
+			tasksSync: null,
+			plan:
+				options.followups === undefined || importedNotes === null
+					? []
+					: planMeetingCapture(importedNotes.notes, { tasksFile: options.followups.tasksFile, ...capture }),
+		};
 	const followups =
 		options.followups === undefined || importedNotes === null
 			? null
-			: captureMeetingFollowups(importedNotes.notes, options.followups);
+			: captureMeetingFollowups(importedNotes.notes, { ...options.followups, ...capture });
 	const tasksSync = options.followups === undefined ? null : await flushTasksQueue(options.followups);
 	return { accounts: result.accounts, results: result.results, importedNotes, followups, tasksSync };
 };
