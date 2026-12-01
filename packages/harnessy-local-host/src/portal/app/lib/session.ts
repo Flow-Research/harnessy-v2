@@ -317,6 +317,21 @@ export class SessionClient {
 						duplicate_id: "Each task can appear only once in a close-out.",
 						unreadable: "The task store could not be read. The Markdown sources were not changed.",
 						unwritable: "The task store could not be saved. The Markdown sources were not changed.",
+						invalid_edit: "Change at least one field before saving.",
+						invalid_due_authority: "A due date is needed before it can be confirmed.",
+						task_closed: "A done or dropped item accepts a new title or link only.",
+						service_too_old:
+							"The task service is too old for this change. Nothing was changed. Deploy a newer task service, then sync.",
+						sync_unauthorized: "The task service refused the sync token. Nothing was changed.",
+						sync_unreachable: "The task service did not answer. Queued changes are kept; try again later.",
+						sync_unconfigured: "Task sync is not set up on this computer.",
+						sync_conflict: "The hosted tasks changed during the save. Sync, then try again.",
+						sync_failed: "The task service reported an error. Nothing was changed; try again.",
+						missing_token: "The sync token file is empty. Nothing was changed.",
+						invalid_sync_config: "The task sync settings are not valid. Nothing was changed.",
+						invalid_queue: "The file of queued changes cannot be read. Nothing was changed.",
+						invalid_rejected: "The file of refused changes cannot be read. Nothing was changed.",
+						pre_sync_copy_failed: "The safety copy of the local list could not be written. Nothing was changed.",
 					};
 					return {
 						kind: "error",
