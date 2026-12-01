@@ -55,6 +55,8 @@ export interface TasksSyncConfig {
 	readonly endpoint: string;
 	readonly tokenFile: string;
 	readonly showSyncFailure?: boolean;
+	/** The names that mean "me" in an owner field. Used by the focus view and the digest. */
+	readonly ownerNames?: ReadonlyArray<string>;
 }
 
 export type QueuedMutation =
@@ -210,9 +212,18 @@ export const parseSyncConfig = (value: unknown): TasksSyncConfig => {
 	const endpoint = value.endpoint.trim().replace(/\/$/, "");
 	const tokenFile = value.tokenFile.trim();
 	if (!/^https?:\/\//u.test(endpoint) || tokenFile.length === 0) throw new TaskRefused("invalid_sync_config");
-	return typeof value.showSyncFailure === "boolean"
-		? { endpoint, tokenFile, showSyncFailure: value.showSyncFailure }
-		: { endpoint, tokenFile };
+	const names = value.ownerNames;
+	if (
+		names !== undefined &&
+		(!Array.isArray(names) || names.length > 16 || names.some((name) => typeof name !== "string" || name.length > 64))
+	)
+		throw new TaskRefused("invalid_sync_config");
+	return {
+		endpoint,
+		tokenFile,
+		...(typeof value.showSyncFailure === "boolean" ? { showSyncFailure: value.showSyncFailure } : {}),
+		...(names === undefined ? {} : { ownerNames: names as string[] }),
+	};
 };
 
 const isEnoent = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === "ENOENT";
@@ -248,6 +259,7 @@ export const resolveSyncConfig = (input: {
 		endpoint: endpoint || fromFile?.endpoint,
 		tokenFile: tokenFile || fromFile?.tokenFile,
 		showSyncFailure: fromFile?.showSyncFailure,
+		ownerNames: fromFile?.ownerNames,
 	});
 };
 
@@ -260,6 +272,35 @@ export const homeTasksSyncConfig = (homeRoot: string, env: NodeJS.ProcessEnv = p
 		env,
 		configFile: env.HARNESSY_TASKS_SYNC_CONFIG?.trim() || join(homeRoot, ".config", "harnessy", "tasks-sync.json"),
 	});
+
+/**
+ * The names that mean "me" in an owner field.
+ *
+ * `explicit` (a comma-separated list) replaces every other source. Otherwise
+ * the result joins `ownerNames` of the sync config, `HARNESSY_TASKS_OWNER_NAMES`
+ * (comma-separated) and the login name (`FLOW_USER`, then `USER`), as the
+ * portal uses the login name for "mine". A first name matches a full name.
+ */
+export const resolveOwnerNames = (input: {
+	readonly explicit?: string;
+	readonly config?: TasksSyncConfig;
+	readonly env?: NodeJS.ProcessEnv;
+}): string[] => {
+	const env = input.env ?? process.env;
+	const list = (value: string | undefined): string[] => (value ?? "").split(",");
+	const names =
+		input.explicit === undefined
+			? [
+					...(input.config?.ownerNames ?? []),
+					...list(env.HARNESSY_TASKS_OWNER_NAMES),
+					env.FLOW_USER ?? env.USER ?? "",
+				]
+			: list(input.explicit);
+	const seen = new Set<string>();
+	return names
+		.map((name) => name.trim())
+		.filter((name) => name.length > 0 && !seen.has(name.toLowerCase()) && !!seen.add(name.toLowerCase()));
+};
 
 export const readSyncToken = (tokenFile: string): string => {
 	// An absent or unreadable token file is a setup fault, like an empty one. It is not "service not reachable".
@@ -1116,7 +1157,7 @@ export const writeSyncConfig = (path: string, config: TasksSyncConfig): void => 
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	writeFileSync(
 		path,
-		`${JSON.stringify({ endpoint: config.endpoint, tokenFile: config.tokenFile, showSyncFailure: config.showSyncFailure }, null, 2)}\n`,
+		`${JSON.stringify({ endpoint: config.endpoint, tokenFile: config.tokenFile, showSyncFailure: config.showSyncFailure, ownerNames: config.ownerNames }, null, 2)}\n`,
 		{
 			mode: 0o600,
 			flag: "w",
