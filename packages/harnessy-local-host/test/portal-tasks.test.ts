@@ -1,29 +1,54 @@
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	defaultQueuePath,
+	defaultRejectedPath,
 	fetchTransport,
+	readQueue,
+	readRejected,
 	startTasksHttpServer,
 	syncTasks,
+	type TasksHttpServer,
 	TasksState,
 	type TasksSyncConfig,
+	taskFingerprint,
 	writeQueue,
 } from "@harnessy/core/tasks";
 import { afterEach, describe, expect, it } from "vitest";
 import { startPortalServer } from "../src/portal/server.ts";
 import { createPortalSources } from "../src/portal/sources.ts";
-import { buildPortalHome, cleanupPortalFixtures, FIXTURE_NOW, FIXTURE_USER } from "./support/portal-fixture.ts";
+import { TasksSyncStatus } from "../src/portal/tasks-sync-status.ts";
+import {
+	buildPortalHome,
+	cleanupPortalFixtures,
+	FIXTURE_NOW,
+	FIXTURE_USER,
+	tempDir,
+} from "./support/portal-fixture.ts";
 import { installProof, rawRequest } from "./support/portal-http.ts";
 
 afterEach(cleanupPortalFixtures);
 
-const start = async (home: string, tasks: TasksState, prioritySync?: () => TasksSyncConfig | undefined) => {
+const start = async (
+	home: string,
+	tasks: TasksState,
+	tasksSync?: () => TasksSyncConfig | undefined,
+	tasksSyncStatus?: TasksSyncStatus,
+) => {
 	const token = "e".repeat(43);
 	const server = await startPortalServer({
 		installToken: token,
 		port: 0,
-		prioritySync,
+		tasksSync,
+		tasksSyncStatus,
+		// Each list request reads the sources again, so a test sees a change at once.
+		cacheTtlMs: 0,
+		// The portal fixes the day of an outcome and of a stored brief row with this clock.
+		clock: () => FIXTURE_NOW.getTime(),
 		version: "test",
 		tasks,
 		sources: createPortalSources({
@@ -34,6 +59,8 @@ const start = async (home: string, tasks: TasksState, prioritySync?: () => Tasks
 			timeoutMs: 250,
 			clock: () => FIXTURE_NOW,
 			tasks,
+			tasksSync,
+			tasksSyncStatus,
 		}),
 	});
 	const issued = await rawRequest(server.port, {
@@ -101,6 +128,8 @@ describe("tasks routes", () => {
 
 			const first = await post({ action: "add", title: "Ship the close-out", priority: 20 });
 			expect(first.status).toBe(200);
+			// Without sync settings a write stays in the local store, and the answer says so.
+			expect(first.json).toMatchObject({ mode: "local", revision: 1 });
 			const firstId = (first.json as { item: { id: string } }).item.id;
 			const inserted = await post({ action: "insert", title: "First in line", index: 0, priority: 5 });
 			expect(inserted.status).toBe(200);
@@ -264,4 +293,561 @@ it("keeps portal priority and order through sync and reports stale, queued, and 
 		await service.close().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+interface Row {
+	readonly id: string;
+	readonly title: string;
+	readonly inStore: boolean;
+	readonly status: string;
+	readonly group: string;
+	readonly kind: string;
+	readonly source: { readonly kind: string; readonly displayRef: string };
+}
+
+interface SyncTile {
+	readonly configured: boolean;
+	readonly lastSyncedAt: string | null;
+	readonly pending: number;
+	readonly rejected: number;
+	readonly lastError: { readonly code: string; readonly at: string } | null;
+	readonly revision: number | null;
+}
+
+const tile = async (list: () => ReturnType<typeof rawRequest>) => {
+	const listed = await list();
+	expect(listed.status).toBe(200);
+	const tasks = (listed.json as { tiles: { tasks: { state: string; data: { tasks: Row[]; sync: SyncTile } } } }).tiles
+		.tasks;
+	expect(tasks.state).toBe("ok");
+	return tasks.data;
+};
+
+type Item = Record<string, unknown> & { readonly id: string };
+const itemOf = (response: { readonly json: unknown }): Item => (response.json as { item: Item }).item;
+const find = (state: TasksState, id: string) => state.read().items.find((item) => item.id === id);
+
+/**
+ * A portal whose task cache syncs with a real local task service. The service
+ * and both stores are in a temporary directory; nothing outside it is read or
+ * written.
+ */
+const syncedPortal = async (name: string, seed: (remote: TasksState) => void = () => undefined) => {
+	const fixture = await buildPortalHome(name);
+	const dir = tempDir(`${name}-service`);
+	const remote = new TasksState(join(dir, "primary.json"));
+	const cache = new TasksState(join(dir, "cache.json"), () => FIXTURE_NOW);
+	seed(remote);
+	if (remote.read().revision > 0) cache.installSnapshot(remote.read());
+	const token = "fixture-credential";
+	let service: TasksHttpServer | undefined = await startTasksHttpServer({ file: remote.file, token });
+	const port = service.port;
+	const config = { endpoint: service.url, tokenFile: join(dir, "credential") };
+	writeFileSync(config.tokenFile, token, { mode: 0o600 });
+	const status = new TasksSyncStatus();
+	const portal = await start(fixture.home, cache, () => config, status);
+	const stopService = async () => {
+		await service?.close();
+		service = undefined;
+	};
+	return {
+		...portal,
+		remote,
+		cache,
+		config,
+		status,
+		stopService,
+		startService: async () => {
+			service = await startTasksHttpServer({ file: remote.file, token, port });
+		},
+		close: async () => {
+			await portal.server.close();
+			await stopService().catch(() => undefined);
+		},
+	};
+};
+
+describe("portal task writes through sync", () => {
+	it("sends add, follow-up, complete, outcome, resolve and edit to the service, and a sync keeps each change", async () => {
+		const portal = await syncedPortal("sync-online", (remote) => {
+			remote.add({ title: "Check me off" });
+			remote.add({ title: "Carry me" });
+			remote.addFollowup({ title: "Resolve me", waitingOn: "a reply" });
+			remote.add({ title: "Edit me" });
+		});
+		const { post, list, remote, cache, config } = portal;
+		const [check, carry, resolve, edit] = remote.read().items.map((item) => item.id) as [
+			string,
+			string,
+			string,
+			string,
+		];
+		/** After a sync the cache is the service's copy, so nothing that the portal wrote was lost. */
+		const syncAndCompare = async () => {
+			const result = await syncTasks({ tasksFile: cache.file, config });
+			expect(result).toMatchObject({ replayed: 0, remaining: 0, rejected: 0 });
+			expect(cache.read()).toEqual(remote.read());
+		};
+		try {
+			const added = await post({
+				action: "insert",
+				title: "Added online",
+				owner: "Ada",
+				due: "2026-10-20",
+				priority: 7,
+				index: 0,
+			});
+			expect(added).toMatchObject({ status: 200, json: { mode: "remote", item: { title: "Added online" } } });
+			const addedId = itemOf(added).id;
+			expect(remote.read().items[0]).toMatchObject({
+				id: addedId,
+				kind: "task",
+				owner: "Ada",
+				due: "2026-10-20",
+				dueAuthority: "human",
+				priority: 7,
+			});
+			await syncAndCompare();
+			expect(cache.read().items[0]?.id).toBe(addedId);
+
+			const followup = await post({
+				action: "add",
+				title: "Signed SOW",
+				kind: "followup",
+				owner: "Tjaart",
+				waitingOn: "signature",
+				link: "https://mail.example.com/thread/1",
+			});
+			expect(followup).toMatchObject({ status: 200, json: { mode: "remote" } });
+			// The service stored a follow-up, not a task: the follow-up route was used.
+			expect(find(remote, itemOf(followup).id)).toMatchObject({
+				kind: "followup",
+				status: "waiting",
+				waitingOn: "signature",
+				link: "https://mail.example.com/thread/1",
+			});
+			await syncAndCompare();
+			expect(find(cache, itemOf(followup).id)).toMatchObject({ kind: "followup", waitingOn: "signature" });
+
+			expect(await post({ action: "complete", id: check })).toMatchObject({ status: 200, json: { mode: "remote" } });
+			expect(find(remote, check)).toMatchObject({ status: "done", outcome: "done" });
+			await syncAndCompare();
+			expect(find(cache, check)).toMatchObject({ status: "done", outcome: "done" });
+
+			expect(await post({ action: "outcome", id: carry, outcome: "carried" })).toMatchObject({
+				status: 200,
+				json: { mode: "remote" },
+			});
+			// The portal fixes the day, so the service records the portal's Lagos day and not its own.
+			expect(find(remote, carry)).toMatchObject({
+				outcome: "carried",
+				carriedFrom: "2026-10-17",
+			});
+			await syncAndCompare();
+			expect(find(cache, carry)).toMatchObject({ outcome: "carried" });
+
+			expect(await post({ action: "resolve", id: resolve, note: "Replied." })).toMatchObject({
+				status: 200,
+				json: { mode: "remote", item: { resolution: "Replied." } },
+			});
+			expect(find(remote, resolve)).toMatchObject({ status: "done", resolution: "Replied." });
+			await syncAndCompare();
+			expect(find(cache, resolve)).toMatchObject({ status: "done", resolution: "Replied." });
+
+			const edited = await post({
+				action: "edit",
+				id: edit,
+				set: { title: "Edited online", owner: "Seyi", waitingOn: "the draft", due: "2026-10-23" },
+			});
+			expect(edited).toMatchObject({ status: 200, json: { mode: "remote", item: { title: "Edited online" } } });
+			const expected = { title: "Edited online", owner: "Seyi", waitingOn: "the draft", due: "2026-10-23" };
+			expect(find(remote, edit)).toMatchObject({ ...expected, dueAuthority: "human" });
+			expect(find(remote, edit)?.editedAt).not.toBeNull();
+			await syncAndCompare();
+			expect(find(cache, edit)).toMatchObject(expected);
+			expect((await post({ action: "edit", id: edit, set: { due: null } })).status).toBe(200);
+			expect(find(remote, edit)).toMatchObject({ due: null, dueAuthority: null });
+
+			// A refusal from the reachable service is a client error with the service's code. Nothing is queued.
+			expect(await post({ action: "edit", id: edit, set: {} })).toMatchObject({
+				status: 400,
+				json: { error: "invalid_edit" },
+			});
+			expect(await post({ action: "edit", id: edit, set: { nope: 1 } })).toMatchObject({ status: 400 });
+			expect(await post({ action: "edit", id: edit, set: { title: "x" }, extra: 1 })).toMatchObject({ status: 400 });
+			expect(await post({ action: "edit", id: check, set: { owner: "Ada" } })).toMatchObject({
+				status: 400,
+				json: { error: "task_closed" },
+			});
+			expect(await post({ action: "complete", id: randomUUID() })).toMatchObject({
+				status: 400,
+				json: { error: "task_missing" },
+			});
+			expect(await post({ action: "add", title: "x", kind: "chore" })).toMatchObject({
+				status: 400,
+				json: { error: "invalid_kind" },
+			});
+			expect(readQueue(defaultQueuePath(cache.file)).items).toEqual([]);
+			const sync = (await tile(list)).sync;
+			expect(sync).toMatchObject({ configured: true, pending: 0, rejected: 0, lastError: null });
+			expect(sync.lastSyncedAt).not.toBeNull();
+			expect(sync.revision).toBe(cache.read().revision);
+			await syncAndCompare();
+		} finally {
+			await portal.close();
+		}
+	});
+
+	it("queues each write while the service is unreachable, and the sync action sends them all", async () => {
+		const portal = await syncedPortal("sync-offline", (remote) => {
+			remote.add({ title: "Check me off" });
+			remote.add({ title: "Carry me" });
+			remote.addFollowup({ title: "Resolve me", waitingOn: "a reply" });
+			remote.add({ title: "Edit me" });
+		});
+		const { post, list, remote, cache } = portal;
+		const [check, carry, resolve, edit] = remote.read().items.map((item) => item.id) as [
+			string,
+			string,
+			string,
+			string,
+		];
+		try {
+			await portal.stopService();
+			const before = JSON.stringify(remote.read());
+			const queued = { status: 200, json: { mode: "queued" } };
+			const added = await post({ action: "insert", title: "Added offline", index: 0, priority: 3 });
+			expect(added).toMatchObject(queued);
+			const followup = await post({ action: "add", title: "Offline chase", kind: "followup", waitingOn: "Ada" });
+			expect(followup).toMatchObject(queued);
+			expect(await post({ action: "complete", id: check })).toMatchObject(queued);
+			expect(await post({ action: "outcome", id: carry, outcome: "carried" })).toMatchObject(queued);
+			expect(await post({ action: "resolve", id: resolve, note: "Replied." })).toMatchObject(queued);
+			expect(
+				await post({ action: "edit", id: edit, set: { title: "Edited offline", due: "2026-10-23" } }),
+			).toMatchObject(queued);
+			// A change that the store refuses is refused offline too, and it is not queued.
+			expect(await post({ action: "edit", id: check, set: { owner: "Ada" } })).toMatchObject({
+				status: 400,
+				json: { error: "task_closed" },
+			});
+
+			// The cache shows each change now; the service has none of them.
+			expect(JSON.stringify(remote.read())).toBe(before);
+			expect(cache.read().items[0]).toMatchObject({ id: itemOf(added).id, title: "Added offline", priority: 3 });
+			expect(find(cache, check)).toMatchObject({ status: "done" });
+			expect(find(cache, carry)).toMatchObject({ outcome: "carried", carriedFrom: "2026-10-17" });
+			expect(find(cache, edit)).toMatchObject({ title: "Edited offline", due: "2026-10-23" });
+			expect(readQueue(defaultQueuePath(cache.file)).items.map((item) => item.op)).toEqual([
+				"add",
+				"addFollowup",
+				"outcome",
+				"outcome",
+				"resolve",
+				"edit",
+			]);
+			expect((await tile(list)).sync).toMatchObject({
+				configured: true,
+				pending: 6,
+				rejected: 0,
+				lastError: { code: "unreachable" },
+			});
+			// Priority edits keep their own rule: none while changes wait.
+			expect(await post({ action: "setPriority", id: edit, priority: 2 })).toMatchObject({
+				status: 409,
+				json: { error: "sync_pending_edits_first" },
+			});
+			expect(await post({ action: "sync" })).toMatchObject({
+				status: 503,
+				json: { error: "sync_unreachable", message: expect.stringContaining("could not be reached") },
+			});
+			expect((await tile(list)).sync).toMatchObject({ pending: 6, lastError: { code: "sync_unreachable" } });
+
+			await portal.startService();
+			const synced = await post({ action: "sync" });
+			expect(synced).toMatchObject({
+				status: 200,
+				json: { ok: true, replayed: 6, rejected: 0, remaining: 0, pulled: 6, revision: remote.read().revision },
+			});
+			expect(cache.read()).toEqual(remote.read());
+			expect(remote.read().items[0]).toMatchObject({ id: itemOf(added).id, title: "Added offline", kind: "task" });
+			expect(find(remote, itemOf(followup).id)).toMatchObject({
+				kind: "followup",
+				status: "waiting",
+				waitingOn: "Ada",
+			});
+			expect(find(remote, check)).toMatchObject({ status: "done", outcome: "done" });
+			expect(find(remote, carry)).toMatchObject({ outcome: "carried", carriedFrom: "2026-10-17" });
+			expect(find(remote, resolve)).toMatchObject({ status: "done", resolution: "Replied." });
+			expect(find(remote, edit)).toMatchObject({ title: "Edited offline", due: "2026-10-23" });
+			const sync = (await tile(list)).sync;
+			expect(sync).toMatchObject({ configured: true, pending: 0, rejected: 0, lastError: null });
+			expect(sync.lastSyncedAt).not.toBeNull();
+			// A second sync has nothing to send and changes nothing.
+			expect(await post({ action: "sync" })).toMatchObject({ status: 200, json: { replayed: 0, pulled: 6 } });
+			expect(cache.read()).toEqual(remote.read());
+			for (const body of [
+				{ action: "sync", extra: 1 },
+				{ action: "sync", id: check },
+			])
+				expect((await post(body)).status).toBe(400);
+		} finally {
+			await portal.close();
+		}
+	});
+
+	it("stores a derived row once, with its source, however often it is acted on", async () => {
+		const portal = await syncedPortal("sync-promote");
+		const { post, list, remote, cache, config } = portal;
+		try {
+			const rows = (await tile(list)).tasks;
+			const brief = rows.find((row) => row.title === "Settle the mandate")!;
+			const reminder = rows.find((row) => row.title.startsWith("Call the bank"))!;
+			expect([brief.inStore, brief.source.kind, reminder.inStore, reminder.source.kind]).toEqual([
+				false,
+				"brief",
+				false,
+				"reminders",
+			]);
+			expect(brief.id).toMatch(/^[a-f0-9]{64}$/u);
+
+			// Online: the brief row is completed, then the same request arrives again from a page that did not refresh.
+			const first = await post({ action: "complete", id: brief.id });
+			expect(first).toMatchObject({ status: 200, json: { mode: "remote", item: { status: "done" } } });
+			const second = await post({ action: "complete", id: brief.id });
+			expect(second.status).toBe(200);
+			expect(itemOf(second).id).toBe(itemOf(first).id);
+			// A third action uses the stored id that the refreshed page shows.
+			const shown = (await tile(list)).tasks.find((row) => row.title === "Settle the mandate")!;
+			expect(shown).toMatchObject({ id: itemOf(first).id, inStore: true, status: "done" });
+			expect((await post({ action: "edit", id: shown.id, set: { title: "Settle the mandate now" } })).status).toBe(
+				200,
+			);
+			const briefItems = remote.read().items.filter((item) => item.title.startsWith("Settle the mandate"));
+			expect(briefItems).toHaveLength(1);
+			expect(briefItems[0]).toMatchObject({
+				id: itemOf(first).id,
+				status: "done",
+				source: { kind: "brief", displayRef: brief.source.displayRef, briefDate: "2026-10-17" },
+				fingerprint: taskFingerprint("brief", "Settle the mandate"),
+			});
+
+			// Offline: the reminder row is edited twice. The row is stored and edited in the cache, and both are queued.
+			await portal.stopService();
+			const offline = await post({ action: "edit", id: reminder.id, set: { owner: "Ada" } });
+			expect(offline).toMatchObject({ status: 200, json: { mode: "queued", item: { owner: "Ada" } } });
+			const again = await post({ action: "outcome", id: reminder.id, outcome: "carried" });
+			expect(again).toMatchObject({ status: 200, json: { mode: "queued" } });
+			expect(itemOf(again).id).toBe(itemOf(offline).id);
+			expect(readQueue(defaultQueuePath(cache.file)).items.map((item) => item.op)).toEqual([
+				"promote",
+				"edit",
+				"outcome",
+			]);
+			await portal.startService();
+			expect(await syncTasks({ tasksFile: cache.file, config })).toMatchObject({ replayed: 3, rejected: 0 });
+			expect(cache.read()).toEqual(remote.read());
+			const reminders = remote.read().items.filter((item) => item.title.startsWith("Call the bank"));
+			expect(reminders).toHaveLength(1);
+			expect(reminders[0]).toMatchObject({
+				id: itemOf(offline).id,
+				owner: "Ada",
+				outcome: "carried",
+				kind: "followup",
+				source: { kind: "reminders", briefDate: null },
+			});
+			expect(remote.read().items).toHaveLength(2);
+			const merged = (await tile(list)).tasks.filter((row) => row.title.startsWith("Call the bank"));
+			expect(merged).toMatchObject([{ id: itemOf(offline).id, inStore: true, group: "other" }]);
+			// Two requests for one derived row at the same time store it once.
+			const budget = (await tile(list)).tasks.find((row) => row.title === "Approve the budget")!;
+			expect(budget.inStore).toBe(false);
+			const pair = await Promise.all([
+				post({ action: "edit", id: budget.id, set: { owner: "Ada" } }),
+				post({ action: "edit", id: budget.id, set: { waitingOn: "the numbers" } }),
+			]);
+			expect(pair.map((response) => response.status)).toEqual([200, 200]);
+			expect(itemOf(pair[0]).id).toBe(itemOf(pair[1]).id);
+			const budgets = remote.read().items.filter((item) => item.title === "Approve the budget");
+			expect(budgets).toMatchObject([{ owner: "Ada", waitingOn: "the numbers", source: { kind: "brief" } }]);
+			expect(cache.read()).toEqual(remote.read());
+			expect(remote.read().items).toHaveLength(3);
+			// A derived id that names no row is refused, and nothing is stored for it.
+			expect(await post({ action: "complete", id: "f".repeat(64) })).toMatchObject({
+				status: 400,
+				json: { error: "task_missing" },
+			});
+			expect(remote.read().items).toHaveLength(3);
+		} finally {
+			await portal.close();
+		}
+	});
+
+	it("refuses an edit with service_too_old against a service without capabilities, and changes nothing", async () => {
+		const fixture = await buildPortalHome("sync-too-old");
+		const dir = tempDir("sync-too-old-service");
+		const cache = new TasksState(join(dir, "cache.json"), () => FIXTURE_NOW);
+		const item = cache.add({ title: "Stay as you are" });
+		const requests: string[] = [];
+		// A service from before API 2: its health answer has no capabilities.
+		const old = createServer((request, response) => {
+			requests.push(`${request.method} ${request.url}`);
+			response.setHeader("content-type", "application/json");
+			response.end(JSON.stringify({ ok: true }));
+		});
+		await new Promise<void>((done) => old.listen(0, "127.0.0.1", done));
+		const config = {
+			endpoint: `http://127.0.0.1:${(old.address() as AddressInfo).port}`,
+			tokenFile: join(dir, "credential"),
+		};
+		writeFileSync(config.tokenFile, "fixture-credential", { mode: 0o600 });
+		const status = new TasksSyncStatus();
+		const { server, post, list } = await start(fixture.home, cache, () => config, status);
+		try {
+			const before = readFileSync(cache.file);
+			const refused = await post({ action: "edit", id: item.id, set: { title: "Changed" } });
+			expect(refused).toMatchObject({
+				status: 409,
+				json: { error: "service_too_old", message: expect.stringContaining("too old") },
+			});
+			expect((refused.json as { message: string }).message).toContain("edit");
+			expect(readFileSync(cache.file)).toEqual(before);
+			expect(readQueue(defaultQueuePath(cache.file)).items).toEqual([]);
+			// Only the health route was read: no change was sent.
+			expect(requests).toEqual(["GET /v1/health"]);
+			expect((await tile(list)).sync).toMatchObject({
+				configured: true,
+				pending: 0,
+				lastError: { code: "service_too_old" },
+				revision: 1,
+			});
+		} finally {
+			await server.close();
+			old.closeAllConnections();
+			await new Promise((done) => old.close(done));
+		}
+	});
+
+	it("reports the sync state of the tasks tile in each state", async () => {
+		const fixture = await buildPortalHome("sync-tile-local");
+		const local = new TasksState(join(fixture.home, "tasks.json"), () => FIXTURE_NOW);
+		const unsynced = await start(fixture.home, local);
+		try {
+			expect((await tile(unsynced.list)).sync).toEqual({
+				configured: false,
+				lastSyncedAt: null,
+				pending: 0,
+				rejected: 0,
+				lastError: null,
+				revision: 0,
+			});
+			expect((await unsynced.post({ action: "add", title: "Local only" })).json).toMatchObject({ mode: "local" });
+			expect((await tile(unsynced.list)).sync).toMatchObject({ configured: false, pending: 0, revision: 1 });
+			expect(await unsynced.post({ action: "sync" })).toMatchObject({
+				status: 409,
+				json: { error: "sync_unconfigured" },
+			});
+			expect((await tile(unsynced.list)).sync.lastError).toBeNull();
+		} finally {
+			await unsynced.server.close();
+		}
+
+		const portal = await syncedPortal("sync-tile", (remote) => {
+			remote.add({ title: "Here" });
+		});
+		const { post, list, cache, remote } = portal;
+		try {
+			// Set up, never synced by this cache.
+			expect((await tile(list)).sync).toEqual({
+				configured: true,
+				lastSyncedAt: null,
+				pending: 0,
+				rejected: 0,
+				lastError: null,
+				revision: 1,
+			});
+			expect((await post({ action: "sync" })).status).toBe(200);
+			const synced = (await tile(list)).sync;
+			expect(synced).toMatchObject({ pending: 0, rejected: 0, lastError: null, revision: 1 });
+			expect(new Date(synced.lastSyncedAt!).toISOString()).toBe(synced.lastSyncedAt);
+
+			// A queued change that the service refuses for good moves to the rejected file.
+			const missing = randomUUID();
+			writeQueue(defaultQueuePath(cache.file), { version: 1, items: [{ op: "resolve", id: missing }] });
+			expect((await tile(list)).sync).toMatchObject({ pending: 1, rejected: 0 });
+			expect(await post({ action: "sync" })).toMatchObject({
+				status: 200,
+				json: { replayed: 0, rejected: 1, remaining: 0 },
+			});
+			expect(readRejected(defaultRejectedPath(cache.file)).items).toMatchObject([
+				{ code: "task_missing", mutation: { op: "resolve", id: missing } },
+			]);
+			expect((await tile(list)).sync).toMatchObject({ pending: 0, rejected: 1, lastError: null });
+
+			// A token that the service refuses is not the portal's own 401, which would sign the page out.
+			writeFileSync(portal.config.tokenFile, "wrong-credential", { mode: 0o600 });
+			expect(await post({ action: "add", title: "Refused" })).toMatchObject({
+				status: 409,
+				json: { error: "sync_unauthorized", message: expect.stringContaining("token") },
+			});
+			expect(remote.read().items.map((entry) => entry.title)).toEqual(["Here"]);
+			expect(cache.read().items.map((entry) => entry.title)).toEqual(["Here"]);
+			expect((await tile(list)).sync).toMatchObject({ pending: 0, lastError: { code: "sync_unauthorized" } });
+			// The next write that reaches the service clears the failure.
+			writeFileSync(portal.config.tokenFile, "fixture-credential", { mode: 0o600 });
+			expect((await post({ action: "add", title: "Accepted" })).status).toBe(200);
+			expect((await tile(list)).sync).toMatchObject({ lastError: null, rejected: 1 });
+
+			// A queue file that cannot be read is named, and counts as nothing waiting.
+			writeFileSync(defaultQueuePath(cache.file), "{", { mode: 0o600 });
+			expect((await tile(list)).sync).toMatchObject({ pending: 0, lastError: { code: "invalid_queue" } });
+			expect(await post({ action: "add", title: "Not now" })).toMatchObject({
+				status: 503,
+				json: { error: "invalid_queue" },
+			});
+		} finally {
+			await portal.close();
+		}
+	});
+
+	it("shows a stored meeting follow-up in the primary group", async () => {
+		const fixture = await buildPortalHome("sync-meeting-group");
+		const tasks = new TasksState(join(fixture.home, "tasks.json"), () => FIXTURE_NOW);
+		tasks.ingest(
+			[
+				{
+					title: "Send the terms to Ada",
+					status: "todo",
+					owner: "Ada",
+					due: null,
+					line: 1,
+					fingerprint: taskFingerprint("meeting", "Send the terms to Ada"),
+					displayRef: "meeting 16 Oct",
+					kind: "followup",
+				},
+			],
+			{ kind: "meeting", path: "meetings/2026/Oct/16-sync.md", displayRef: "meeting 16 Oct", briefDate: null },
+		);
+		const { server, list } = await start(fixture.home, tasks);
+		try {
+			const row = (await tile(list)).tasks.find((entry) => entry.title === "Send the terms to Ada");
+			expect(row).toMatchObject({
+				group: "primary",
+				inStore: true,
+				kind: "followup",
+				source: { kind: "meeting" },
+				createdAt: FIXTURE_NOW.toISOString(),
+				dueAuthority: null,
+				chaseCount: 0,
+				captureKind: null,
+			});
+			// A reminder that is only in its Markdown file stays in the other group.
+			expect((await tile(list)).tasks.find((entry) => entry.title.startsWith("Call the bank"))).toMatchObject({
+				group: "other",
+				inStore: false,
+			});
+		} finally {
+			await server.close();
+		}
+	});
 });

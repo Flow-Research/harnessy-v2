@@ -295,7 +295,8 @@ export const PORTAL_ROUTES: ReadonlyArray<PortalRoute> = [
 		method: "POST",
 		path: "/v1/tasks/action",
 		operationId: "tasksAction",
-		summary: "Check off, add, insert, reorder, set priority or record an outcome in the local task store",
+		summary:
+			"Add, insert, edit, check off, resolve, reorder, set priority or record an outcome for a task through task sync, or run a sync",
 		auth: "tasks",
 		schema: null,
 	},
