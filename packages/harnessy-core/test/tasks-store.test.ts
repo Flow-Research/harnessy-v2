@@ -422,6 +422,24 @@ describe("ingest protections", () => {
 		expect(next.items[1]!.id).not.toBe(done!.id);
 	});
 
+	it("mints a new id when the given id belongs to another item, and does not refuse the batch", () => {
+		const { state } = stateFile("taken-id");
+		const other = state.add({ title: "Another item" });
+		const candidates = candidatesFromExtracted("brief", extractBriefTasks(briefText), "brief").slice(0, 2);
+		const result = state.ingest(
+			[
+				{ ...candidates[0]!, id: other.id },
+				{ ...candidates[1]!, id: "16161616-1616-4616-8616-161616161616" },
+			],
+			brief("2026-11-27"),
+		);
+		expect(result.created).toBe(2);
+		expect(result.items[0]!.id).not.toBe(other.id);
+		expect(result.items[1]!.id).toBe("16161616-1616-4616-8616-161616161616");
+		expect(new Set(state.read().items.map((item) => item.id)).size).toBe(3);
+		expect(state.read().items[0]).toMatchObject({ id: other.id, title: "Another item" });
+	});
+
 	it("marks a due date taken from the source as a candidate", () => {
 		const { state } = stateFile("candidate-due");
 		const dated = first().map((candidate) => ({ ...candidate, due: "2026-12-05" }));
@@ -530,8 +548,11 @@ describe("edit", () => {
 		expect(state.edit(item.id, first)).toMatchObject({ chasedAt: "2026-11-27", chaseCount: 2 });
 		expect(state.edit(item.id, second)).toMatchObject({ chasedAt: "2026-11-27", chaseCount: 2 });
 		expect(state.read().revision).toBe(revision);
-		// The clock of this store says 27 November in Lagos: a later day has not happened.
-		expect(() => state.edit(item.id, { chased: "2026-11-28" })).toThrow("invalid_chased");
+		// The clock of this store says 27 November in Lagos. One day ahead is accepted, because the clock of
+		// the sender can be a little ahead at midnight. A later day is refused.
+		expect(() => state.edit(item.id, { chased: "2026-11-29" })).toThrow("invalid_chased");
+		const ahead = state.addFollowup({ title: "Chased just after midnight", owner: "Ada" });
+		expect(state.edit(ahead.id, { chased: "2026-11-28" })).toMatchObject({ chasedAt: "2026-11-28", chaseCount: 1 });
 		expect(state.edit(item.id, { snoozedUntil: null }).snoozedUntil).toBeNull();
 		expect(state.edit(item.id, { manualPriority: 3, pinExpiresAt: "2026-12-04T13:00:00.000Z" })).toMatchObject({
 			manualPriority: 3,

@@ -612,7 +612,8 @@ const applyEdit = (item: StoredTask, edit: TaskEdit, now: string): StoredTask =>
 		next.pinExpiresAt = edit.pinExpiresAt;
 	}
 	if (edit.chased !== undefined) {
-		if (edit.chased > lagosCalendarDate(new Date(now))) throw new TaskRefused("invalid_chased");
+		// One day of tolerance: the clock of the sender can be a little ahead of this clock at midnight.
+		if (edit.chased > taskDayAfter(lagosCalendarDate(new Date(now)), 1)) throw new TaskRefused("invalid_chased");
 		// Only a later day counts. A replay of an earlier or equal day changes nothing.
 		if (item.chasedAt === null || edit.chased > item.chasedAt) {
 			next.chasedAt = edit.chased;
@@ -1169,12 +1170,13 @@ export class TasksState {
 				if (items.length >= TASKS_MAX) throw new TaskRefused("tasks_full");
 				created += 1;
 				if (candidate.id !== undefined && !isId(candidate.id)) throw new TaskRefused("invalid_id");
-				if (candidate.id !== undefined && items.some((row) => row.id === candidate.id))
-					throw new TaskRefused("duplicate_id");
+				// The given id belongs to another stored item (this candidate did not match it). The new item gets a
+				// new id and the caller reads it from the result; the batch is not refused.
+				const idTaken = candidate.id !== undefined && items.some((row) => row.id === candidate.id);
 				const kind: TaskKind = candidate.kind ?? (source.kind === "reminders" ? "followup" : "task");
 				if (!TASK_KINDS.has(kind)) throw new TaskRefused("invalid_kind");
 				const item: StoredTask = {
-					id: candidate.id ?? randomUUID(),
+					id: candidate.id === undefined || idTaken ? randomUUID() : candidate.id,
 					title: candidate.title.slice(0, TASK_TITLE_MAX),
 					status: candidate.status,
 					owner: candidate.owner,
