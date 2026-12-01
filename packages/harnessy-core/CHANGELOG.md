@@ -287,21 +287,25 @@
   in the groups of `buildFocus`, in its order: Overdue, Due today, Chase, Next
   up, Needs a date or an owner and New since yesterday, with Waiting on others
   and Later closed below them. The header shows four counts (Overdue, Due
-  today, To chase, Mine open). A row shows the owner, the due date ("late" or
+  today, To chase, Open for me). A row shows the owner, the due date ("late" or
   "unconfirmed" in words), the age, the source and the reason. The old tabs
   are unchanged.
-- A Focus row can be marked done or dropped (with Undo for 6 seconds),
-  snoozed until tomorrow or Monday, dated, delegated and marked as chased. One
-  click confirms a captured date. The detail also pins an item to the top for
-  7 days and sets its importance (I1 to I4). Each action uses the existing
-  `complete`, `outcome` and `edit` actions of the portal.
+- A Focus row can be marked done or dropped, snoozed until tomorrow or
+  Monday, dated, delegated and marked as chased. One click confirms a captured
+  date. The detail also pins an item to the top for 7 days and sets its
+  importance (I1 to I4). Each action uses the existing `complete`, `outcome`
+  and `edit` actions of the portal.
+- Done and Drop on the Focus tab are sent after 6 seconds. Undo in that time
+  sends nothing. Another change, a sync, another tab or screen, and a hidden
+  or closed page send the waiting change immediately.
 - The Focus tab has keys: `j`/`k` or the arrow keys, Enter, `x`, `s` then `t`
   or `m`, `d`, `a`, `c`, `#`, `e`, `n` and `?`. They are off while a field has
-  the focus. Below 760 px the rows are cards, each group can close, and the
-  detail opens as a sheet.
+  the focus. An action key runs one time for each press and needs a cursor
+  that you put on a row. Below 760 px the rows are cards, each group can
+  close, and the detail opens as a sheet.
 - The tasks tile of the portal has an optional `focus` object (`FocusSchema`
   in the read model). Rows that exist only in Markdown files are not in it;
-  `otherSources` counts them. The portal reads a cached tasks response again
+  `otherSources` counts those that are yours, open and not waiting. The portal reads a cached tasks response again
   when the store file or the Lagos calendar day changes.
 
 ### Fixed

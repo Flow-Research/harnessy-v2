@@ -577,9 +577,11 @@ rules.
   login name or no name, `warnings` contains `owner_names_not_configured` and
   the tab shows one notice.
 - Only stored items are in a group. A row that exists only as a line in a
-  Markdown file is not ranked. `otherSources` is the number of such open rows,
-  and the footer of the tab links to Mine with Other sources on
-  (`#/tasks/mine/other`).
+  Markdown file is not ranked. `otherSources` is the number of such rows that
+  are yours, open and not waiting on another person. This is the filter of the
+  Mine tab. The footer of the tab says "N of your items are in other sources"
+  and links to Mine with Other sources on (`#/tasks/mine/other`), which shows
+  those rows together with your stored items.
 - The portal caches the tasks response for a short time. A change of the store
   file or of the Lagos calendar day makes the next request read it again.
 
@@ -589,7 +591,8 @@ Each action of a row uses an action that the page already had:
 | --- | --- |
 | Done | `complete` |
 | Drop | `outcome` with `dropped` |
-| Undo, after Done or Drop | `outcome` with `carried`. For a row that was `doing` or `waiting`, an `edit` with that `status` follows. |
+| Undo, after Done or Drop | Nothing is sent (see below). |
+| Undo, after Snooze | `edit` with the `snoozedUntil` that the item had before |
 | Snooze (Tomorrow, Monday) | `edit` with `snoozedUntil` |
 | Set date | `edit` with `due` and `dueAuthority: "human"`. Clear sends `due: null`. |
 | Confirm date | `edit` with the same `due` and `dueAuthority: "human"` |
@@ -598,9 +601,30 @@ Each action of a row uses an action that the page already had:
 | Pin to top, Unpin | `edit` with `manualPriority: 1` and `pinExpiresAt` 7 days ahead, or both `null` |
 | Importance | `edit` with `importance` (`I1` to `I4`, or `null`) |
 
-The outcome `carried` is the store's way to reopen an item. It sets the status
-`todo`, the outcome `carried` and `carriedFrom` to the current day. Thus an
-item that you reopen with Undo shows "carried from" on the other tabs.
+Done and Drop are delayed. The row leaves the list immediately and a notice
+with Undo shows for 6 seconds. The portal action is sent when the 6 seconds
+end. Undo cancels it, so the store never records a change that you took back.
+Only one such change waits at a time. The page sends the waiting change
+immediately in these cases:
+
+- You start another Done or Drop, or any other change (the waiting change is
+  sent first, and the other change is not sent if the waiting one is refused).
+- You start a sync.
+- You open another tab of the Tasks page.
+- You open another screen, or the page is hidden or closed
+  (`visibilitychange` to hidden, `pagehide`). This request uses `keepalive`, so
+  the browser completes it after the page is gone.
+
+While a change waits, the page does not show its row again when it reads the
+list. If the portal refuses the change when it is sent, the row comes back and
+the error shows.
+
+An action key runs one time for each key press. A key that is held down does
+not repeat an action. After a row leaves the list, no row has the cursor, and
+the action keys do nothing until you move the cursor (`j`, `k`, an arrow key,
+a click on a row, or keyboard focus in a row). The action keys are also off
+while a change is in progress and while the detail, the list of keys or the
+add form is open.
 
 Keys of the Focus tab (off while a field has the focus): `j`/`k` or the arrow
 keys move the cursor, Enter opens the detail, `x` done, `s` then `t` or `m`

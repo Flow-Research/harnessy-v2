@@ -114,7 +114,9 @@ stops a process, and it asks for confirmation first.
   edge only marks the notice.
 - Use `<output className="focus-notice">` for the result of an action that
   removed a row, with its Undo button beside the text. It stays for 6 seconds
-  and it does not cover content.
+  and it does not cover content. For an action that closes an item, send the
+  change when the 6 seconds end, so that Undo has nothing to take back. Send
+  it immediately when the user starts another change or leaves the view.
 
 ## Ranked rows (Tasks, Focus tab)
 
@@ -132,16 +134,23 @@ has an order that the server decided and several fast actions for each row.
   `focus-chip-unconfirmed` (dashed outline) says "unconfirmed". A chip that
   does something is a `<button>` with a full accessible name.
 - The done control (`focus-check`) shows an 18 px box in a target of
-  `--control-h-sm`, and 44 px on a touch screen or a phone.
+  `--control-h-sm`, and 44 px on a touch screen or a phone. The title, which
+  opens the detail, is 44 px high on a touch screen too.
 - A row menu (`focus-menu`) opens under its row from a button with
   `aria-haspopup` and `aria-expanded`. Focus moves into the menu. The arrow
   keys move between its controls, Escape closes it and returns the focus to
   its button, and a press outside closes it. Only one menu is open. The menu
   is not a floating layer, so it has a border and no shadow.
 - The keyboard cursor (`focus-cursor`) uses the shared focus ring colour with a
-  raised fill. Show it only after the user moves with the keyboard or acts on a
-  row. Screen keys must be off while a field has the focus, in a menu, in the
-  detail and in a dialog.
+  raised fill. Show it only after the user moves with the keyboard, puts the
+  keyboard focus in a row or presses a row. When a row leaves the list, no row
+  has the cursor: do not pass it to the row that takes the place. An action
+  key must run one time for each press (ignore `event.repeat`). Screen keys
+  must be off while a field has the focus, in a menu, in the detail and in a
+  dialog.
+- A row keeps `scroll-margin-block-end: var(--fab-clearance)`, so the Actions
+  button does not cover a row that scrolls into view. A row menu uses
+  `--z-sheet`, which is above the Actions button (`--z-fab`).
 - The detail uses `DetailPane`. It opens when the user asks for it, beside the
   list at 1100 px and wider, and as a sheet below.
 
