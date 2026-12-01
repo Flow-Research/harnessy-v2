@@ -11,7 +11,7 @@
  * All times are wall-clock times in Africa/Lagos, to the minute.
  */
 import { randomUUID } from "node:crypto";
-import { linkSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import * as Result from "effect/Result";
@@ -41,8 +41,6 @@ export const REMINDER_LOCK_FUTURE_MS = 60 * 1000;
 export const REMINDER_LOCK_RETRY_MS = 100;
 /** A send that started this long ago and has no outcome is taken to be lost: it may have been delivered. */
 export const REMINDER_IN_FLIGHT_STALE_MS = 2 * 60 * 1000;
-/** Africa/Lagos is UTC+01:00 all year. */
-const LAGOS_OFFSET_MINUTES = 60;
 
 export interface ReminderOptions {
 	/** The scheduled time of each slot as minutes after 00:00 in Lagos. The three must increase. */
@@ -185,15 +183,21 @@ export interface SendDigestInput {
 	readonly force?: boolean;
 	/**
 	 * True when a job that launchd started at the time of the slot makes this
-	 * call. launchd uses the time zone of the machine. The key then has the
-	 * calendar day of the machine. When the machine is not on Lagos time, the
-	 * slot is due whatever the Lagos clock says, the slot is over only when the
-	 * key of the next slot exists, and no "(late)" mark is added. When the
-	 * machine is on Lagos time the clock rules apply as usual.
+	 * call. launchd uses the time zone of the machine, so the rules then use
+	 * the clock of the machine in place of the Lagos clock: the slot times, the
+	 * late rule and the too-late rule are the same, on the local minute of the
+	 * day, and the key has the local calendar day. On a machine on Lagos time
+	 * this changes nothing.
 	 */
 	readonly scheduled?: boolean;
 	/** Minutes east of UTC of the machine, for `scheduled`. Defaults to the zone of this process at `at`. */
 	readonly localOffsetMinutes?: number;
+	/**
+	 * The clock for the mark of a send in progress. It is read when the state
+	 * lock is held, which can be long after `at` (a caller can sync between the
+	 * two). Defaults to `at`.
+	 */
+	readonly now?: () => Date;
 	readonly options?: Partial<ReminderOptions>;
 	/** Extra lines for the digest, for example a failed sync. */
 	readonly digest?: DigestOptions;
@@ -209,6 +213,12 @@ export const reminderEntryIsFinal = (entry: ReminderStateEntry | undefined): boo
 /** The calendar day of an instant in a zone that is `offsetMinutes` east of UTC. */
 export const calendarDayAtOffset = (at: Date, offsetMinutes: number): string =>
 	new Date(at.getTime() + offsetMinutes * 60_000).toISOString().slice(0, 10);
+
+/** Minutes after 00:00 of an instant in a zone that is `offsetMinutes` east of UTC. Seconds are dropped. */
+export const minuteOfDayAtOffset = (at: Date, offsetMinutes: number): number => {
+	const local = new Date(at.getTime() + offsetMinutes * 60_000);
+	return local.getUTCHours() * 60 + local.getUTCMinutes();
+};
 
 const KEY = /^(\d{4}-\d{2}-\d{2}):(morning|midday|evening):(desktop|push)$/u;
 const CODE = /^[a-z0-9_]{1,64}$/u;
@@ -230,23 +240,29 @@ export const lagosMinuteOfDay = (at: Date): number => {
 export type ReminderTiming = "not_due" | "on_time" | "late" | "too_late";
 
 /**
- * Where an instant is in a slot. Before the scheduled minute: `not_due`. From
- * the scheduled minute of the next slot: `too_late`. The evening slot has no
- * next slot, and it ends with the Lagos day. More than `lateAfterMinutes`
- * after the scheduled minute: `late`.
+ * Where a minute of the day is in a slot. Before the scheduled minute:
+ * `not_due`. From the scheduled minute of the next slot: `too_late`. The
+ * evening slot has no next slot, and it ends with the day. More than
+ * `lateAfterMinutes` after the scheduled minute: `late`.
  */
-export const reminderTiming = (
+export const reminderTimingAtMinute = (
 	slot: ReminderSlot,
-	at: Date,
+	minute: number,
 	options: Pick<ReminderOptions, "slotMinutes" | "lateAfterMinutes"> = REMINDER_DEFAULTS,
 ): ReminderTiming => {
-	const minute = lagosMinuteOfDay(at);
 	const scheduled = options.slotMinutes[slot];
 	const next = REMINDER_SLOTS[REMINDER_SLOTS.indexOf(slot) + 1];
 	if (minute < scheduled) return "not_due";
 	if (next !== undefined && minute >= options.slotMinutes[next]) return "too_late";
 	return minute - scheduled > options.lateAfterMinutes ? "late" : "on_time";
 };
+
+/** `reminderTimingAtMinute` for an instant on the Lagos clock. */
+export const reminderTiming = (
+	slot: ReminderSlot,
+	at: Date,
+	options: Pick<ReminderOptions, "slotMinutes" | "lateAfterMinutes"> = REMINDER_DEFAULTS,
+): ReminderTiming => reminderTimingAtMinute(slot, lagosMinuteOfDay(at), options);
 
 const isEntry = (value: unknown): value is ReminderStateEntry => {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -350,17 +366,93 @@ export const recentReminderEntries = (
 		});
 };
 
-/** One word for an entry: `sent`, `unconfirmed`, `failed`, `empty`, `too_late`, `in_progress` or `retrying`. */
-export const reminderEntryStatus = (
+export type ReminderViewStatus = "sent" | "unconfirmed" | "failed" | "skipped" | "retrying" | "in_progress";
+
+/** One key as a reader sees it. It has no task text. */
+export interface ReminderEntryView {
+	readonly key: string;
+	readonly day: string;
+	readonly slot: ReminderSlot;
+	readonly channel: ReminderChannel;
+	readonly status: ReminderViewStatus;
+	/** Why a key was skipped: `empty` or `too_late`. */
+	readonly reason?: "empty" | "too_late";
+	/** The code of the last failure. `interrupted` for a send that never recorded an outcome. */
+	readonly code?: string;
+	readonly attempts?: number;
+	readonly late?: true;
+	/** The time of the send, of the skip, or of the last attempt, as the status says. */
+	readonly at?: string;
+}
+
+/** The clock of the reader, in the zone of the keys: the calendar day, the minute of the day and the instant. */
+export interface ReminderViewClock {
+	readonly day: string;
+	readonly minute: number;
+	readonly now: Date;
+	readonly slotMinutes?: Readonly<Record<ReminderSlot, number>>;
+}
+
+/**
+ * The status of one entry at the time of a read. The state file is not
+ * changed. Two states are worked out here, because the run that would record
+ * them can be a day away or never come:
+ * - attempts and no outcome, and the slot is over (the next slot started, or
+ *   the day ended): `failed`;
+ * - a send in progress for more than 2 minutes with no outcome: `unconfirmed`
+ *   when it was the first attempt, and `retrying` or `failed` when an attempt
+ *   that failed is on record (the next run then tries again).
+ */
+export const reminderEntryView = (
+	key: string,
 	entry: ReminderStateEntry,
-): "sent" | "unconfirmed" | "failed" | "empty" | "too_late" | "in_progress" | "retrying" =>
-	entry.skipped !== undefined
-		? entry.skipped
-		: entry.sentAt !== undefined
-			? (entry.sent ?? "sent")
-			: entry.inFlight !== undefined
-				? "in_progress"
-				: "retrying";
+	clock: ReminderViewClock,
+): ReminderEntryView | undefined => {
+	const parts = KEY.exec(key);
+	if (parts === null) return undefined;
+	const day = parts[1]!;
+	const slot = parts[2] as ReminderSlot;
+	const base = { key, day, slot, channel: parts[3] as ReminderChannel };
+	const late = entry.late === true ? { late: true as const } : {};
+	const attempts = entry.attempts === undefined ? {} : { attempts: entry.attempts };
+	const code = entry.lastError === undefined ? {} : { code: entry.lastError };
+	if (entry.skipped === "failed") return { ...base, status: "failed", ...code, ...attempts, at: entry.skippedAt };
+	if (entry.skipped !== undefined) return { ...base, status: "skipped", reason: entry.skipped, at: entry.skippedAt };
+	if (entry.sentAt !== undefined)
+		return {
+			...base,
+			status: entry.sent ?? "sent",
+			...(entry.sent === undefined ? {} : code),
+			...late,
+			at: entry.sentAt,
+		};
+	const slotMinutes = clock.slotMinutes ?? REMINDER_DEFAULTS.slotMinutes;
+	const next = REMINDER_SLOTS[REMINDER_SLOTS.indexOf(slot) + 1];
+	const over = day < clock.day || (day === clock.day && next !== undefined && clock.minute >= slotMinutes[next]);
+	const tried = (entry.attempts ?? 0) > 0;
+	const retry: ReminderEntryView = {
+		...base,
+		status: over ? "failed" : "retrying",
+		...code,
+		...attempts,
+		...(entry.lastAttemptAt === undefined ? {} : { at: entry.lastAttemptAt }),
+	};
+	if (entry.inFlight === undefined) return retry;
+	if (Math.abs(clock.now.getTime() - Date.parse(entry.inFlight)) <= REMINDER_IN_FLIGHT_STALE_MS)
+		return { ...base, status: "in_progress", ...attempts, at: entry.inFlight };
+	return tried ? retry : { ...base, status: "unconfirmed", code: "interrupted", at: entry.inFlight };
+};
+
+/** The views of the keys of the last `days` days up to the day after the day of the clock, oldest key first. */
+export const reminderStatusView = (
+	state: ReminderState,
+	clock: ReminderViewClock,
+	days: number,
+): ReadonlyArray<ReminderEntryView> =>
+	// A key can have the day after the day of the clock when the two are in different zones.
+	recentReminderEntries(state, taskDayAfter(clock.day, 1), days + 1).flatMap(
+		({ key }) => reminderEntryView(key, state.entries[key]!, clock) ?? [],
+	);
 
 /** Write the state through a temporary file and a rename, with mode 0600. Keys older than `keepDays` are dropped. */
 const writeReminderState = (file: string, state: ReminderState, day: string, keepDays: number): void => {
@@ -389,13 +481,15 @@ const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
  * with a new try each 100 ms, for at most `waitMs`. The result is then
  * `state_busy`, or `state_unwritable` when the lock file cannot be made.
  *
- * The lock file holds a token of this call and the time. The lock is removed
- * only when it still holds that token. A lock older than
- * `REMINDER_LOCK_STALE_MS`, or with a time more than a minute in the future
- * (the clock moved back), is from a process that died. Such a lock is moved
- * aside with one rename, so only one process takes it over. If the file that
- * was moved is not the stale one that was seen, it is a new lock of another
- * process, and it is put back.
+ * The lock is made only with an exclusive create. The file holds a token of
+ * this call and the time, and it is removed only when it still holds that
+ * token. A lock older than `REMINDER_LOCK_STALE_MS`, or with a time more than
+ * a minute in the future (the clock moved back), is from a process that died.
+ * A call removes such a lock in this way: it reads the lock again, and if it
+ * still holds the same stale token, it renames the file to a name made from
+ * that token and deletes it. If the rename fails, another process took the
+ * stale lock, and this call tries the exclusive create again like any other
+ * waiter. A lock is never put back.
  */
 const withStateLock = async <A>(
 	stateFile: string,
@@ -423,19 +517,17 @@ const withStateLock = async <A>(
 				if (read() === undefined) return { held: false, code: "state_unwritable" };
 			}
 		} else {
-			const stamp = Number(seen.trim().split(" ")[1]);
+			const [owner = "", time] = seen.trim().split(" ");
+			const stamp = Number(time);
 			const made = Number.isFinite(stamp)
 				? stamp
 				: (Result.getOrUndefined(Result.try(() => statSync(lock).mtimeMs)) ?? 0);
 			const now = Date.now();
 			if (now - made > REMINDER_LOCK_STALE_MS || made - now > REMINDER_LOCK_FUTURE_MS) {
-				const aside = `${lock}.stale.${randomUUID()}`;
-				if (Result.isSuccess(Result.try(() => renameSync(lock, aside)))) {
-					const moved = Result.getOrUndefined(Result.try(() => readFileSync(aside, "utf8")));
-					// `link` fails when a lock exists, so it cannot replace the lock of a third process.
-					if (moved !== seen) Result.try(() => linkSync(aside, lock));
+				// The name comes from the stale token, so two processes that saw the same stale lock use one name.
+				const aside = `${lock}.stale.${owner.replace(/[^A-Za-z0-9-]/gu, "").slice(0, 64) || "unknown"}`;
+				if (read() === seen && Result.isSuccess(Result.try(() => renameSync(lock, aside))))
 					Result.try(() => unlinkSync(aside));
-				}
 				continue;
 			}
 		}
@@ -486,6 +578,8 @@ const desktopBody = (summary: string, lines: ReadonlyArray<string>, pushBody: st
  * records the outcome. A second call that finds a mark younger than 2 minutes
  * gives `in_progress` and sends nothing. A mark older than that has no
  * outcome: the send may have been delivered, so the key becomes `unconfirmed`.
+ * The exception is a key with an attempt that failed on record: its old mark
+ * is from another refused try, and the key is tried again.
  *
  * If the state file cannot be read or written, or the lock stays held,
  * nothing is sent and each channel fails with `state_unreadable`,
@@ -497,9 +591,10 @@ export const sendDigest = async (input: SendDigestInput): Promise<SendDigestResu
 	const options: ReminderOptions = { ...REMINDER_DEFAULTS, ...input.options };
 	const { slot, focus, at } = input;
 	const localOffset = input.localOffsetMinutes ?? -at.getTimezoneOffset();
+	// launchd starts a job by the clock of the machine. A scheduled run is judged by that clock, with the same rules.
 	const day = input.scheduled === true ? calendarDayAtOffset(at, localOffset) : lagosCalendarDate(at);
-	// A job that launchd started in another time zone cannot be judged by the Lagos clock.
-	const byKeys = input.scheduled === true && localOffset !== LAGOS_OFFSET_MINUTES;
+	const minute = input.scheduled === true ? minuteOfDayAtOffset(at, localOffset) : lagosMinuteOfDay(at);
+	const clock = input.now ?? (() => at);
 	const channels = REMINDER_CHANNELS.filter((channel) => input.channels.includes(channel));
 	const digest = renderDigest(focus, slot, "text", input.digest);
 	const result = (results: ReadonlyArray<ReminderChannelResult>): SendDigestResult => ({
@@ -552,13 +647,12 @@ export const sendDigest = async (input: SendDigestInput): Promise<SendDigestResu
 		return result(results);
 	}
 
-	const timing = byKeys ? "on_time" : reminderTiming(slot, at, options);
+	const timing = reminderTimingAtMinute(slot, minute, options);
 	// Before the slot nothing is recorded, so the state file is not needed and is not made.
 	if (timing === "not_due")
 		return result(channels.map((channel) => ({ channel, status: "skipped", reason: "not_due" })));
 	const late = timing === "late";
 	const now = at.toISOString();
-	const nextSlot = REMINDER_SLOTS[REMINDER_SLOTS.indexOf(slot) + 1];
 	const load = () => Result.try(() => readReminderState(input.stateFile));
 	const save = (entries: Readonly<Record<string, ReminderStateEntry>>) =>
 		Result.isSuccess(
@@ -585,26 +679,29 @@ export const sendDigest = async (input: SendDigestInput): Promise<SendDigestResu
 				continue;
 			}
 			if (entry?.inFlight !== undefined) {
-				const age = at.getTime() - Date.parse(entry.inFlight);
-				if (age >= 0 && age <= REMINDER_IN_FLIGHT_STALE_MS) {
+				// The clock is read now, with the lock held: `at` can be minutes old.
+				const age = Math.abs(clock().getTime() - Date.parse(entry.inFlight));
+				if (age <= REMINDER_IN_FLIGHT_STALE_MS) {
 					skip("in_progress");
 					continue;
 				}
-				// The send started and never recorded an outcome. It may have been delivered.
-				const { inFlight, ...rest } = entry;
-				entries[key] = { ...rest, sentAt: inFlight, sent: "unconfirmed", lastError: "interrupted" };
-				results.set(channel, { channel, status: "unconfirmed", code: "interrupted", recorded: true });
-				continue;
+				if ((entry.attempts ?? 0) === 0) {
+					// The send started and never recorded an outcome. It may have been delivered.
+					const { inFlight, ...rest } = entry;
+					entries[key] = { ...rest, sentAt: inFlight, sent: "unconfirmed", lastError: "interrupted" };
+					results.set(channel, { channel, status: "unconfirmed", code: "interrupted", recorded: true });
+					continue;
+				}
+				// An attempt that failed is on record for this key, so the key is one that the service refuses.
+				// The old mark is from such a try. The key is tried again below.
 			}
-			const over = byKeys
-				? nextSlot !== undefined && entries[reminderKey(day, nextSlot, channel)] !== undefined
-				: timing === "too_late";
-			const skipped = over ? "too_late" : slot === "midday" && digest.empty ? "empty" : undefined;
+			const skipped = timing === "too_late" ? "too_late" : slot === "midday" && digest.empty ? "empty" : undefined;
 			if (skipped !== undefined) {
 				// A slot that ends after a failed attempt is a failed reminder, not a late one.
 				const failed = skipped === "too_late" && (entry?.attempts ?? 0) > 0;
+				const { inFlight: _stale, ...kept } = entry ?? { snapshotId: focus.snapshotId };
 				entries[key] = {
-					...entry,
+					...kept,
 					skipped: failed ? "failed" : skipped,
 					skippedAt: now,
 					snapshotId: focus.snapshotId,
@@ -627,7 +724,7 @@ export const sendDigest = async (input: SendDigestInput): Promise<SendDigestResu
 				skip("retry_wait");
 				continue;
 			}
-			entries[key] = { ...entry, snapshotId: focus.snapshotId, inFlight: now };
+			entries[key] = { ...entry, snapshotId: focus.snapshotId, inFlight: clock().toISOString() };
 			toSend.push(channel);
 		}
 		// A state file that cannot be written would let the next run send again. Find that out before a send.
@@ -644,43 +741,52 @@ export const sendDigest = async (input: SendDigestInput): Promise<SendDigestResu
 
 	// Step 3, under the lock again: record each outcome.
 	if (toSend.length > 0) {
-		const recorded = await withStateLock(input.stateFile, options.lockWaitMs, () => {
-			const loaded = load();
-			if (Result.isFailure(loaded)) return undefined;
-			const entries: Record<string, ReminderStateEntry> = { ...loaded.success.entries };
-			const finals = new Map<ReminderChannel, { readonly attempts: number; readonly final: boolean }>();
-			for (const channel of toSend) {
-				const key = reminderKey(day, slot, channel);
-				const outcome = outcomes.get(channel)!;
-				const { inFlight: _inFlight, ...previous } = entries[key] ?? { snapshotId: focus.snapshotId };
-				const mark = late ? { late: true as const } : {};
-				if (outcome.ok) {
-					entries[key] = { sentAt: now, snapshotId: focus.snapshotId, ...mark };
-				} else if (outcome.delivery === "unknown") {
-					entries[key] = {
-						...previous,
-						sentAt: now,
-						sent: "unconfirmed",
-						snapshotId: focus.snapshotId,
-						lastError: outcome.code,
-						...mark,
-					};
-				} else {
-					const attempts = (previous.attempts ?? 0) + 1;
-					const final = attempts >= options.attemptsMax;
-					entries[key] = {
-						...previous,
-						snapshotId: focus.snapshotId,
-						attempts,
-						lastAttemptAt: now,
-						lastError: outcome.code,
-						...(final ? { skipped: "failed" as const, skippedAt: now } : {}),
-					};
-					finals.set(channel, { attempts, final });
+		const record = () =>
+			withStateLock(input.stateFile, options.lockWaitMs, () => {
+				const loaded = load();
+				if (Result.isFailure(loaded)) return undefined;
+				const entries: Record<string, ReminderStateEntry> = { ...loaded.success.entries };
+				const finals = new Map<ReminderChannel, { readonly attempts: number; readonly final: boolean }>();
+				for (const channel of toSend) {
+					const key = reminderKey(day, slot, channel);
+					const outcome = outcomes.get(channel)!;
+					const { inFlight: _inFlight, ...previous } = entries[key] ?? { snapshotId: focus.snapshotId };
+					const mark = late ? { late: true as const } : {};
+					if (outcome.ok) {
+						entries[key] = { sentAt: now, snapshotId: focus.snapshotId, ...mark };
+					} else if (outcome.delivery === "unknown") {
+						entries[key] = {
+							...previous,
+							sentAt: now,
+							sent: "unconfirmed",
+							snapshotId: focus.snapshotId,
+							lastError: outcome.code,
+							...mark,
+						};
+					} else {
+						const attempts = (previous.attempts ?? 0) + 1;
+						const final = attempts >= options.attemptsMax;
+						entries[key] = {
+							...previous,
+							snapshotId: focus.snapshotId,
+							attempts,
+							lastAttemptAt: now,
+							lastError: outcome.code,
+							...(final ? { skipped: "failed" as const, skippedAt: now } : {}),
+						};
+						finals.set(channel, { attempts, final });
+					}
 				}
-			}
-			return save(entries) ? finals : undefined;
+				return save(entries) ? finals : undefined;
+			});
+		let recorded = await record();
+		// A mark that stays would later count as "may have been delivered". For a send that certainly
+		// delivered nothing that would lose the reminder, so the record step gets a second wait.
+		const refused = toSend.some((channel) => {
+			const outcome = outcomes.get(channel)!;
+			return !outcome.ok && outcome.delivery === "none";
 		});
+		if (!recorded.held && refused) recorded = await record();
 		const finals = recorded.held ? recorded.value : undefined;
 		for (const channel of toSend) {
 			const outcome = outcomes.get(channel)!;
@@ -696,7 +802,8 @@ export const sendDigest = async (input: SendDigestInput): Promise<SendDigestResu
 				results.set(channel, {
 					channel,
 					status: "failed",
-					code: outcome.code,
+					// The attempt could not be recorded. The code says so, and the next run can try again.
+					code: finals === undefined ? "state_busy" : outcome.code,
 					...finals?.get(channel),
 				});
 		}
