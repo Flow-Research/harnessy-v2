@@ -1,11 +1,13 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
 	buildFocus,
+	calendarDayAtOffset,
 	lagosMinuteOfDay,
+	REMINDER_DEFAULTS,
 	type ReminderChannel,
 	type ReminderMessage,
 	type ReminderSender,
@@ -31,16 +33,25 @@ const items = [
 ];
 const focusAt = (at: Date, slot: ReminderSlot, list = items) => buildFocus(storeOf(list), at, { ownerNames: me, slot });
 
+type Outcome = Awaited<ReturnType<ReminderSender>>;
+const none = (code: string): Outcome => ({ ok: false, code, delivery: "none" });
+const unknown = (code: string): Outcome => ({ ok: false, code, delivery: "unknown" });
+
 const setup = (prefix = "harnessy-reminders-") => {
 	const stateFile = join(mkdtempSync(join(tmpdir(), prefix)), "reminders-state.json");
 	const sent: Array<{ readonly channel: ReminderChannel } & ReminderMessage> = [];
-	const fail: Partial<Record<ReminderChannel, string>> = {};
+	/** What each channel answers. A channel that is not here delivers and answers ok. */
+	const fail: Partial<Record<ReminderChannel, Outcome>> = {};
+	const calls: ReminderChannel[] = [];
 	const sender =
 		(channel: ReminderChannel): ReminderSender =>
 		async (message) => {
-			if (fail[channel] !== undefined) return { ok: false, code: fail[channel] };
-			sent.push({ channel, ...message });
-			return { ok: true };
+			calls.push(channel);
+			const outcome = fail[channel];
+			// A failure with an unknown delivery is one where the reminder did arrive.
+			if (outcome === undefined || (!outcome.ok && outcome.delivery === "unknown"))
+				sent.push({ channel, ...message });
+			return outcome ?? { ok: true };
 		};
 	const run = (slot: SendDigestInput["slot"], at: Date, over: Partial<SendDigestInput> = {}, list = items) =>
 		sendDigest({
@@ -52,16 +63,19 @@ const setup = (prefix = "harnessy-reminders-") => {
 			senders: { desktop: sender("desktop"), push: sender("push") },
 			...over,
 		});
-	return { stateFile, sent, fail, run };
+	const entries = () => readReminderState(stateFile).entries;
+	return { stateFile, sent, fail, calls, run, entries };
 };
 
 const statuses = (result: Awaited<ReturnType<typeof sendDigest>>) =>
 	result.channels.map((entry) =>
 		entry.status === "sent"
 			? `${entry.channel}:sent${entry.late ? ":late" : ""}`
-			: entry.status === "skipped"
-				? `${entry.channel}:skipped:${entry.reason}`
-				: `${entry.channel}:failed:${entry.code}`,
+			: entry.status === "unconfirmed"
+				? `${entry.channel}:unconfirmed:${entry.code}`
+				: entry.status === "skipped"
+					? `${entry.channel}:skipped:${entry.reason}`
+					: `${entry.channel}:failed:${entry.code}${entry.final === true ? ":final" : ""}`,
 	);
 
 describe("reminder timing", () => {
@@ -129,6 +143,10 @@ describe("sendDigest", () => {
 		expect(push?.body).toContain("• Signed SOW · Tjaart is 5 days late");
 		// A loopback URL is useless on a phone, so the push has no click target.
 		expect(push).not.toHaveProperty("url");
+		expect(h.entries()["2026-12-01:morning:desktop"]).toEqual({
+			sentAt: "2026-12-01T07:00:00.000Z",
+			snapshotId: first.snapshotId,
+		});
 
 		// A second run on the same day sends nothing, also minutes later and with a changed store.
 		const again = await h.run("morning", lagos("08:07"), {}, items.slice(0, 2));
@@ -136,7 +154,7 @@ describe("sendDigest", () => {
 		expect(h.sent).toHaveLength(2);
 		// The next day has its own key.
 		expect(statuses(await h.run("morning", lagos("08:00", "2026-12-02")))).toEqual(["desktop:sent", "push:sent"]);
-		expect(Object.keys(readReminderState(h.stateFile).entries)).toEqual([
+		expect(Object.keys(h.entries())).toEqual([
 			"2026-12-01:morning:desktop",
 			"2026-12-01:morning:push",
 			"2026-12-02:morning:desktop",
@@ -176,15 +194,15 @@ describe("sendDigest", () => {
 		const nothingDue = [storedTask(1, { title: "Tidy the notes" })];
 		const skipped = await h.run("midday", lagos("13:00"), {}, nothingDue);
 		expect(statuses(skipped)).toEqual(["desktop:skipped:empty", "push:skipped:empty"]);
-		expect(readReminderState(h.stateFile).entries["2026-12-01:midday:push"]).toEqual({
+		expect(h.entries()["2026-12-01:midday:push"]).toEqual({
 			skipped: "empty",
 			skippedAt: "2026-12-01T12:00:00.000Z",
 			snapshotId: skipped.snapshotId,
 		});
 		// An item becomes due later the same day. The midday key is used, so nothing is sent.
 		expect(statuses(await h.run("midday", lagos("14:00")))).toEqual([
-			"desktop:skipped:already_sent",
-			"push:skipped:already_sent",
+			"desktop:skipped:already_skipped",
+			"push:skipped:already_skipped",
 		]);
 		expect(h.sent).toEqual([]);
 		// A midday digest that is not empty is sent.
@@ -212,7 +230,7 @@ describe("sendDigest", () => {
 			"Tasks this morning · 1 Dec (late)",
 			"Tasks this morning · 1 Dec (late)",
 		]);
-		expect(readReminderState(late.stateFile).entries["2026-12-01:morning:desktop"]).toMatchObject({ late: true });
+		expect(late.entries()["2026-12-01:morning:desktop"]).toMatchObject({ late: true });
 
 		const lastMinute = setup();
 		expect(statuses(await lastMinute.run("morning", lagos("12:59")))).toEqual([
@@ -224,14 +242,14 @@ describe("sendDigest", () => {
 		const result = await over.run("morning", lagos("13:00"));
 		expect(statuses(result)).toEqual(["desktop:skipped:too_late", "push:skipped:too_late"]);
 		expect(over.sent).toEqual([]);
-		expect(readReminderState(over.stateFile).entries["2026-12-01:morning:desktop"]).toEqual({
+		expect(over.entries()["2026-12-01:morning:desktop"]).toEqual({
 			skipped: "too_late",
 			skippedAt: "2026-12-01T12:00:00.000Z",
 			snapshotId: result.snapshotId,
 		});
 		expect(statuses(await over.run("morning", lagos("13:05")))).toEqual([
-			"desktop:skipped:already_sent",
-			"push:skipped:already_sent",
+			"desktop:skipped:already_skipped",
+			"push:skipped:already_skipped",
 		]);
 
 		const midday = setup();
@@ -257,31 +275,58 @@ describe("sendDigest", () => {
 			"push:skipped:not_due",
 		]);
 		expect(h.sent).toEqual([]);
-		expect(existsSync(h.stateFile)).toBe(false);
 		expect(readdirSync(join(h.stateFile, ".."))).toEqual([]);
 		// One minute later the slot is due.
 		expect(statuses(await h.run("morning", lagos("08:00")))).toEqual(["desktop:sent", "push:sent"]);
 	});
 
-	it("with force, sends before the time, after the slot, when empty and when already sent, and records the key", async () => {
+	it("with force only sends: it writes no key, so the real reminder of the slot is still sent", async () => {
 		const h = setup();
-		expect(statuses(await h.run("morning", lagos("07:00"), { force: true }))).toEqual(["desktop:sent", "push:sent"]);
-		expect(readReminderState(h.stateFile).entries["2026-12-01:morning:desktop"]).toEqual({
-			sentAt: "2026-12-01T06:00:00.000Z",
-			snapshotId: expect.stringMatching(/^[a-f0-9]{64}$/u),
-			forced: true,
-		});
-		// The scheduled run of that day then finds the key. It does not send a second reminder.
-		expect(statuses(await h.run("morning", lagos("08:00")))).toEqual([
-			"desktop:skipped:already_sent",
-			"push:skipped:already_sent",
+		const forced = await h.run("morning", lagos("07:00"), { force: true });
+		expect(forced.channels).toEqual([
+			{ channel: "desktop", status: "sent", late: false, recorded: false },
+			{ channel: "push", status: "sent", late: false, recorded: false },
 		]);
-		expect(statuses(await h.run("morning", lagos("08:01"), { force: true }))).toEqual(["desktop:sent", "push:sent"]);
-		expect(statuses(await h.run("morning", lagos("15:00"), { force: true }))).toEqual(["desktop:sent", "push:sent"]);
-		expect(
-			statuses(await h.run("midday", lagos("13:00"), { force: true }, [storedTask(1, { title: "Tidy the notes" })])),
-		).toEqual(["desktop:sent", "push:sent"]);
-		expect(h.sent).toHaveLength(8);
+		// No state file, no lock file, nothing at all was written.
+		expect(readdirSync(join(h.stateFile, ".."))).toEqual([]);
+		// The real 08:00 run sends.
+		expect(statuses(await h.run("morning", lagos("08:00")))).toEqual(["desktop:sent", "push:sent"]);
+		expect(h.sent).toHaveLength(4);
+
+		// A forced send after the real one sends again and leaves the state file as it is, old keys included.
+		writeFileSync(
+			h.stateFile,
+			JSON.stringify({
+				version: 1,
+				entries: {
+					...h.entries(),
+					"2026-10-01:morning:desktop": { sentAt: "2026-10-01T07:00:00.000Z", snapshotId: "abc123" },
+				},
+			}),
+		);
+		const before = readFileSync(h.stateFile, "utf8");
+		for (const [slot, time] of [
+			["morning", "08:30"],
+			["morning", "15:00"],
+			["evening", "09:00"],
+		] as const)
+			expect(statuses(await h.run(slot, lagos(time), { force: true }))).toEqual(["desktop:sent", "push:sent"]);
+		// An empty midday digest and a day in the future are forced too.
+		await h.run("midday", lagos("13:00", "2027-01-05"), { force: true }, [
+			storedTask(1, { title: "Tidy the notes" }),
+		]);
+		expect(h.sent).toHaveLength(12);
+		expect(readFileSync(h.stateFile, "utf8")).toBe(before);
+		expect(readdirSync(join(h.stateFile, ".."))).toEqual(["reminders-state.json"]);
+
+		// A forced send does not read the state file: it works when the file is damaged, and does not repair it.
+		writeFileSync(h.stateFile, "{ broken");
+		h.fail.push = none("ntfy_http_401");
+		expect(statuses(await h.run("morning", lagos("08:40"), { force: true }))).toEqual([
+			"desktop:sent",
+			"push:failed:ntfy_http_401",
+		]);
+		expect(readFileSync(h.stateFile, "utf8")).toBe("{ broken");
 	});
 
 	it("sends slot now each time and records nothing", async () => {
@@ -295,43 +340,165 @@ describe("sendDigest", () => {
 		await h.run("now", lagos("03:01"));
 		expect(h.sent).toHaveLength(4);
 		expect(existsSync(h.stateFile)).toBe(false);
-		h.fail.push = "ntfy_http_500";
+		h.fail.push = none("ntfy_http_500");
 		expect(statuses(await h.run("now", lagos("03:02")))).toEqual(["desktop:sent", "push:failed:ntfy_http_500"]);
 	});
 
-	it("keeps the other channel when one fails, records only the one that was sent, and retries on the next run", async () => {
+	it("keeps the other channel when one fails, and tries the failed one again after the gap", async () => {
 		const h = setup();
-		h.fail.desktop = "desktop_exit_1";
-		expect(statuses(await h.run("morning", lagos("08:00")))).toEqual(["desktop:failed:desktop_exit_1", "push:sent"]);
-		expect(Object.keys(readReminderState(h.stateFile).entries)).toEqual(["2026-12-01:morning:push"]);
-		expect(h.sent.map((entry) => entry.channel)).toEqual(["push"]);
-		// The next run tries only the channel that failed.
-		delete h.fail.desktop;
-		expect(statuses(await h.run("morning", lagos("08:05")))).toEqual(["desktop:sent", "push:skipped:already_sent"]);
-		expect(h.sent.map((entry) => entry.channel)).toEqual(["push", "desktop"]);
-
-		// The same with the push as the channel that fails, and with a sender that throws.
-		const other = setup();
-		other.fail.push = "ntfy_http_401";
-		expect(statuses(await other.run("evening", lagos("18:30")))).toEqual([
-			"desktop:sent",
-			"push:failed:ntfy_http_401",
+		h.fail.desktop = none("desktop_exit_1");
+		const first = await h.run("morning", lagos("08:00"));
+		expect(first.channels).toEqual([
+			{ channel: "desktop", status: "failed", code: "desktop_exit_1", attempts: 1, final: false },
+			{ channel: "push", status: "sent", late: false, recorded: true },
 		]);
-		const thrown = await other.run("evening", lagos("18:31"), {
+		expect(h.entries()).toEqual({
+			"2026-12-01:morning:desktop": {
+				snapshotId: first.snapshotId,
+				attempts: 1,
+				lastAttemptAt: "2026-12-01T07:00:00.000Z",
+				lastError: "desktop_exit_1",
+			},
+			"2026-12-01:morning:push": { sentAt: "2026-12-01T07:00:00.000Z", snapshotId: first.snapshotId },
+		});
+		// 30 seconds later is too soon. Nothing is tried.
+		delete h.fail.desktop;
+		const soon = await h.run("morning", new Date("2026-12-01T08:00:30+01:00"));
+		expect(statuses(soon)).toEqual(["desktop:skipped:retry_wait", "push:skipped:already_sent"]);
+		expect(h.calls).toEqual(["desktop", "push"]);
+		// One minute after the attempt the channel that failed is tried, and only that one.
+		expect(statuses(await h.run("morning", lagos("08:01")))).toEqual(["desktop:sent", "push:skipped:already_sent"]);
+		expect(h.sent.map((entry) => entry.channel)).toEqual(["push", "desktop"]);
+		// A success after a failure is a normal entry: the attempt fields are gone.
+		expect(h.entries()["2026-12-01:morning:desktop"]).toEqual({
+			sentAt: "2026-12-01T07:01:00.000Z",
+			snapshotId: first.snapshotId,
+		});
+		// A channel with no sender fails and can be tried again.
+		const other = setup();
+		expect(statuses(await other.run("evening", lagos("18:30"), { senders: {} }))).toEqual([
+			"desktop:failed:channel_not_configured",
+			"push:failed:channel_not_configured",
+		]);
+		expect(statuses(await other.run("evening", lagos("18:31")))).toEqual(["desktop:sent", "push:sent"]);
+	});
+
+	it("records a reminder that may have arrived as unconfirmed, at once, and never sends it again", async () => {
+		const h = setup();
+		h.fail.push = unknown("ntfy_timed_out");
+		const first = await h.run("morning", lagos("08:00"), { channels: ["push"] });
+		expect(first.channels).toEqual([
+			{ channel: "push", status: "unconfirmed", code: "ntfy_timed_out", recorded: true },
+		]);
+		expect(h.entries()["2026-12-01:morning:push"]).toEqual({
+			sentAt: "2026-12-01T07:00:00.000Z",
+			sent: "unconfirmed",
+			snapshotId: first.snapshotId,
+			lastError: "ntfy_timed_out",
+		});
+		// Every minute until the next slot: the answer is still lost, and nothing more is sent.
+		for (let minute = 8 * 60 + 1; minute < 13 * 60; minute += 1) {
+			const time = `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`;
+			expect(statuses(await h.run("morning", lagos(time), { channels: ["push"] }))).toEqual([
+				"push:skipped:already_sent",
+			]);
+		}
+		expect(h.calls).toEqual(["push"]);
+		expect(h.sent).toHaveLength(1);
+
+		// A sender that throws can have sent first. It is unconfirmed too.
+		const thrown = setup();
+		const result = await thrown.run("evening", lagos("18:30"), {
 			senders: {
+				desktop: async () => ({ ok: true }),
 				push: async () => {
 					throw new Error("boom with a task title");
 				},
 			},
 		});
-		expect(statuses(thrown)).toEqual(["desktop:skipped:already_sent", "push:failed:sender_failed"]);
-		expect(JSON.stringify(thrown)).not.toContain("boom");
-		// A channel with no sender fails and is not recorded.
-		expect(statuses(await other.run("evening", lagos("18:32"), { senders: {} }))).toEqual([
+		expect(statuses(result)).toEqual(["desktop:sent", "push:unconfirmed:sender_failed"]);
+		expect(JSON.stringify(result) + readFileSync(thrown.stateFile, "utf8")).not.toContain("boom");
+		expect(statuses(await thrown.run("evening", lagos("18:35")))).toEqual([
 			"desktop:skipped:already_sent",
-			"push:failed:channel_not_configured",
+			"push:skipped:already_sent",
 		]);
-		expect(Object.keys(readReminderState(other.stateFile).entries)).toEqual(["2026-12-01:evening:desktop"]);
+	});
+
+	it("tries a refused send again each minute, stops after 10 attempts and records the key as failed", async () => {
+		const h = setup();
+		h.fail.push = none("ntfy_http_401");
+		const seen: string[] = [];
+		for (let second = 0; second <= 15 * 60; second += 30) {
+			const at = new Date(lagos("08:00").getTime() + second * 1000);
+			seen.push(...statuses(await h.run("morning", at, { channels: ["push"] })));
+		}
+		// One attempt each minute, never two in one minute, and 10 in all.
+		expect(h.calls).toHaveLength(10);
+		expect(seen.filter((entry) => entry === "push:failed:ntfy_http_401")).toHaveLength(9);
+		expect(seen.filter((entry) => entry === "push:failed:ntfy_http_401:final")).toHaveLength(1);
+		expect(seen.filter((entry) => entry === "push:skipped:retry_wait")).toHaveLength(9);
+		expect(seen.slice(0, 4)).toEqual([
+			"push:failed:ntfy_http_401",
+			"push:skipped:retry_wait",
+			"push:failed:ntfy_http_401",
+			"push:skipped:retry_wait",
+		]);
+		expect(seen.at(-1)).toBe("push:skipped:gave_up");
+		expect(h.entries()["2026-12-01:morning:push"]).toEqual({
+			skipped: "failed",
+			skippedAt: "2026-12-01T07:09:00.000Z",
+			snapshotId: expect.stringMatching(/^[a-f0-9]{64}$/u),
+			attempts: 10,
+			lastAttemptAt: "2026-12-01T07:09:00.000Z",
+			lastError: "ntfy_http_401",
+		});
+		// The service works again. The key is closed, so nothing is sent for it.
+		delete h.fail.push;
+		expect(statuses(await h.run("morning", lagos("09:00"), { channels: ["push"] }))).toEqual([
+			"push:skipped:gave_up",
+		]);
+		expect(h.sent).toEqual([]);
+
+		// The limit and the gap come from the options.
+		const short = setup();
+		short.fail.desktop = none("no_display");
+		const options = { attemptsMax: 2, retryGapMs: 5 * 60 * 1000 };
+		const run = (time: string) => short.run("morning", lagos(time), { channels: ["desktop"], options });
+		expect(statuses(await run("08:00"))).toEqual(["desktop:failed:no_display"]);
+		expect(statuses(await run("08:04"))).toEqual(["desktop:skipped:retry_wait"]);
+		expect(statuses(await run("08:05"))).toEqual(["desktop:failed:no_display:final"]);
+	});
+
+	it("records a normal entry when a send succeeds after refused attempts", async () => {
+		const h = setup();
+		h.fail.push = none("ntfy_http_401");
+		await h.run("morning", lagos("08:00"), { channels: ["push"] });
+		await h.run("morning", lagos("08:01"), { channels: ["push"] });
+		expect(h.entries()["2026-12-01:morning:push"]).toMatchObject({ attempts: 2, lastError: "ntfy_http_401" });
+		delete h.fail.push;
+		const result = await h.run("morning", lagos("08:02"), { channels: ["push"] });
+		expect(result.channels).toEqual([{ channel: "push", status: "sent", late: false, recorded: true }]);
+		expect(h.entries()["2026-12-01:morning:push"]).toEqual({
+			sentAt: "2026-12-01T07:02:00.000Z",
+			snapshotId: result.snapshotId,
+		});
+		expect(h.sent).toHaveLength(1);
+	});
+
+	it("records a slot that ends after a refused attempt as failed, not as too late", async () => {
+		const h = setup();
+		h.fail.desktop = none("no_display");
+		await h.run("morning", lagos("08:00"), { channels: ["desktop"] });
+		const over = await h.run("morning", lagos("13:00"), { channels: ["desktop"] });
+		expect(over.channels).toEqual([
+			{ channel: "desktop", status: "failed", code: "no_display", attempts: 1, final: true },
+		]);
+		expect(h.entries()["2026-12-01:morning:desktop"]).toMatchObject({
+			skipped: "failed",
+			attempts: 1,
+			lastError: "no_display",
+		});
+		expect(h.calls).toEqual(["desktop"]);
 	});
 
 	it("keeps 14 days of keys and drops older ones", async () => {
@@ -339,7 +506,7 @@ describe("sendDigest", () => {
 		const day = (n: number) => `2026-11-${String(n).padStart(2, "0")}`;
 		for (let n = 10; n <= 30; n += 1) await h.run("morning", lagos("08:00", day(n)), { channels: ["desktop"] });
 		await h.run("morning", lagos("08:00"), { channels: ["desktop"] });
-		const days = Object.keys(readReminderState(h.stateFile).entries).map((key) => key.slice(0, 10));
+		const days = Object.keys(h.entries()).map((key) => key.slice(0, 10));
 		// 1 December and the 13 days before it.
 		expect(days).toHaveLength(14);
 		expect(days[0]).toBe("2026-11-18");
@@ -363,21 +530,30 @@ describe("sendDigest", () => {
 		const before = statSync(h.stateFile).ino;
 		await h.run("midday", lagos("13:00"));
 		expect(statSync(h.stateFile).ino).not.toBe(before);
-		expect(Object.keys(readReminderState(h.stateFile).entries)).toHaveLength(4);
+		expect(Object.keys(h.entries())).toHaveLength(4);
 	});
 
 	it("never writes task text to the state file or to the result", async () => {
 		const h = setup();
-		const results = [
-			await h.run("morning", lagos("08:00")),
-			await h.run("midday", lagos("13:00")),
-			await h.run("evening", lagos("18:30"), { force: true }),
-		];
+		const results = [await h.run("morning", lagos("08:00")), await h.run("midday", lagos("13:00"))];
+		h.fail.desktop = none("desktop_exit_1");
+		h.fail.push = unknown("ntfy_http_503");
+		results.push(await h.run("evening", lagos("18:30")));
 		const text = readFileSync(h.stateFile, "utf8") + JSON.stringify(results);
 		for (const word of ["invoice", "board", "venue", "bank", "SOW", "Tjaart", "overdue", "Tasks"])
 			expect(text).not.toContain(word);
-		for (const entry of Object.values(readReminderState(h.stateFile).entries))
-			expect(Object.keys(entry).every((key) => ["sentAt", "snapshotId", "late", "forced"].includes(key))).toBe(true);
+		const allowed = ["sentAt", "sent", "snapshotId", "late", "attempts", "lastAttemptAt", "lastError"];
+		for (const entry of Object.values(h.entries()))
+			expect(Object.keys(entry).filter((key) => !allowed.includes(key))).toEqual([]);
+		// A state file cannot carry a field that is not known, or a failure code that is free text.
+		writeFileSync(
+			h.stateFile,
+			JSON.stringify({
+				version: 1,
+				entries: { "2026-12-01:morning:push": { snapshotId: "abc", attempts: 1, lastError: "Pay the invoice" } },
+			}),
+		);
+		expect(() => readReminderState(h.stateFile)).toThrow("reminders_state_invalid");
 	});
 
 	it("sends nothing when the state file cannot be trusted or written", async () => {
@@ -385,6 +561,7 @@ describe("sendDigest", () => {
 			"{ not json",
 			'{"version":2,"entries":{}}',
 			'{"version":1,"entries":{"bad key":{}}}',
+			'{"version":1,"entries":{"2026-12-01:morning:push":{"snapshotId":"abc"}}}',
 			"[]",
 		]) {
 			const h = setup();
@@ -397,7 +574,7 @@ describe("sendDigest", () => {
 			expect(readFileSync(h.stateFile, "utf8")).toBe(content);
 			expect(() => readReminderState(h.stateFile)).toThrow("reminders_state_invalid");
 		}
-		// The state path is a directory, so it cannot be written. No reminder leaves.
+		// The directory of the state file is a file, so nothing can be written there. No reminder leaves.
 		const blocked = setup();
 		const inside = join(blocked.stateFile, "..", "tasks.json", "reminders-state.json");
 		writeFileSync(join(blocked.stateFile, "..", "tasks.json"), "{}");
@@ -408,23 +585,6 @@ describe("sendDigest", () => {
 		expect(blocked.sent).toEqual([]);
 	});
 
-	it("does not send while another process holds the state lock, and takes over a stale lock", async () => {
-		const h = setup();
-		const lock = `${h.stateFile}.lock`;
-		writeFileSync(lock, "999999\n");
-		expect(statuses(await h.run("morning", lagos("08:00")))).toEqual([
-			"desktop:failed:state_busy",
-			"push:failed:state_busy",
-		]);
-		expect(h.sent).toEqual([]);
-		expect(existsSync(lock)).toBe(true);
-		// A lock from 3 minutes ago is from a process that died.
-		const old = new Date(Date.now() - 3 * 60 * 1000);
-		utimesSync(lock, old, old);
-		expect(statuses(await h.run("morning", lagos("08:01")))).toEqual(["desktop:sent", "push:sent"]);
-		expect(existsSync(lock)).toBe(false);
-	});
-
 	it("carries the extra digest lines into the push body and the desktop body", async () => {
 		const h = setup();
 		await h.run("morning", lagos("08:00"), {
@@ -433,5 +593,251 @@ describe("sendDigest", () => {
 		expect(h.sent[0]?.body.split("\n").at(-1)).toBe("Check: 2 refused changes");
 		expect(h.sent[0]?.body.split("\n")).toHaveLength(5);
 		expect(h.sent[1]?.body.split("\n").at(-1)).toBe("Check: 2 refused changes");
+	});
+});
+
+describe("sendDigest with two processes", () => {
+	const lockOf = (stateFile: string) => `${stateFile}.lock`;
+	const wait = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
+
+	it("waits for the state lock, and sends when the other process lets go", async () => {
+		const h = setup();
+		writeFileSync(lockOf(h.stateFile), `other-process ${Date.now()}\n`);
+		setTimeout(() => rmSync(lockOf(h.stateFile)), 350);
+		const started = Date.now();
+		expect(statuses(await h.run("morning", lagos("08:00")))).toEqual(["desktop:sent", "push:sent"]);
+		expect(Date.now() - started).toBeGreaterThanOrEqual(300);
+		expect(existsSync(lockOf(h.stateFile))).toBe(false);
+	});
+
+	it("gives state_busy only after the wait, sends nothing, and leaves the lock of the other process", async () => {
+		const h = setup();
+		const content = `other-process ${Date.now()}\n`;
+		writeFileSync(lockOf(h.stateFile), content);
+		const started = Date.now();
+		const result = await h.run("morning", lagos("08:00"), { options: { lockWaitMs: 400 } });
+		expect(statuses(result)).toEqual(["desktop:failed:state_busy", "push:failed:state_busy"]);
+		expect(Date.now() - started).toBeGreaterThanOrEqual(400);
+		expect(h.sent).toEqual([]);
+		expect(readFileSync(lockOf(h.stateFile), "utf8")).toBe(content);
+		expect(REMINDER_DEFAULTS.lockWaitMs).toBe(15_000);
+	});
+
+	it("takes over a lock that is stale, or that has a time in the future, and never one that is fresh", async () => {
+		for (const stamp of [Date.now() - 3 * 60 * 1000, Date.now() + 2 * 60 * 1000]) {
+			const h = setup();
+			writeFileSync(lockOf(h.stateFile), `dead-process ${stamp}\n`);
+			expect(statuses(await h.run("morning", lagos("08:00")))).toEqual(["desktop:sent", "push:sent"]);
+			// The stale lock was moved aside and removed. Only the state file is left.
+			expect(readdirSync(join(h.stateFile, ".."))).toEqual(["reminders-state.json"]);
+		}
+		// 30 seconds in the future is an ordinary clock difference. The lock stays.
+		const h = setup();
+		writeFileSync(lockOf(h.stateFile), `other-process ${Date.now() + 30 * 1000}\n`);
+		expect(statuses(await h.run("morning", lagos("08:00"), { options: { lockWaitMs: 200 } }))).toEqual([
+			"desktop:failed:state_busy",
+			"push:failed:state_busy",
+		]);
+	});
+
+	it("does not hold the lock during the send, and removes only its own lock", async () => {
+		const h = setup();
+		const during: boolean[] = [];
+		const foreign = `another-process ${Date.now()}\n`;
+		const result = await h.run("morning", lagos("08:00"), {
+			channels: ["desktop"],
+			options: { lockWaitMs: 300 },
+			senders: {
+				desktop: async () => {
+					during.push(existsSync(lockOf(h.stateFile)));
+					// The mark of this send is in the state file while the send runs.
+					expect(h.entries()["2026-12-01:morning:desktop"]).toMatchObject({
+						inFlight: "2026-12-01T07:00:00.000Z",
+					});
+					// Another process takes the lock and keeps it.
+					writeFileSync(lockOf(h.stateFile), foreign);
+					return { ok: true };
+				},
+			},
+		});
+		expect(during).toEqual([false]);
+		// The outcome could not be recorded, and the lock of the other process is still there.
+		expect(result.channels).toEqual([{ channel: "desktop", status: "sent", late: false, recorded: false }]);
+		expect(readFileSync(lockOf(h.stateFile), "utf8")).toBe(foreign);
+		rmSync(lockOf(h.stateFile));
+		// The mark is still there. For 2 minutes a run reports a send in progress. After that the key is unconfirmed.
+		expect(statuses(await h.run("morning", lagos("08:01"), { channels: ["desktop"] }))).toEqual([
+			"desktop:skipped:in_progress",
+		]);
+		const later = await h.run("morning", lagos("08:03"), { channels: ["desktop"] });
+		expect(later.channels).toEqual([
+			{ channel: "desktop", status: "unconfirmed", code: "interrupted", recorded: true },
+		]);
+		expect(h.entries()["2026-12-01:morning:desktop"]).toEqual({
+			sentAt: "2026-12-01T07:00:00.000Z",
+			sent: "unconfirmed",
+			snapshotId: result.snapshotId,
+			lastError: "interrupted",
+		});
+		expect(statuses(await h.run("morning", lagos("08:04"), { channels: ["desktop"] }))).toEqual([
+			"desktop:skipped:already_sent",
+		]);
+		expect(h.calls).toEqual([]);
+	});
+
+	it("sends one reminder when two calls for the same key overlap", async () => {
+		const h = setup();
+		let release = () => {};
+		let sends = 0;
+		const slow = async () => {
+			sends += 1;
+			await new Promise<void>((done) => {
+				release = done;
+			});
+			return { ok: true as const };
+		};
+		const first = h.run("morning", lagos("08:00"), { channels: ["desktop"], senders: { desktop: slow } });
+		await wait(60);
+		// The second process starts while the first one sends. It does not wait for the send.
+		const started = Date.now();
+		const second = await h.run("morning", lagos("08:00"), { channels: ["desktop"], senders: { desktop: slow } });
+		expect(statuses(second)).toEqual(["desktop:skipped:in_progress"]);
+		expect(Date.now() - started).toBeLessThan(1000);
+		release();
+		expect(statuses(await first)).toEqual(["desktop:sent"]);
+		expect(sends).toBe(1);
+		expect(h.entries()["2026-12-01:morning:desktop"]).toEqual({
+			sentAt: "2026-12-01T07:00:00.000Z",
+			snapshotId: second.snapshotId,
+		});
+	});
+
+	it("sends both reminders when two calls for different keys overlap, and records both", async () => {
+		// The Mac wakes at 14:00 after it slept through two slots. launchd starts the two jobs together.
+		const h = setup();
+		const releases: Array<() => void> = [];
+		const titles: string[] = [];
+		const slow = async (message: ReminderMessage) => {
+			titles.push(message.title);
+			await new Promise<void>((done) => {
+				releases.push(done);
+			});
+			return { ok: true as const };
+		};
+		const morning = h.run("morning", lagos("14:00"), { channels: ["desktop"], senders: { desktop: slow } });
+		const midday = h.run("midday", lagos("14:00"), { channels: ["desktop"], senders: { desktop: slow } });
+		await wait(400);
+		for (const release of releases) release();
+		// The morning slot is over. The midday reminder is not lost, and no job fails.
+		expect(statuses(await morning)).toEqual(["desktop:skipped:too_late"]);
+		expect(statuses(await midday)).toEqual(["desktop:sent:late"]);
+		expect(titles).toEqual(["Tasks at midday · 1 Dec (late)"]);
+
+		// Two channels of one slot, each from its own call, at the same time.
+		const two = setup();
+		const pending: Array<() => void> = [];
+		const hold = async () => {
+			await new Promise<void>((done) => {
+				pending.push(done);
+			});
+			return { ok: true as const };
+		};
+		const desktop = two.run("evening", lagos("18:30"), { channels: ["desktop"], senders: { desktop: hold } });
+		const push = two.run("evening", lagos("18:30"), { channels: ["push"], senders: { push: hold } });
+		await wait(400);
+		expect(pending).toHaveLength(2);
+		for (const release of pending) release();
+		expect([...statuses(await desktop), ...statuses(await push)]).toEqual(["desktop:sent", "push:sent"]);
+		expect(Object.keys(two.entries())).toEqual(["2026-12-01:evening:desktop", "2026-12-01:evening:push"]);
+		expect(Object.values(two.entries()).every((entry) => entry.inFlight === undefined)).toBe(true);
+	});
+});
+
+describe("sendDigest from a scheduled job", () => {
+	// An instant from a wall-clock time in a zone that is `offset` minutes east of UTC.
+	const local = (day: string, time: string, offset: number) =>
+		new Date(Date.parse(`${day}T${time}:00Z`) - offset * 60_000);
+	const DUBAI = 240;
+	const NEW_YORK = -300;
+
+	it("in Dubai sends each slot at its local time, with no late mark, under the local day", async () => {
+		const h = setup();
+		const run = (slot: ReminderSlot, time: string, day = "2026-12-01") =>
+			h.run(slot, local(day, time, DUBAI), { channels: ["desktop"], scheduled: true, localOffsetMinutes: DUBAI });
+		// 08:00 in Dubai is 05:00 in Lagos. Without `scheduled` that is before the slot.
+		expect(statuses(await h.run("morning", local("2026-12-01", "08:00", DUBAI), { channels: ["desktop"] }))).toEqual([
+			"desktop:skipped:not_due",
+		]);
+		const morning = await run("morning", "08:00");
+		expect(statuses(morning)).toEqual(["desktop:sent"]);
+		expect(morning.day).toBe("2026-12-01");
+		expect(statuses(await run("midday", "13:00"))).toEqual(["desktop:sent"]);
+		expect(statuses(await run("evening", "18:30"))).toEqual(["desktop:sent"]);
+		expect(h.sent.map((entry) => entry.title)).toEqual([
+			"Tasks this morning · 1 Dec",
+			"Tasks at midday · 1 Dec",
+			"Tasks this evening · 1 Dec",
+		]);
+		expect(Object.keys(h.entries())).toEqual([
+			"2026-12-01:evening:desktop",
+			"2026-12-01:midday:desktop",
+			"2026-12-01:morning:desktop",
+		]);
+		// A second start of the same job sends nothing.
+		expect(statuses(await run("evening", "18:31"))).toEqual(["desktop:skipped:already_sent"]);
+		// The next local day starts again.
+		expect(statuses(await run("morning", "08:00", "2026-12-02"))).toEqual(["desktop:sent"]);
+	});
+
+	it("in Dubai, a job that starts after the next slot was sent is too late", async () => {
+		const h = setup();
+		const run = (slot: ReminderSlot, time: string) =>
+			h.run(slot, local("2026-12-01", time, DUBAI), {
+				channels: ["desktop"],
+				scheduled: true,
+				localOffsetMinutes: DUBAI,
+			});
+		// The Mac wakes at 14:00. launchd starts midday first, then morning.
+		expect(statuses(await run("midday", "14:00"))).toEqual(["desktop:sent"]);
+		expect(statuses(await run("morning", "14:00"))).toEqual(["desktop:skipped:too_late"]);
+		expect(h.entries()["2026-12-01:morning:desktop"]).toMatchObject({ skipped: "too_late" });
+		expect(h.sent).toHaveLength(1);
+	});
+
+	it("in New York sends all three slots of a local day, also when the Lagos day changes between them", async () => {
+		const h = setup();
+		const run = (slot: ReminderSlot, day: string, time: string) =>
+			h.run(slot, local(day, time, NEW_YORK), {
+				channels: ["desktop"],
+				scheduled: true,
+				localOffsetMinutes: NEW_YORK,
+			});
+		// 18:30 in New York on 1 December is 00:30 in Lagos on 2 December.
+		const evening = await run("evening", "2026-12-01", "18:30");
+		expect(statuses(evening)).toEqual(["desktop:sent"]);
+		expect(evening.day).toBe("2026-12-01");
+		expect(statuses(await run("morning", "2026-12-02", "08:00"))).toEqual(["desktop:sent"]);
+		expect(statuses(await run("midday", "2026-12-02", "13:00"))).toEqual(["desktop:sent"]);
+		expect(statuses(await run("evening", "2026-12-02", "18:30"))).toEqual(["desktop:sent"]);
+		expect(Object.keys(h.entries())).toEqual([
+			"2026-12-01:evening:desktop",
+			"2026-12-02:evening:desktop",
+			"2026-12-02:midday:desktop",
+			"2026-12-02:morning:desktop",
+		]);
+		expect(h.sent.every((entry) => !entry.title.includes("(late)"))).toBe(true);
+	});
+
+	it("on Lagos time keeps the clock rules: late mark, too late, not due", async () => {
+		const h = setup();
+		const run = (slot: ReminderSlot, time: string) =>
+			h.run(slot, lagos(time), { channels: ["desktop"], scheduled: true, localOffsetMinutes: 60 });
+		expect(statuses(await run("morning", "07:59"))).toEqual(["desktop:skipped:not_due"]);
+		// The Mac slept until 14:00: the morning reminder is over, and the midday one is late.
+		expect(statuses(await run("morning", "14:00"))).toEqual(["desktop:skipped:too_late"]);
+		expect(statuses(await run("midday", "14:00"))).toEqual(["desktop:sent:late"]);
+		expect(h.sent[0]?.title).toBe("Tasks at midday · 1 Dec (late)");
+		expect(calendarDayAtOffset(lagos("00:30"), 60)).toBe("2026-12-01");
+		expect(calendarDayAtOffset(lagos("00:30"), NEW_YORK)).toBe("2026-11-30");
 	});
 });

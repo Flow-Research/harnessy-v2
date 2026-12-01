@@ -80,6 +80,7 @@ export {
 } from "./notes.ts";
 export { type PortalPriorityEdit, savePortalPriority } from "./portal-priority.ts";
 export {
+	calendarDayAtOffset,
 	defaultRemindersStatePath,
 	lagosMinuteOfDay,
 	REMINDER_CHANNELS,
@@ -101,6 +102,8 @@ export {
 	type ReminderTiming,
 	readReminderState,
 	recentReminderEntries,
+	reminderEntryIsFinal,
+	reminderEntryStatus,
 	reminderKey,
 	reminderTiming,
 	type SendDigestInput,
@@ -111,6 +114,7 @@ export {
 	installTasksDigestSchedule,
 	planTasksDigestSchedule,
 	TASKS_DIGEST_LAUNCH_AGENT_LABELS,
+	TASKS_DIGEST_LOGIN_NOTE,
 	TASKS_DIGEST_PATH,
 	TASKS_DIGEST_SLOT_TIMES,
 	TASKS_DIGEST_SLOTS,

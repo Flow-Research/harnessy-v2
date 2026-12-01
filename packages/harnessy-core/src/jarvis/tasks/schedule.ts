@@ -1,8 +1,8 @@
 /**
  * The three LaunchAgents that show the task reminder on this Mac.
  *
- * Each job runs `harnessy jarvis tasks digest --slot <slot> --send --channels
- * desktop`. `planTasksDigestSchedule` only renders the files.
+ * Each job runs `harnessy jarvis tasks digest --slot <slot> --send --scheduled
+ * --channels desktop`. `planTasksDigestSchedule` only renders the files.
  * `installTasksDigestSchedule` writes them and makes a backup of each file
  * that it replaces. No function here runs `launchctl`: to load a job is a
  * separate step that a person does by hand.
@@ -33,7 +33,11 @@ export const TASKS_DIGEST_LAUNCH_AGENT_LABELS: ReadonlyArray<string> = TASKS_DIG
 export const TASKS_DIGEST_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 export const TASKS_DIGEST_TIMEZONE_NOTE =
-	"launchd uses the time zone of this Mac. 08:00, 13:00 and 18:30 are Africa/Lagos times only when the Mac is set to Africa/Lagos.";
+	"launchd uses the time zone of this Mac. 08:00, 13:00 and 18:30 are Africa/Lagos times only when the Mac is set to Africa/Lagos. In another zone each job still sends, at that time of the zone.";
+
+/** What `install` prints after it wrote the files. */
+export const TASKS_DIGEST_LOGIN_NOTE =
+	"macOS loads every file in ~/Library/LaunchAgents at the next login, also when you do not run launchctl. To keep the jobs out of launchd, write the files to another folder with --launch-agents-directory DIR and copy them later.";
 
 export interface TasksDigestScheduleOptions {
 	readonly nodePath: string;
@@ -84,6 +88,8 @@ const renderPlist = (slot: TasksDigestSlot, log: string, options: TasksDigestSch
 		"--slot",
 		slot,
 		"--send",
+		// The job was started by its schedule, in the time zone of the machine. See `sendDigest`.
+		"--scheduled",
 		"--channels",
 		"desktop",
 	];

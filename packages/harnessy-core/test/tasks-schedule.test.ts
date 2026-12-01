@@ -71,6 +71,7 @@ describe("task reminder schedule", () => {
 				"--slot",
 				file.slot,
 				"--send",
+				"--scheduled",
 				"--channels",
 				"desktop",
 			]);
@@ -152,9 +153,9 @@ describe("task reminder schedule", () => {
 		const source = readFileSync(new URL("../src/jarvis/tasks/schedule.ts", import.meta.url), "utf8");
 		expect(source).not.toMatch(/child_process|spawn|exec\(|execFile/u);
 		expect(source.match(/launchctl/gu)?.length).toBeGreaterThan(0);
-		// Each mention of launchctl is in a comment.
+		// Each mention of launchctl is in a comment, or in the text that install prints.
 		for (const line of source.split("\n").filter((entry) => entry.includes("launchctl")))
-			expect(line.trim().startsWith("*")).toBe(true);
+			expect([line, /^(\*|")/u.test(line.trim())]).toEqual([line, true]);
 	});
 
 	it("is known to the portal job tables with the same times as the plists", () => {
