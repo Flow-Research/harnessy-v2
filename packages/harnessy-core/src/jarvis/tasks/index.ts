@@ -8,6 +8,32 @@ export {
 	type TasksFlushResult,
 } from "./capture.ts";
 export {
+	DIGEST_GROUP_LINES_MAX,
+	DIGEST_MIDDAY_OVERDUE_DAYS,
+	DIGEST_NEXT_UP_LINES,
+	type Digest,
+	type DigestFormat,
+	digestDocument,
+	digestLine,
+	renderDigest,
+	renderFocusText,
+} from "./digest.ts";
+export {
+	buildFocus,
+	FOCUS_GROUPS,
+	FOCUS_NEXT_UP_MAX,
+	FOCUS_POLICY_VERSION,
+	FOCUS_UNDATED_FOLLOWUP_DAYS,
+	type Focus,
+	type FocusGroup,
+	type FocusOptions,
+	type FocusReasonCode,
+	type FocusReasonDetail,
+	type FocusRow,
+	type FocusSlot,
+	focusReason,
+} from "./focus.ts";
+export {
 	loadTasksAuthToken,
 	startTasksHttpServer,
 	TASKS_SERVICE_API,
@@ -95,6 +121,15 @@ export {
 	taskFingerprint,
 } from "./store.ts";
 export {
+	actionFromStoredTask,
+	classifyTaskOwner,
+	dueIsConfirmed,
+	ownerIsSelf,
+	pinFromStoredTask,
+	storedPinIsActive,
+	type TaskOwnerClass,
+} from "./store-action.ts";
+export {
 	applyMutation,
 	applyQueuedLocally,
 	archiveRejected,
@@ -116,6 +151,7 @@ export {
 	readSyncToken,
 	recentSafetyCopies,
 	rejectFirstQueued,
+	resolveOwnerNames,
 	resolveSyncConfig,
 	SAFETY_COPY_WARNING_MS,
 	syncTasks,
