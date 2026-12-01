@@ -47,7 +47,7 @@ describe("renderDigest", () => {
 				"• Book the venue · Due tomorrow",
 				"• Draft the hiring plan · Yours, from a meeting",
 				"• Read the audit report · Yours, from the daily brief",
-				"+1 more",
+				"+1 more of yours",
 				"1 needs a date or an owner",
 				"1 new since yesterday",
 				`Revision 41 · snapshot ${buildFocus(storeOf(day), at, { ownerNames: me }).snapshotId.slice(0, 8)}`,
@@ -104,6 +104,9 @@ describe("renderDigest", () => {
 	it("evening: due today still open, due tomorrow, and the chase list", () => {
 		const digest = text(day, "evening");
 		expect(digest.lines).toEqual([
+			"Overdue (2)",
+			"• Old tax filing · Overdue 11 days",
+			"• Pay the cloud invoice · Overdue 3 days",
 			"Due today, still open (1)",
 			"• Send the board note · Due today",
 			"Due tomorrow (1)",
@@ -114,7 +117,7 @@ describe("renderDigest", () => {
 		]);
 		expect(digest).toMatchObject({
 			title: "Tasks this evening · 1 Dec",
-			summary: "1 due today still open · 1 due tomorrow · 2 to chase",
+			summary: "2 overdue · 1 due today still open · 1 due tomorrow · 2 to chase",
 		});
 		// A candidate date for tomorrow and another person's item are not "due tomorrow".
 		const other = text(
@@ -124,7 +127,7 @@ describe("renderDigest", () => {
 			],
 			"evening",
 		);
-		expect(other).toMatchObject({ empty: true, summary: "Nothing open for today or tomorrow" });
+		expect(other).toMatchObject({ empty: true, summary: "Nothing due today or tomorrow, nothing to chase" });
 	});
 
 	it("shows at most 5 lines for a group, then +N more", () => {
@@ -227,11 +230,13 @@ describe("renderDigest", () => {
 		expect(text([], "midday").push).toEqual({ title: "Tasks at midday · 1 Dec", body: "Nothing due at midday" });
 	});
 
-	it("names up to 3 late items that have no owner in the morning", () => {
+	it("names up to 3 late items that have no owner in the morning, and counts them in the first line", () => {
 		const late = Array.from({ length: 4 }, (_, i) =>
 			storedTask(i + 1, { title: `Unowned ${i + 1}`, sourceKind: "meeting", due: `2026-11-2${i}` }),
 		);
 		const digest = text([...late, storedTask(9, { title: "No owner, no date", sourceKind: "meeting" })], "morning");
+		expect(digest.summary).toBe("4 late with no owner");
+		expect(digest.push.body.split("\n")[0]).toBe("4 late with no owner");
 		expect(digest.lines).toEqual([
 			"Late with no owner (4)",
 			"• Unowned 1 · Owner unknown, 11 days late",
@@ -241,7 +246,93 @@ describe("renderDigest", () => {
 			"5 need a date or an owner",
 		]);
 		expect(digest.empty).toBe(false);
-		expect(text(late, "midday").empty).toBe(true);
+	});
+
+	it("is empty only when the slot has no line a person must act on", () => {
+		const cases = {
+			overdue: [storedTask(1, { title: "Late", due: "2026-11-30" })],
+			lateNoOwner: [storedTask(1, { title: "Late", sourceKind: "meeting", due: "2026-11-30" })],
+			waiting: [storedTask(1, { title: "On track", owner: "Seyi", due: "2026-12-10" })],
+			nothing: [],
+		};
+		const result = (items: Parameters<typeof storeOf>[0], slot: FocusSlot) => {
+			const digest = text(items, slot);
+			return [digest.empty, digest.summary];
+		};
+		expect(result(cases.overdue, "morning")).toEqual([false, "1 overdue"]);
+		expect(result(cases.overdue, "midday")).toEqual([false, "1 overdue"]);
+		// The evening does not say that nothing is open while an item is overdue.
+		expect(result(cases.overdue, "evening")).toEqual([false, "1 overdue"]);
+		expect(text(cases.overdue, "evening").lines).toEqual(["Overdue (1)", "• Late · Overdue 1 day"]);
+		expect(result(cases.overdue, "now")).toEqual([false, "1 overdue"]);
+
+		expect(result(cases.lateNoOwner, "morning")).toEqual([false, "1 late with no owner"]);
+		expect(result(cases.lateNoOwner, "now")).toEqual([false, "1 late with no owner"]);
+		// Only the morning lists these items. The other slots have no line for them.
+		expect(result(cases.lateNoOwner, "midday")).toEqual([true, "Nothing due at midday"]);
+		expect(result(cases.lateNoOwner, "evening")).toEqual([true, "Nothing due today or tomorrow, nothing to chase"]);
+
+		expect(result(cases.waiting, "morning")).toEqual([
+			true,
+			"Nothing overdue, due today or to chase · 1 waiting on others",
+		]);
+		expect(result(cases.waiting, "midday")).toEqual([true, "Nothing due at midday"]);
+		expect(result(cases.waiting, "evening")).toEqual([true, "Nothing due today or tomorrow, nothing to chase"]);
+
+		expect(result(cases.nothing, "morning")).toEqual([true, "Nothing overdue, due today or to chase"]);
+		expect(result(cases.nothing, "midday")).toEqual([true, "Nothing due at midday"]);
+		expect(result(cases.nothing, "evening")).toEqual([true, "Nothing due today or tomorrow, nothing to chase"]);
+		expect(result(cases.nothing, "now")).toEqual([true, "Nothing overdue, due today or to chase"]);
+	});
+
+	it("counts every item of the user that is not listed in the Next up line", () => {
+		const digest = text(
+			[
+				...Array.from({ length: 7 }, (_, i) => storedTask(i + 1, { sourceKind: "meeting", owner: "Julian" })),
+				// Three dated items of the user, created today: they rank below the seven and are in New.
+				...[11, 12, 13].map((n) => storedTask(n, { due: "2026-12-30", createdAt: "2026-12-01T08:00:00.000Z" })),
+				storedTask(20, {}),
+				storedTask(21, { due: "2026-11-30" }),
+				storedTask(22, { due: "2026-11-28", snoozedUntil: "2026-12-09" }),
+				storedTask(23, { owner: "Seyi" }),
+			],
+			"morning",
+		);
+		// 12 items of the user are open and not snoozed. One is listed as overdue and three under Next up.
+		expect(digest.lines).toEqual([
+			"Overdue (1)",
+			"• Item 21 · Overdue 1 day",
+			"Next up (3)",
+			"• Item 1 · Yours, from a meeting",
+			"• Item 2 · Yours, from a meeting",
+			"• Item 3 · Yours, from a meeting",
+			"+8 more of yours",
+			"2 need a date or an owner",
+			"3 new since yesterday",
+		]);
+	});
+
+	it("puts one Check line in the push body when there is a warning, and keeps the summary", () => {
+		const items = Array.from({ length: 8 }, (_, i) =>
+			storedTask(i + 1, { title: "é".repeat(200), owner: "Julian Duru", due: "2026-12-01" }),
+		);
+		const login = buildFocus(storeOf(items), at, { ownerNames: ["Julian Duru"], ownerNamesSource: "login" });
+		const quiet = renderDigest(login, "morning", "text", {}).push.body.split("\n");
+		expect(quiet.at(-1)).toBe("Check: owner names not set");
+		const both = renderDigest(login, "morning", "text", {
+			notices: ["Sync failed (timeout). Showing the local copy from an unknown time."],
+			checks: ["sync failed"],
+		}).push.body;
+		expect(both.split("\n").at(-1)).toBe("Check: owner names not set; sync failed");
+		expect(both.split("\n")[0]).toBe("8 due today");
+		expect(Buffer.byteLength(both, "utf8")).toBeLessThanOrEqual(900);
+		// The Check line takes room from the item lines, never from the summary.
+		const configured = buildFocus(storeOf(items), at, { ownerNames: ["Julian Duru"], ownerNamesSource: "config" });
+		const plain = renderDigest(configured, "morning", "text").push.body.split("\n");
+		expect(plain.some((line) => line.startsWith("Check:"))).toBe(false);
+		expect(both.split("\n").length).toBeLessThanOrEqual(plain.length + 1);
+		const short = renderDigest(buildFocus(storeOf([]), at, { ownerNames: [] }), "midday", "text").push.body;
+		expect(short).toBe("Nothing due at midday\nCheck: owner names not set");
 	});
 
 	it("counts the Waiting group in the morning summary and does not list it or the Later group", () => {
@@ -267,11 +358,11 @@ describe("renderDigest", () => {
 			"• Item 10 · Yours, from a meeting",
 			"• Item 11 · Yours, from a meeting",
 			"• Item 12 · Yours, from a meeting",
-			"+6 more",
+			"+6 more of yours",
 		]);
 		expect(digest.output).not.toMatch(/Board pack|Venue quote|Far away/u);
 		expect(text([storedTask(1, { owner: "Seyi", due: "2026-12-10" })], "evening").summary).toBe(
-			"Nothing open for today or tomorrow",
+			"Nothing due today or tomorrow, nothing to chase",
 		);
 	});
 
@@ -338,7 +429,7 @@ describe("renderDigest", () => {
 				"• Send the terminal specifications to Ugo · Yours, from a meeting",
 				"• Price incident support for Tjaart · Yours, from a meeting",
 				"• Finish the funding review and restate the January target · Yours, from the daily brief",
-				"+3 more",
+				"+3 more of yours",
 				"6 need a date or an owner",
 				"1 new since yesterday",
 				`Revision 41 · snapshot ${focus.snapshotId.slice(0, 8)}`,
@@ -366,7 +457,7 @@ describe("renderDigest", () => {
 				"• Send the terminal specifications to Ugo · Yours, from a meeting",
 				"• Price incident support for Tjaart · Yours, from a meeting",
 				"• Resolve the outstanding capital and ownership answers · Yours, from the daily brief",
-				"+1 more",
+				"+1 more of yours",
 				"5 need a date or an owner",
 				"1 new since yesterday",
 				`Revision 44 · snapshot ${focus.snapshotId.slice(0, 8)}`,

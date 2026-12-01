@@ -318,7 +318,8 @@ const lagosMinute = new Intl.DateTimeFormat("en-GB", {
 });
 
 /**
- * Sync, then build the focus view of the cache. The rank is not written to the store.
+ * Sync, then build the focus view of the cache. The sync replays the queue and can replace the cache,
+ * as it does for `tasks list`. The rank is not written to the store.
  *
  * A reminder must not look complete when it is not. So, unlike `tasks list`,
  * a failed sync and a sync config that is not valid always give a warning,
@@ -347,18 +348,27 @@ const readFocus = async (
 	const file = resolveFile(flags.homeRoot, flags.stateDir, flags.tasksFile);
 	const codes: string[] = [];
 	const notices: string[] = [];
+	const checks: string[] = [];
 	const resolved = Result.try(() => configFrom(flags.endpoint, flags.tokenFile, flags.syncConfig));
 	const config = Result.getOrUndefined(resolved);
 	if (Result.isFailure(resolved)) {
 		codes.push("sync_config_invalid");
+		checks.push("sync config not valid");
 		notices.push("The sync config is not valid. Tasks were not synced. Showing the local copy.");
 	}
 	const failure = await syncFailure(file, config);
-	if (failure !== undefined) {
+	if (failure?.kind === "queue pending") {
+		// The pull succeeded and the cache is fresh. Only the local changes in the queue were not sent.
+		const pending = failure.pending ?? 0;
+		codes.push("sync_incomplete");
+		checks.push("sync incomplete");
+		notices.push(`Sync incomplete: ${pending} local change${pending === 1 ? "" : "s"} not yet sent.`);
+	} else if (failure !== undefined) {
 		codes.push("sync_failed");
+		checks.push("sync failed");
 		const last = failure.lastSuccessfulSyncAt;
 		notices.push(
-			`Sync ${failure.kind === "queue pending" ? "incomplete" : "failed"} (${failure.kind}). Showing the local copy from ${last === null ? "an unknown time" : `${lagosMinute.format(new Date(last))} Lagos time`}.`,
+			`Sync failed (${failure.kind}). Showing the local copy from ${last === null ? "an unknown time" : `${lagosMinute.format(new Date(last))} Lagos time`}.`,
 		);
 	}
 	if (!existsSync(file)) {
@@ -377,6 +387,7 @@ const readFocus = async (
 		format,
 		focus,
 		notices,
+		checks,
 		extra: {
 			warnings: [...focus.warnings, ...codes],
 			...(failure === undefined ? {} : { syncWarning: failure }),
@@ -417,13 +428,13 @@ export const jarvisTasksDigestCommand = Command.make(
 		runTextOrJson(async () => {
 			const slot = DIGEST_SLOTS.find((entry) => entry === flags.slot.trim().toLowerCase());
 			if (slot === undefined) throw new TaskRefused("invalid_slot");
-			const { format, focus, notices, extra } = await readFocus(flags, "text", slot);
-			const digest = renderDigest(focus, slot, format, { notices });
+			const { format, focus, notices, checks, extra } = await readFocus(flags, "text", slot);
+			const digest = renderDigest(focus, slot, format, { notices, checks });
 			return format === "text" ? { text: digest.text } : { value: { ...digestDocument(digest, focus), ...extra } };
 		}),
 ).pipe(
 	Command.withDescription(
-		"Print the task reminder text for one slot of the day: overdue, due today, to chase and next up, each with a reason. This command sends nothing and does not change the store.",
+		"Print the task reminder text for one slot of the day: overdue, due today, to chase and next up, each with a reason. It syncs first, like tasks list, and sends no notification. The rank is not saved.",
 	),
 );
 
@@ -434,7 +445,7 @@ export const jarvisTasksFocusCommand = Command.make("focus", focusOptions, (flag
 	}),
 ).pipe(
 	Command.withDescription(
-		"Print the focus groups of the open tasks with every row: overdue, due today, chase, next up, needs attention, new, waiting and later. The rank is computed on each read and is not saved.",
+		"Print the focus groups of the open tasks with every row: overdue, due today, chase, next up, needs attention, new, waiting and later. It syncs first, like tasks list, and sends no notification. The rank is computed on each read and is not saved.",
 	),
 );
 

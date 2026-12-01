@@ -21,6 +21,7 @@ import {
 	type TasksHttpServer,
 	TasksState,
 	taskDayAfter,
+	writeQueue,
 	writeSyncConfig,
 } from "../src/jarvis/tasks/index.ts";
 
@@ -613,7 +614,7 @@ describe("harnessy jarvis tasks focus and digest", () => {
 			ok: true,
 			slot: "evening",
 			title: "Tasks this evening · 1 Dec",
-			summary: "1 due today still open · 1 to chase",
+			summary: "1 overdue · 1 due today still open · 1 to chase",
 			empty: false,
 			focus: { revision: 4, day: "2026-12-01", counts: { overdue: 1, dueToday: 1, chase: 1, open: 4 } },
 		});
@@ -822,6 +823,37 @@ describe("harnessy jarvis tasks focus and digest", () => {
 		} finally {
 			warn.mockRestore();
 			await server.close().catch(() => undefined);
+		}
+	});
+
+	it("says how many local changes were not sent when the sync is incomplete", async () => {
+		// The pull succeeds. A change is queued while it runs, so the queue is not empty at the end.
+		// Each run uses a new cache, so that the queue starts empty.
+		const pending = async (extra: ReadonlyArray<string>) => {
+			const root = mkdtempSync(join(tmpdir(), "harnessy-tasks-cli-pending-"));
+			const file = join(root, "tasks.json");
+			const tokenFile = join(root, "token");
+			writeFileSync(tokenFile, "test-token-not-a-secret-for-unit-tests\n", { mode: 0o600 });
+			vi.stubGlobal("fetch", async () => {
+				writeQueue(defaultQueuePath(file), { version: 1, items: [{ op: "add", fields: { title: "Pending" } }] });
+				return Response.json({ ok: true, revision: 0, items: [] });
+			});
+			const args = ["--tasks-file", file, "--endpoint", "http://tasks.invalid", "--token-file", tokenFile];
+			return output(["digest", ...args, "--at", at, "--owner-names", "Julian Duru", ...extra]);
+		};
+		try {
+			const text = (await pending([])).split("\n");
+			expect(text.at(-2)).toBe("Sync incomplete: 1 local change not yet sent.");
+			expect(text.join("\n")).not.toMatch(/local copy from|Sync failed/u);
+			const json = JSON.parse(await pending(["--format", "json"])) as { push: { body: string } };
+			expect(json).toMatchObject({
+				ok: true,
+				warnings: ["sync_incomplete"],
+				syncWarning: { kind: "queue pending", pending: 1 },
+			});
+			expect(json.push.body.split("\n").at(-1)).toBe("Check: sync incomplete");
+		} finally {
+			vi.unstubAllGlobals();
 		}
 	});
 

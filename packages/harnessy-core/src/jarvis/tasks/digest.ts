@@ -44,10 +44,11 @@ export interface Digest {
 	/** The whole plain text: summary, lines and footer. */
 	readonly text: string;
 	/**
-	 * What a phone push sends: the title, and a body of the summary and at most
-	 * 6 item lines, at most 900 bytes. It has task titles, names and reasons
-	 * only: no link, no project and no source reference. A push must send this
-	 * object. It must never send the JSON focus result, which has those fields.
+	 * What a phone push sends: the title, and a body of the summary, at most 6
+	 * item lines and one "Check:" line when there is a warning, in at most 900
+	 * bytes. It does not carry the `link`, `project` or source reference fields.
+	 * A title or a waiting-on text is free text, so it can itself contain a URL.
+	 * A push must send this object. It must never send the JSON focus result.
 	 */
 	readonly push: { readonly title: string; readonly body: string };
 	/** `text`, or the JSON document, as `format` asks. */
@@ -57,6 +58,8 @@ export interface Digest {
 export interface DigestOptions {
 	/** Extra plain lines printed before the footer, for example a sync failure. */
 	readonly notices?: ReadonlyArray<string>;
+	/** A few words for each such notice, for the "Check:" line of the push body, for example "sync failed". */
+	readonly checks?: ReadonlyArray<string>;
 }
 
 interface Section {
@@ -64,18 +67,30 @@ interface Section {
 	/** The phrase for this section in the summary line, after the count. */
 	readonly label: string;
 	readonly rows: ReadonlyArray<FocusRow>;
+	/** False for a section that the summary line does not count. */
+	readonly counted: boolean;
 	readonly max: number;
 	/** Items that this section stands for and that are not in `rows`. */
 	readonly hidden: number;
+	/** The words after "+N", for the items that are not listed. */
+	readonly more: string;
 }
 
 const section = (
 	heading: string,
 	label: string,
 	rows: ReadonlyArray<FocusRow>,
-	max = DIGEST_GROUP_LINES_MAX,
-	hidden = 0,
-): Section => ({ heading, label, rows, max, hidden });
+	options: Partial<Pick<Section, "counted" | "max" | "hidden" | "more">> = {},
+): Section => ({
+	heading,
+	label,
+	rows,
+	counted: true,
+	max: DIGEST_GROUP_LINES_MAX,
+	hidden: 0,
+	more: "more",
+	...options,
+});
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
@@ -120,7 +135,7 @@ const TITLES: Readonly<Record<FocusSlot, string>> = {
 const NOTHING: Readonly<Record<FocusSlot, string>> = {
 	morning: "Nothing overdue, due today or to chase",
 	midday: "Nothing due at midday",
-	evening: "Nothing open for today or tomorrow",
+	evening: "Nothing due today or tomorrow, nothing to chase",
 	now: "Nothing overdue, due today or to chase",
 };
 
@@ -137,15 +152,19 @@ export const digestDocument = (digest: Omit<Digest, "output">, focus: Focus) => 
 	focus,
 });
 
-const pushBody = (summary: string, lines: ReadonlyArray<string>): string => {
+const PUSH_CHECKS: Readonly<Record<string, string>> = { owner_names_not_configured: "owner names not set" };
+
+/** The summary always stays. Item lines are dropped from the end to keep the "Check:" line inside the limit. */
+const pushBody = (summary: string, lines: ReadonlyArray<string>, checks: ReadonlyArray<string>): string => {
+	const check = checks.length > 0 ? [`Check: ${checks.join("; ")}`] : [];
 	const kept = [summary];
-	let bytes = Buffer.byteLength(summary, "utf8");
+	let bytes = Buffer.byteLength([summary, ...check].join("\n"), "utf8");
 	for (const line of lines.filter((entry) => entry.startsWith("• ")).slice(0, DIGEST_PUSH_LINES_MAX)) {
 		bytes += 1 + Buffer.byteLength(line, "utf8");
 		if (bytes > DIGEST_PUSH_BYTES_MAX) break;
 		kept.push(line);
 	}
-	return kept.join("\n");
+	return [...kept, ...check].join("\n");
 };
 
 export const renderDigest = (
@@ -157,7 +176,6 @@ export const renderDigest = (
 	const { groups, counts } = focus;
 	const morning = slot === "morning" || slot === "now";
 	const nextUp = groups.nextUp.slice(0, DIGEST_NEXT_UP_LINES);
-	// The summary line counts the first three sections of each slot.
 	const sections: Section[] = morning
 		? [
 				section("Overdue", "overdue", groups.overdue),
@@ -167,16 +185,17 @@ export const renderDigest = (
 					"Late with no owner",
 					"late with no owner",
 					groups.needsAttention.filter((row) => row.reasonCode === "owner_unknown_late"),
-					DIGEST_LATE_NO_OWNER_LINES,
+					{ max: DIGEST_LATE_NO_OWNER_LINES },
 				),
-				// The header counts the items shown. "+N more" counts the rest of Next up and the Later group.
-				section(
-					"Next up",
-					"next up",
-					nextUp,
-					DIGEST_NEXT_UP_LINES,
-					groups.nextUp.length - nextUp.length + counts.later,
-				),
+				// The header counts the items shown. "+N more of yours" counts every other open item of the user
+				// that is not snoozed and that this text does not list: the rest of Next up, the Later group, and
+				// the user's rows in New and in Needs attention.
+				section("Next up", "next up", nextUp, {
+					counted: false,
+					max: DIGEST_NEXT_UP_LINES,
+					hidden: counts.mineOpen - counts.overdue - counts.dueToday - nextUp.length,
+					more: "more of yours",
+				}),
 			]
 		: slot === "midday"
 			? [
@@ -193,6 +212,7 @@ export const renderDigest = (
 					),
 				]
 			: [
+					section("Overdue", "overdue", groups.overdue),
 					section("Due today, still open", "due today still open", groups.dueToday),
 					section("Due tomorrow", "due tomorrow", focus.dueTomorrow),
 					section("To chase", "to chase", groups.chase),
@@ -203,10 +223,12 @@ export const renderDigest = (
 		if (part.rows.length === 0) continue;
 		const shown = part.rows.slice(0, part.max);
 		const more = part.rows.length - shown.length + part.hidden;
-		lines.push(`${part.heading} (${part.hidden > 0 ? shown.length : part.rows.length})`);
+		lines.push(`${part.heading} (${part.counted ? part.rows.length : shown.length})`);
 		for (const row of shown) lines.push(digestLine(row));
-		if (more > 0) lines.push(`+${more} more`);
+		if (more > 0) lines.push(`+${more} ${part.more}`);
 	}
+	// Empty means that the slot has no line a person must act on. Each section above is such a line.
+	// The count lines below, and the Waiting count in the summary, are not.
 	const empty = lines.length === 0;
 	if (morning) {
 		const fresh = FOCUS_GROUPS.flatMap((group) => groups[group]).filter((row) => row.isNew).length;
@@ -215,18 +237,19 @@ export const renderDigest = (
 		if (fresh > 0) lines.push(`${fresh} new since yesterday`);
 	}
 
+	// The summary is also the first line of a push. It says "nothing" only when every counted section is empty.
 	const counted = sections
-		.slice(0, 3)
-		.filter((part) => part.rows.length > 0)
+		.filter((part) => part.counted && part.rows.length > 0)
 		.map((part) => `${part.rows.length} ${part.label}`);
 	// The Waiting group is not listed. The morning summary gives only its count.
 	const waiting = morning && counts.waiting > 0 ? [`${counts.waiting} waiting on others`] : [];
 	const summary = [...(counted.length > 0 ? counted : [NOTHING[slot]]), ...waiting].join(" · ");
 	const title = `${TITLES[slot]} · ${shortDay(focus.day)}`;
 	const notices = [...focus.warnings.map((code) => FOCUS_WARNING_TEXT[code]), ...(options.notices ?? [])];
+	const checks = [...focus.warnings.map((code) => PUSH_CHECKS[code] ?? code), ...(options.checks ?? [])];
 	const footer = `Revision ${focus.revision} · snapshot ${focus.snapshotId.slice(0, 8)}`;
 	const text = [summary, ...lines, ...notices, footer].join("\n");
-	const digest = { slot, title, summary, empty, lines, text, push: { title, body: pushBody(summary, lines) } };
+	const digest = { slot, title, summary, empty, lines, text, push: { title, body: pushBody(summary, lines, checks) } };
 	return {
 		...digest,
 		output: format === "json" ? JSON.stringify(digestDocument(digest, focus), null, 2) : digest.text,
