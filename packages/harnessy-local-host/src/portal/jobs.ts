@@ -37,6 +37,12 @@ const FATHOM_LABEL = "com.flow-harness.meeting-fathom-poll";
 const LIFE_RESEARCH_LABEL = "com.flow-harness.life-orchestrator.learning-research";
 const LIFE_DAILY_LABEL = "com.flow-harness.life-orchestrator.daily-brief";
 const LIFE_WEEKLY_LABEL = "com.flow-harness.life-orchestrator.weekly-plan";
+/** The three task reminder jobs: the row id, the name, and the slot that ends the launchd label. */
+const TASKS_DIGEST_JOBS = [
+	["tasks-digest-morning", "Task reminder, morning", "morning"],
+	["tasks-digest-midday", "Task reminder, midday", "midday"],
+	["tasks-digest-evening", "Task reminder, evening", "evening"],
+] as const;
 
 export const MEETING_REVIEW_DEFAULT_PORT = 8770;
 export const COMMUNITY_REVIEW_DEFAULT_PORT = 8872;
@@ -246,6 +252,24 @@ export const jobDefinitions = (context: JobsContext): ReadonlyArray<JobDefinitio
 			],
 			neverPause: false,
 		},
+		...TASKS_DIGEST_JOBS.map(([id, name, slot]) => ({
+			id,
+			name,
+			label: `com.flow-harness.tasks-digest.${slot}`,
+			kind: "timed" as const,
+			port: null,
+			hosts: [],
+			notes: [
+				"Shows the task reminder on this Mac, once for each day.",
+				"The time is in the time zone of this Mac.",
+			],
+			controls: [
+				copy("Run now", `harnessy jarvis tasks digest --slot ${slot} --send --channels desktop`),
+				copy("Status", "harnessy jarvis tasks reminders status"),
+				reinstall("harnessy jarvis tasks schedule install --apply --cli-entry <path to dist/cli.js>"),
+			],
+			neverPause: false,
+		})),
 		{
 			id: "community-review",
 			name: "Community review and weekly drafts",
@@ -333,6 +357,7 @@ export const FIXED_JOB_IDS: ReadonlySet<string> = new Set([
 	"learning-research",
 	"daily-brief",
 	"weekly-plan",
+	...TASKS_DIGEST_JOBS.map(([id]) => id),
 	"community-review",
 	"meeting-publication",
 	"portal",

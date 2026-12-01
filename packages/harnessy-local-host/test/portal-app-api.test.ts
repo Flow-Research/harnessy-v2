@@ -745,6 +745,9 @@ describe("jobs", () => {
 					"com.flow-harness.life-orchestrator.learning-research": health({ lastExitCode: 2 }),
 					"com.flow-harness.life-orchestrator.daily-brief": health({ pid: 41 }),
 					"com.flow-harness.life-orchestrator.weekly-plan": missing("not_loaded"),
+					"com.flow-harness.tasks-digest.morning": health({ lastExitCode: 1 }),
+					"com.flow-harness.tasks-digest.midday": health({}),
+					"com.flow-harness.tasks-digest.evening": missing("not_loaded"),
 					"com.flow-harness.community-review-v2": health({ pid: null }),
 					"org.harnessy.meeting-publication": health({ pid: 7 }),
 					"org.harnessy.portal": { state: "unsupported", reason: "platform", readAt: at },
@@ -759,13 +762,27 @@ describe("jobs", () => {
 			["learning-research", "error", "last exit 2"],
 			["daily-brief", "ok", "running"],
 			["weekly-plan", "error", "not loaded"],
+			// A reminder job whose last run failed, or that is not loaded, is an error on the Jobs page.
+			["tasks-digest-morning", "error", "last exit 1"],
+			["tasks-digest-midday", "ok", "waiting for next run"],
+			["tasks-digest-evening", "error", "not loaded"],
 			["community-review", "error", "loaded without a process"],
 			["meeting-publication", "ok", "running"],
 			["portal", "unknown", "launchd not available"],
 			["learning-wiki", "error", "port not answering"],
 			["executor", "ok", "running"],
 		]);
-		expect(list.errorCount).toBe(4);
+		expect(list.errorCount).toBe(6);
+		expect(byId.get("tasks-digest-midday")).toMatchObject({
+			label: "com.flow-harness.tasks-digest.midday",
+			schedule: "13:00 daily",
+			nextRun: "2026-10-17T12:00:00.000Z",
+		});
+		expect(byId.get("tasks-digest-morning")?.controls.map((control) => control.target)).toEqual([
+			"harnessy jarvis tasks digest --slot morning --send --channels desktop",
+			"harnessy jarvis tasks reminders status",
+			"harnessy jarvis tasks schedule install --apply --cli-entry <path to dist/cli.js>",
+		]);
 		expect(byId.get("fathom-poll")).toMatchObject({
 			schedule: "every 5 min",
 			nextRun: "2026-10-17T08:03:00.000Z",
