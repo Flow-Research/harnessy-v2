@@ -192,6 +192,11 @@ export const TaskSyncSchema = Type.Object(
 		 * capabilities that it does not offer. Null when none wait, or when the portal has not asked yet.
 		 */
 		heldBack: nullable(Type.Object({ count, missing: Type.Array(code, { maxItems: 16 }) }, strict)),
+		/**
+		 * The copies of the local store that a sync made in the last 7 days, before it replaced a store with
+		 * changes that were never queued: how many, and when the newest was made. Null when there is none.
+		 */
+		safetyCopies: nullable(Type.Object({ count, newest: instant }, strict)),
 		/** The last failed portal write or sync since the portal started. A later success clears it. */
 		lastError: nullable(Type.Object({ code, at: instant }, strict)),
 		/** The revision of the local store, or null when it cannot be read. */

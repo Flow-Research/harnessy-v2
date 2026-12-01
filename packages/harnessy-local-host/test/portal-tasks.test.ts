@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -17,6 +17,7 @@ import {
 	type TasksHttpServer,
 	TasksState,
 	type TasksSyncConfig,
+	type TasksTransport,
 	taskFingerprint,
 	writeQueue,
 } from "@harnessy/core/tasks";
@@ -40,6 +41,7 @@ const start = async (
 	tasks: TasksState,
 	tasksSync?: () => TasksSyncConfig | undefined,
 	tasksSyncStatus?: TasksSyncStatus,
+	tasksTransport?: TasksTransport,
 ) => {
 	const token = "e".repeat(43);
 	const server = await startPortalServer({
@@ -47,6 +49,7 @@ const start = async (
 		port: 0,
 		tasksSync,
 		tasksSyncStatus,
+		...(tasksTransport === undefined ? {} : { tasksTransport }),
 		// Each list request reads the sources again, so a test sees a change at once.
 		cacheTtlMs: 0,
 		// The portal fixes the day of an outcome and of a stored brief row with this clock.
@@ -313,6 +316,7 @@ interface SyncTile {
 	readonly pending: number;
 	readonly rejected: number;
 	readonly heldBack: { readonly count: number; readonly missing: readonly string[] } | null;
+	readonly safetyCopies: { readonly count: number; readonly newest: string } | null;
 	readonly lastError: { readonly code: string; readonly at: string } | null;
 	readonly revision: number | null;
 }
@@ -335,7 +339,11 @@ const find = (state: TasksState, id: string) => state.read().items.find((item) =
  * and both stores are in a temporary directory; nothing outside it is read or
  * written.
  */
-const syncedPortal = async (name: string, seed: (remote: TasksState) => void = () => undefined) => {
+const syncedPortal = async (
+	name: string,
+	seed: (remote: TasksState) => void = () => undefined,
+	transport?: TasksTransport,
+) => {
 	const fixture = await buildPortalHome(name);
 	const dir = tempDir(`${name}-service`);
 	const remote = new TasksState(join(dir, "primary.json"));
@@ -348,7 +356,7 @@ const syncedPortal = async (name: string, seed: (remote: TasksState) => void = (
 	const config = { endpoint: service.url, tokenFile: join(dir, "credential") };
 	writeFileSync(config.tokenFile, token, { mode: 0o600 });
 	const status = new TasksSyncStatus();
-	const portal = await start(fixture.home, cache, () => config, status);
+	const portal = await start(fixture.home, cache, () => config, status, transport);
 	const stopService = async () => {
 		await service?.close();
 		service = undefined;
@@ -914,6 +922,144 @@ describe("portal task writes through sync", () => {
 		}
 	});
 
+	it("keeps one item when an add that the service stored is reported as failed and sent again", async () => {
+		// The service stores the add, and then its answer to the confirming read is an error.
+		let failConfirm = false;
+		let posted = false;
+		const transport: TasksTransport = {
+			request: async (input) => {
+				if (failConfirm && posted && input.method === "GET" && input.path.startsWith("/v1/tasks")) {
+					failConfirm = false;
+					return { status: 500, body: { ok: false, error: "failed" } };
+				}
+				const answer = await fetchTransport.request(input);
+				if (input.method === "POST") posted = true;
+				return answer;
+			},
+		};
+		const portal = await syncedPortal("sync-add-retry", undefined, transport);
+		const { post, remote, cache } = portal;
+		const milk = () => remote.read().items.filter((item) => item.title === "Buy milk");
+		try {
+			// The page mints the id once for the entry and sends it with each submission.
+			const id = randomUUID();
+			failConfirm = true;
+			const first = await post({ action: "add", id, title: "Buy milk" });
+			expect(first).toMatchObject({ status: 503, json: { error: "failed" } });
+			expect(milk()).toMatchObject([{ id }]);
+			const second = await post({ action: "add", id, title: "Buy milk" });
+			expect(second).toMatchObject({ status: 200, json: { mode: "remote", item: { id, title: "Buy milk" } } });
+			expect(milk()).toHaveLength(1);
+			expect(cache.read()).toEqual(remote.read());
+			// The same holds when the service was not reachable for the first submission.
+			const offlineId = randomUUID();
+			await portal.stopService();
+			expect(await post({ action: "insert", id: offlineId, title: "Buy bread", index: 0 })).toMatchObject({
+				status: 200,
+				json: { mode: "queued", item: { id: offlineId } },
+			});
+			await portal.startService();
+			expect((await post({ action: "insert", id: offlineId, title: "Buy bread", index: 0 })).status).toBe(200);
+			expect(remote.read().items.map((item) => item.title)).toEqual(["Buy bread", "Buy milk"]);
+			expect(cache.read()).toEqual(remote.read());
+			// An id in capitals is the same id. A value that is not a UUID is refused.
+			expect(await post({ action: "add", id: id.toUpperCase(), title: "Buy milk" })).toMatchObject({
+				status: 200,
+				json: { item: { id } },
+			});
+			for (const bad of ["milk", 7, "f".repeat(64)])
+				expect(await post({ action: "add", id: bad, title: "Bad id" })).toMatchObject({
+					status: 400,
+					json: { error: "invalid_id" },
+				});
+			// Another caller can leave the id out: the portal mints one for each request.
+			const minted = [await post({ action: "add", title: "No id" }), await post({ action: "add", title: "No id" })];
+			expect(itemOf(minted[0]!).id).not.toBe(itemOf(minted[1]!).id);
+			expect(remote.read().items.map((item) => item.title)).toEqual(["Buy bread", "Buy milk", "No id", "No id"]);
+		} finally {
+			await portal.close();
+		}
+	});
+
+	it("runs writes that arrive together one after another, also when the queue is not empty", async () => {
+		const portal = await syncedPortal("sync-serial", (remote) => {
+			for (const title of ["One", "Two", "Three", "Four", "Five"]) remote.add({ title });
+		});
+		const { post, list, remote, cache } = portal;
+		const ids = remote.read().items.map((item) => item.id);
+		try {
+			await portal.stopService();
+			for (const id of ids.slice(0, 3))
+				expect(await post({ action: "edit", id, set: { owner: "Ada" } })).toMatchObject({
+					json: { mode: "queued" },
+				});
+			await portal.startService();
+			// Each of these replays the queue. Without an order, all but one would get a stale revision.
+			const together = await Promise.all([
+				...ids.map((id, index) => post({ action: "edit", id, set: { waitingOn: `reply ${index}` } })),
+				// A refused request in the middle does not stop the requests after it.
+				post({ action: "complete", id: randomUUID() }),
+				post({ action: "add", title: "Six" }),
+				post({ action: "sync" }),
+			]);
+			expect(together.map((response) => response.status)).toEqual([200, 200, 200, 200, 200, 400, 200, 200]);
+			expect(together.slice(0, 5).map((response) => (response.json as { mode: string }).mode)).toEqual(
+				Array.from({ length: 5 }, () => "remote"),
+			);
+			expect(cache.read()).toEqual(remote.read());
+			expect(readQueue(defaultQueuePath(cache.file)).items).toEqual([]);
+			expect(readRejected(defaultRejectedPath(cache.file)).items).toEqual([]);
+			expect(remote.read().items.map((item) => [item.title, item.owner, item.waitingOn])).toEqual([
+				["One", "Ada", "reply 0"],
+				["Two", "Ada", "reply 1"],
+				["Three", "Ada", "reply 2"],
+				["Four", null, "reply 3"],
+				["Five", null, "reply 4"],
+				["Six", null, null],
+			]);
+			expect((await tile(list)).sync).toMatchObject({ pending: 0, rejected: 0, lastError: null });
+		} finally {
+			await portal.close();
+		}
+	});
+
+	it("waits for the network one time when a derived row is acted on while the service is unreachable", async () => {
+		const requests: string[] = [];
+		let down = false;
+		const transport: TasksTransport = {
+			request: async (input) => {
+				requests.push(`${input.method} ${input.path}`);
+				if (down) throw new Error("connect ECONNREFUSED");
+				return fetchTransport.request(input);
+			},
+		};
+		const portal = await syncedPortal("sync-one-attempt", undefined, transport);
+		const { post, list, remote, cache } = portal;
+		try {
+			const derived = (await tile(list)).tasks.find((row) => row.title === "Settle the mandate")!;
+			expect(derived.inStore).toBe(false);
+			down = true;
+			const offline = await post({ action: "outcome", id: derived.id, outcome: "carried" });
+			expect(offline).toMatchObject({ status: 200, json: { mode: "queued", item: { outcome: "carried" } } });
+			// One attempt, for the promote. The outcome is queued with no second attempt.
+			expect(requests).toEqual(["GET /v1/health"]);
+			expect(readQueue(defaultQueuePath(cache.file)).items.map((item) => item.op)).toEqual(["promote", "outcome"]);
+			expect((await tile(list)).sync).toMatchObject({ pending: 2, lastError: { code: "unreachable" } });
+			// A stored row still costs one attempt for each action. The queue holds a promote, so it is the health read.
+			requests.length = 0;
+			expect(await post({ action: "resolve", id: itemOf(offline).id })).toMatchObject({ json: { mode: "queued" } });
+			expect(requests).toEqual(["GET /v1/health"]);
+			down = false;
+			expect(await post({ action: "sync" })).toMatchObject({ status: 200, json: { replayed: 3, rejected: 0 } });
+			expect(cache.read()).toEqual(remote.read());
+			expect(remote.read().items).toMatchObject([
+				{ id: itemOf(offline).id, title: "Settle the mandate", status: "done", source: { kind: "brief" } },
+			]);
+		} finally {
+			await portal.close();
+		}
+	});
+
 	it("reports the sync state of the tasks tile in each state", async () => {
 		const fixture = await buildPortalHome("sync-tile-local");
 		const local = new TasksState(join(fixture.home, "tasks.json"), () => FIXTURE_NOW);
@@ -925,6 +1071,7 @@ describe("portal task writes through sync", () => {
 				pending: 0,
 				rejected: 0,
 				heldBack: null,
+				safetyCopies: null,
 				lastError: null,
 				revision: 0,
 			});
@@ -951,6 +1098,7 @@ describe("portal task writes through sync", () => {
 				pending: 0,
 				rejected: 0,
 				heldBack: null,
+				safetyCopies: null,
 				lastError: null,
 				revision: 1,
 			});
@@ -971,6 +1119,24 @@ describe("portal task writes through sync", () => {
 				{ code: "task_missing", mutation: { op: "resolve", id: missing } },
 			]);
 			expect((await tile(list)).sync).toMatchObject({ pending: 0, rejected: 1, lastError: null });
+
+			// A safety copy of the last 7 days is counted, with the time in its name. An older one is not.
+			expect((await tile(list)).sync.safetyCopies).toBeNull();
+			writeFileSync(`${cache.file}.pre-sync-20261016T080000000Z`, "{}", { mode: 0o600 });
+			writeFileSync(`${cache.file}.pre-sync-20261001T080000000Z`, "{}", { mode: 0o600 });
+			expect((await tile(list)).sync.safetyCopies).toEqual({ count: 1, newest: "2026-10-16T08:00:00.000Z" });
+			// A change that was written to the cache and never queued is set aside by the next sync, and the answer names the copy.
+			cache.add({ title: "Never queued" });
+			const aside = await post({ action: "sync" });
+			expect(aside).toMatchObject({ status: 200, json: { safetyCopy: expect.stringContaining(".pre-sync-") } });
+			const copy = (aside.json as { safetyCopy: string }).safetyCopy;
+			expect(JSON.parse(readFileSync(copy, "utf8")).items.map((entry: { title: string }) => entry.title)).toContain(
+				"Never queued",
+			);
+			expect(cache.read().items.map((entry) => entry.title)).toEqual(["Here"]);
+			expect((await tile(list)).sync.safetyCopies).toMatchObject({ count: 2 });
+			expect(await post({ action: "sync" })).toMatchObject({ status: 200, json: { safetyCopy: null } });
+			expect(readdirSync(join(cache.file, "..")).filter((name) => name.includes(".pre-sync-"))).toHaveLength(3);
 
 			// A token that the service refuses is not the portal's own 401, which would sign the page out.
 			writeFileSync(portal.config.tokenFile, "wrong-credential", { mode: 0o600 });

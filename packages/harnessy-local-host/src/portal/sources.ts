@@ -50,6 +50,7 @@ import {
 	mergeTasks,
 	readQueue,
 	readRejected,
+	recentSafetyCopies,
 	TaskRefused,
 	type TasksState,
 	type TasksSyncConfig,
@@ -226,6 +227,9 @@ export const readTaskSync = (
 	const rejected = guarded(0, () => readRejected(defaultRejectedPath(tasks.file)).items.length);
 	const revision = guarded<number | null>(null, () => tasks.read().revision);
 	const held = status?.heldBack() ?? null;
+	// The newest first. The time of a copy is the UTC time in its file name.
+	const copies = recentSafetyCopies(tasks.file, now);
+	const stamp = /\.pre-sync-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{3})Z/u.exec(copies[0] ?? "");
 	return {
 		configured,
 		lastSyncedAt: lastSuccessfulSync(tasks.file),
@@ -233,6 +237,13 @@ export const readTaskSync = (
 		rejected,
 		// Only queued changes can wait for a newer service.
 		heldBack: pending > 0 && held !== null ? { count: held.count, missing: [...held.missing] } : null,
+		safetyCopies:
+			stamp === null
+				? null
+				: {
+						count: copies.length,
+						newest: `${stamp[1]}-${stamp[2]}-${stamp[3]}T${stamp[4]}:${stamp[5]}:${stamp[6]}.${stamp[7]}Z`,
+					},
 		lastError: unreadable === undefined ? (status?.read() ?? null) : { code: unreadable, at: now.toISOString() },
 		revision,
 	};
