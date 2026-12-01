@@ -19,7 +19,11 @@
  * port with a store in the temporary directory. With real pointer and keyboard
  * input it adds a task, marks it done, runs a sync and reloads the page; it
  * fails unless the task is still done on the page, in the portal's cache and in
- * the service's store.
+ * the service's store. The Focus journey then opens the Tasks page on its
+ * default Focus tab, sets a due date of today on a task with the pointer, sees
+ * the row move to "Due today", marks it done with the `x` key, syncs, reloads,
+ * and checks the page, the cache and the service again. It also checks the
+ * Focus tab at 390 px.
  *
  * It refuses to run outside CI unless HARNESSY_BROWSER_SMOKE=1 is set, so it
  * never opens a browser on a developer machine by accident. The browser runs
@@ -434,6 +438,63 @@ try {
 			failures.push(`tasks journey: stores differ after sync: cache ${JSON.stringify(cached?.status)}, service ${JSON.stringify(hosted?.status)}`);
 		if ((await readItems(taskStore)).length !== 1) failures.push("tasks journey: the service holds more than the one added task");
 		await check("tasks journey at 1280px");
+
+		// The Focus journey: the Tasks page opens on the Focus tab. Set a due date of today with the
+		// pointer, see the row move to "Due today", mark it done with the keyboard, sync and reload.
+		const focusTitle = "Focus journey task";
+		const storedFocus = async (file) => (await readItems(file)).find((item) => item.title === focusTitle);
+		const focusRow = `[...document.querySelectorAll('[data-focus-row]')].find(row => row.querySelector('.focus-title')?.textContent === ${JSON.stringify(focusTitle)})`;
+		const focusGroup = () => evaluate(`(${focusRow})?.closest('.focus-group')?.querySelector('h2')?.textContent ?? null`);
+		await evaluate("location.hash = '#/tasks'");
+		await until("the Focus tab by default", () => evaluate("document.querySelector('.tabs a[aria-current=\"page\"]')?.textContent === 'Focus' && document.querySelector('.focus') !== null"));
+		if (await evaluate("document.querySelectorAll('.task-head .stat').length") !== 4) failures.push("focus journey: the header does not show the four counts");
+		await pointerClick("Add task", buttonNamed("Add task"));
+		await pointerClick("the title field", "document.querySelector('.task-add input')");
+		await page("Input.insertText", { text: focusTitle });
+		await pointerClick("Save", buttonNamed("Save"));
+		await until("the added task under Next up", async () => (await focusGroup())?.startsWith("Next up"));
+		// At phone width the rows are cards, nothing overflows and the done control is 44 px.
+		await page("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+		await page("Emulation.setTouchEmulationEnabled", { enabled: true });
+		await until("focus cards at 390px", () => evaluate(`!!(${focusRow})?.classList.contains('stack-card')`));
+		await wait(300);
+		await check("focus tab at 390px");
+		await checkPhone("focus tab at 390px");
+		const smallFocus = await evaluate("[...document.querySelectorAll('.focus-check, .focus-group-toggle, .focus button.focus-chip, .task-head .button')].filter(el => { const r=el.getBoundingClientRect(); return r.width > 0 && (r.width < 44 || r.height < 44); }).map(el => el.outerHTML.slice(0,120))");
+		if (smallFocus.length) failures.push(`focus controls below 44px at 390px: ${JSON.stringify(smallFocus)}`);
+		if (await evaluate("getComputedStyle(document.querySelector('.task-head')).position") !== "sticky") failures.push("focus tab at 390px: the header row does not stay in view");
+		await page("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
+		await page("Emulation.setTouchEmulationEnabled", { enabled: false });
+		await until("focus rows at 1280px", () => evaluate(`!!(${focusRow}) && !(${focusRow}).classList.contains('stack-card')`));
+		await pointerClick("the Date menu of the row", `(${focusRow})?.querySelector('[data-focus-opener^="date:"]')`);
+		await pointerClick("Today in the date menu", "[...document.querySelectorAll('.focus-menu button')].find(el => el.textContent.trim() === 'Today')");
+		await until("the row under Due today", async () => (await focusGroup())?.startsWith("Due today"));
+		const today = `${part("year")}-${part("month")}-${part("day")}`;
+		const dated = await storedFocus(taskStore);
+		if (dated?.due !== today || dated?.dueAuthority !== "human") failures.push(`focus journey: the service did not store today as a confirmed date: ${JSON.stringify([dated?.due, dated?.dueAuthority])}`);
+		if (!await evaluate(`(${focusRow}).classList.contains('focus-cursor')`)) failures.push("focus journey: the row that was changed does not have the cursor");
+		// A real key press: `x` marks the row under the cursor done.
+		await page("Input.dispatchKeyEvent", { type: "keyDown", key: "x", code: "KeyX", text: "x", windowsVirtualKeyCode: 88 });
+		await page("Input.dispatchKeyEvent", { type: "keyUp", key: "x", code: "KeyX", windowsVirtualKeyCode: 88 });
+		await until("the row leaves the Focus tab", () => evaluate(`!(${focusRow})`));
+		if (!await evaluate("[...document.querySelectorAll('.focus-notice button')].some(el => el.textContent === 'Undo')")) failures.push("focus journey: no Undo control after done");
+		if ((await storedFocus(taskStore))?.status !== "done") failures.push("focus journey: the service did not record the task as done");
+		await pointerClick("Sync now", buttonNamed("Sync now"));
+		await until("a finished sync", async () => /Synced \d+ (s|min) ago/u.test(await chipText()));
+		await page("Page.reload");
+		await until("the app after reload", () => evaluate("document.querySelector('.app') !== null"));
+		await evaluate("location.hash = '#/tasks'");
+		await until("the Focus tab after reload", () => evaluate("document.querySelector('.focus') !== null"));
+		if (await evaluate(`!!(${focusRow})`)) failures.push("focus journey: the done task is open again after sync and reload");
+		await evaluate("location.hash = '#/tasks/done'");
+		const focusDoneRow = `[...document.querySelectorAll('.screen tbody tr')].find(row => row.querySelector('.task-title-button')?.textContent === ${JSON.stringify(focusTitle)})`;
+		await until("the done task on the page after sync and reload", () => evaluate(`!!(${focusDoneRow})`));
+		const focusShown = await evaluate(`(${focusDoneRow}).querySelector('.status').textContent.trim()`);
+		if (focusShown !== "done") failures.push(`focus journey: after sync and reload the task shows ${focusShown}`);
+		const [focusCached, focusHosted] = [await storedFocus(join(stateDir, "tasks.json")), await storedFocus(taskStore)];
+		if (focusCached?.status !== "done" || focusHosted?.status !== "done" || focusCached.id !== focusHosted.id || focusCached.due !== today)
+			failures.push(`focus journey: stores differ after sync: cache ${JSON.stringify([focusCached?.status, focusCached?.due])}, service ${JSON.stringify([focusHosted?.status, focusHosted?.due])}`);
+		await check("focus journey at 1280px");
 	}
 	// Exercise the real Links API and disk store through the rendered explorer.
 	// All mutations stay in this script's disposable state directory.
@@ -658,5 +719,5 @@ if (failures.length > 0) {
 	process.exit(1);
 }
 process.stdout.write(
-	"Harnessy app browser smoke passed: no CSP violation, console error or failed request, no <style> element, no overflow at 390 px, same-tab meeting review and browser history passed, and a task added and marked done stayed done after sync and reload.\n",
+	"Harnessy app browser smoke passed: no CSP violation, console error or failed request, no <style> element, no overflow at 390 px, same-tab meeting review and browser history passed, a task added and marked done stayed done after sync and reload, and a task dated and marked done on the Focus tab stayed done after sync and reload.\n",
 );
