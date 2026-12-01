@@ -23,6 +23,8 @@ export type {
 	AppActionData as AppAction,
 	CommunityGenerationData,
 	FathomAccountsData,
+	FocusData as Focus,
+	FocusRowData as FocusRow,
 	InboxItemData as InboxItem,
 	InboxListData,
 	JobData as Job,

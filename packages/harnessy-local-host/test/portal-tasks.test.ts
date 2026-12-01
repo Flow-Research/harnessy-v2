@@ -6,12 +6,15 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	applyQueuedLocally,
+	buildFocus,
 	defaultQueuePath,
 	defaultRejectedPath,
 	enqueueMutation,
+	type Focus,
 	fetchTransport,
 	readQueue,
 	readRejected,
+	resolveOwnerNames,
 	startTasksHttpServer,
 	syncTasks,
 	type TasksHttpServer,
@@ -42,7 +45,13 @@ const start = async (
 	tasksSync?: () => TasksSyncConfig | undefined,
 	tasksSyncStatus?: TasksSyncStatus,
 	tasksTransport?: TasksTransport,
+	extra: {
+		readonly env?: NodeJS.ProcessEnv;
+		readonly cacheTtlMs?: number;
+		readonly clock?: () => number;
+	} = {},
 ) => {
+	const clock = extra.clock ?? (() => FIXTURE_NOW.getTime());
 	const token = "e".repeat(43);
 	const server = await startPortalServer({
 		installToken: token,
@@ -51,18 +60,18 @@ const start = async (
 		tasksSyncStatus,
 		...(tasksTransport === undefined ? {} : { tasksTransport }),
 		// Each list request reads the sources again, so a test sees a change at once.
-		cacheTtlMs: 0,
+		cacheTtlMs: extra.cacheTtlMs ?? 0,
 		// The portal fixes the day of an outcome and of a stored brief row with this clock.
-		clock: () => FIXTURE_NOW.getTime(),
+		clock,
 		version: "test",
 		tasks,
 		sources: createPortalSources({
 			homeRoot: home,
-			env: { USER: FIXTURE_USER },
+			env: extra.env ?? { USER: FIXTURE_USER },
 			probe: () => "unsupported",
 			probePort: async () => false,
 			timeoutMs: 250,
-			clock: () => FIXTURE_NOW,
+			clock: () => new Date(clock()),
 			tasks,
 			tasksSync,
 			tasksSyncStatus,
@@ -1220,6 +1229,301 @@ describe("portal task writes through sync", () => {
 			});
 		} finally {
 			await server.close();
+		}
+	});
+});
+
+interface FocusTile
+	extends Pick<Focus, "snapshotId" | "revision" | "day" | "warnings" | "ownerNamesSource" | "counts"> {
+	readonly groups: Focus["groups"];
+	readonly otherSources: number;
+}
+const focusOf = async (list: () => ReturnType<typeof rawRequest>): Promise<FocusTile> =>
+	((await tile(list)) as unknown as { focus: FocusTile }).focus;
+const focusIds = (focus: Pick<Focus, "groups">, group: keyof Focus["groups"]) =>
+	focus.groups[group].map((row) => row.id);
+/** The day before the fixture day, and days around it, as Lagos days. */
+const DAY = { before: "2026-10-15", yesterday: "2026-10-16", today: "2026-10-17", later: "2026-10-27" };
+
+describe("the focus view of the tasks tile", () => {
+	it("is what buildFocus returns for the stored items, with the rows of Markdown files counted apart", async () => {
+		const fixture = await buildPortalHome("focus-tile");
+		const tasks = new TasksState(join(fixture.home, "tasks.json"), () => FIXTURE_NOW);
+		tasks.add({ title: "Late and mine", due: DAY.before });
+		tasks.add({ title: "Mine today", due: DAY.today });
+		tasks.addFollowup({ title: "Late and theirs", owner: "Ada", due: DAY.yesterday });
+		tasks.add({ title: "Mine with no date" });
+		const { server, list } = await start(fixture.home, tasks);
+		try {
+			const data = await tile(list);
+			const focus = await focusOf(list);
+			// The owner names come from the login name here, as the digest command reads them.
+			const owner = resolveOwnerNames({ env: { USER: FIXTURE_USER } });
+			expect(owner).toEqual({ names: [FIXTURE_USER], source: "login" });
+			const built = buildFocus(tasks.read(), FIXTURE_NOW, {
+				ownerNames: owner.names,
+				ownerNamesSource: owner.source,
+			});
+			expect(focus.groups).toEqual(built.groups);
+			expect(focus.counts).toEqual(built.counts);
+			expect(focus).toMatchObject({
+				snapshotId: built.snapshotId,
+				revision: built.revision,
+				day: DAY.today,
+				ownerNamesSource: "login",
+				warnings: ["owner_names_not_configured"],
+			});
+			const titles = (group: keyof Focus["groups"]) => focus.groups[group].map((row) => row.title);
+			expect(titles("overdue")).toEqual(["Late and mine"]);
+			expect(titles("dueToday")).toEqual(["Mine today"]);
+			expect(titles("chase")).toEqual(["Late and theirs"]);
+			expect(titles("nextUp")).toEqual(["Mine with no date"]);
+			expect(focus.counts).toMatchObject({ overdue: 1, dueToday: 1, chase: 1, mineOpen: 3, unplaced: 0 });
+			// A reminder that is only a line in its Markdown file is in the list, in no group, and in the count.
+			const markdownOnly = data.tasks.filter(
+				(row) => !row.inStore && row.status !== "done" && row.status !== "dropped",
+			);
+			expect(markdownOnly.some((row) => row.title.startsWith("Call the bank"))).toBe(true);
+			const placed = Object.values(focus.groups).flat();
+			expect(placed).toHaveLength(4);
+			expect(placed.some((row) => row.title.startsWith("Call the bank"))).toBe(false);
+			expect(placed.every((row) => tasks.read().items.some((item) => item.id === row.id))).toBe(true);
+			expect(focus.otherSources).toBe(markdownOnly.length);
+			expect(focus.otherSources).toBeGreaterThan(0);
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("takes the owner names from the sync settings, then the environment, then the login name", async () => {
+		const fixture = await buildPortalHome("focus-names");
+		const tasks = new TasksState(join(fixture.home, "tasks.json"), () => FIXTURE_NOW);
+		tasks.add({ title: "Named for me", owner: "Julian Duru", due: DAY.before });
+		const settings = { endpoint: "http://127.0.0.1:9", tokenFile: join(fixture.home, "absent-token") };
+		const cases: ReadonlyArray<{
+			readonly sync?: () => TasksSyncConfig | undefined;
+			readonly env: NodeJS.ProcessEnv;
+			readonly source: string;
+			readonly mine: boolean;
+		}> = [
+			{
+				sync: () => ({ ...settings, ownerNames: ["Julian Duru"] }),
+				env: { USER: FIXTURE_USER, HARNESSY_TASKS_OWNER_NAMES: "Someone Else" },
+				source: "config",
+				mine: true,
+			},
+			{ env: { USER: FIXTURE_USER, HARNESSY_TASKS_OWNER_NAMES: " Julian Duru , JD" }, source: "env", mine: true },
+			{ sync: () => settings, env: { USER: FIXTURE_USER }, source: "login", mine: false },
+			// Sync settings that cannot be read count as absent; the focus view is still built.
+			{
+				sync: () => {
+					throw new Error("unreadable settings");
+				},
+				env: { USER: FIXTURE_USER, HARNESSY_TASKS_OWNER_NAMES: "Julian Duru" },
+				source: "env",
+				mine: true,
+			},
+			{ env: {}, source: "none", mine: false },
+		];
+		for (const entry of cases) {
+			const { server, list } = await start(fixture.home, tasks, entry.sync, undefined, undefined, {
+				env: entry.env,
+			});
+			try {
+				const focus = await focusOf(list);
+				expect(focus.ownerNamesSource).toBe(entry.source);
+				expect(focus.warnings).toEqual(
+					entry.source === "login" || entry.source === "none" ? ["owner_names_not_configured"] : [],
+				);
+				expect(focus.groups.overdue.map((row) => row.title)).toEqual(entry.mine ? ["Named for me"] : []);
+				expect(focus.groups.chase.map((row) => row.title)).toEqual(entry.mine ? [] : ["Named for me"]);
+			} finally {
+				await server.close();
+			}
+		}
+	});
+
+	it("leaves the focus view out when the store cannot be read", async () => {
+		const fixture = await buildPortalHome("focus-unreadable");
+		const tasks = new TasksState(join(fixture.home, "tasks.json"), () => FIXTURE_NOW);
+		writeFileSync(tasks.file, "{ not a store");
+		const { server, list } = await start(fixture.home, tasks);
+		try {
+			const data = (await tile(list)) as unknown as { focus?: unknown; tasks: Row[] };
+			expect(data.focus).toBeUndefined();
+			expect(data.tasks.length).toBeGreaterThan(0);
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("reads the list again within the cache time when the store file or the Lagos day changes", async () => {
+		const fixture = await buildPortalHome("focus-cache");
+		// 23:30 in Lagos on the fixture day.
+		let now = Date.parse("2026-10-17T22:30:00.000Z");
+		const tasks = new TasksState(join(fixture.home, "tasks.json"), () => new Date(now));
+		const first = tasks.add({ title: "Due on the fixture day", due: DAY.today });
+		const { server, list } = await start(fixture.home, tasks, undefined, undefined, undefined, {
+			cacheTtlMs: 3_600_000,
+			clock: () => now,
+			env: { USER: FIXTURE_USER, HARNESSY_TASKS_OWNER_NAMES: FIXTURE_USER },
+		});
+		try {
+			const before = await focusOf(list);
+			expect(focusIds(before, "dueToday")).toEqual([first.id]);
+			// The same request is answered from the cache.
+			expect((await focusOf(list)).snapshotId).toBe(before.snapshotId);
+			// Another process writes the store (the command line or a capture): the next read shows it.
+			const second = tasks.add({ title: "Added from the command line", due: DAY.today });
+			const after = await focusOf(list);
+			expect(focusIds(after, "dueToday").sort()).toEqual([first.id, second.id].sort());
+			expect(after.revision).toBe(tasks.read().revision);
+			// 40 minutes later it is the next day in Lagos: both items are overdue, with no store change.
+			now += 40 * 60_000;
+			const nextDay = await focusOf(list);
+			expect(nextDay.day).toBe("2026-10-18");
+			expect(focusIds(nextDay, "dueToday")).toEqual([]);
+			expect(focusIds(nextDay, "overdue").sort()).toEqual([first.id, second.id].sort());
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("sends each row action through the existing actions, and a sync keeps each change", async () => {
+		const portal = await syncedPortal("focus-actions", (remote) => {
+			remote.add({ title: "Finish me", due: DAY.before });
+			remote.add({ title: "Snooze me", due: DAY.today });
+			remote.add({ title: "Date me" });
+			remote.add({ title: "Delegate me" });
+			remote.addFollowup({ title: "Chase them", owner: "Ada", due: DAY.yesterday });
+			remote.add({ title: "Drop me" });
+			remote.add({ title: "Pin me", due: DAY.later });
+		});
+		const { post, list, remote, cache, config } = portal;
+		const [finish, snooze, date, delegate, chase, drop, pin] = remote.read().items.map((item) => item.id) as [
+			string,
+			string,
+			string,
+			string,
+			string,
+			string,
+			string,
+		];
+		// A captured date, as a meeting capture stores it.
+		remote.edit(date, { due: DAY.later, dueAuthority: "candidate" });
+		cache.installSnapshot(remote.read());
+		/** Send one action, then sync: the cache is the copy of the service and holds the change. */
+		const send = async (body: Record<string, unknown>) => {
+			const response = await post(body);
+			expect(response.status, JSON.stringify(response.json)).toBe(200);
+			expect(await syncTasks({ tasksFile: cache.file, config })).toMatchObject({ remaining: 0, rejected: 0 });
+			expect(cache.read()).toEqual(remote.read());
+			return focusOf(list);
+		};
+		try {
+			const start = await focusOf(list);
+			expect(focusIds(start, "overdue")).toEqual([finish]);
+			expect(focusIds(start, "dueToday")).toEqual([snooze]);
+			expect(focusIds(start, "chase")).toEqual([chase]);
+			// A captured date gives no points and is marked as unconfirmed.
+			expect(
+				Object.values(start.groups)
+					.flat()
+					.find((row) => row.id === date),
+			).toMatchObject({ dateConfirmed: false, dueAuthority: "candidate", reason: "Yours, date unconfirmed" });
+
+			// Done, then Undo: the outcome `carried` reopens the item with its date.
+			let focus = await send({ action: "complete", id: finish });
+			expect(focusIds(focus, "overdue")).toEqual([]);
+			expect(find(remote, finish)).toMatchObject({ status: "done", outcome: "done" });
+			focus = await send({ action: "outcome", id: finish, outcome: "carried" });
+			expect(focusIds(focus, "overdue")).toEqual([finish]);
+			expect(find(remote, finish)).toMatchObject({ status: "todo", outcome: "carried", due: DAY.before });
+
+			// Snooze: the row is in no group until its day.
+			focus = await send({ action: "edit", id: snooze, set: { snoozedUntil: "2026-10-19" } });
+			expect(
+				Object.values(focus.groups)
+					.flat()
+					.map((row) => row.id),
+			).not.toContain(snooze);
+			expect(focus.counts.snoozed).toBe(1);
+			expect(find(remote, snooze)?.snoozedUntil).toBe("2026-10-19");
+
+			// Confirm the captured date, then set another date, then clear it.
+			focus = await send({ action: "edit", id: date, set: { due: DAY.later, dueAuthority: "human" } });
+			expect(
+				Object.values(focus.groups)
+					.flat()
+					.find((row) => row.id === date),
+			).toMatchObject({
+				dateConfirmed: true,
+				dueAuthority: "human",
+			});
+			focus = await send({ action: "edit", id: date, set: { due: DAY.today, dueAuthority: "human" } });
+			expect(focusIds(focus, "dueToday")).toEqual([date]);
+			focus = await send({ action: "edit", id: date, set: { due: null } });
+			expect(focusIds(focus, "dueToday")).toEqual([]);
+			expect(find(remote, date)).toMatchObject({ due: null, dueAuthority: null });
+
+			// Delegate: the item waits on its new owner.
+			focus = await send({ action: "outcome", id: delegate, outcome: "delegated", owner: "Oluchi" });
+			expect(find(remote, delegate)).toMatchObject({ status: "waiting", owner: "Oluchi", outcome: "delegated" });
+			expect(
+				Object.values(focus.groups)
+					.flat()
+					.find((row) => row.id === delegate),
+			).toMatchObject({
+				ownerClass: "other",
+				counterparty: "Oluchi",
+			});
+
+			// Chased: the day and the count are recorded, and the row is silent for two days.
+			focus = await send({ action: "edit", id: chase, set: { chased: DAY.today, snoozedUntil: "2026-10-19" } });
+			expect(focusIds(focus, "chase")).toEqual([]);
+			expect(find(remote, chase)).toMatchObject({ chasedAt: DAY.today, chaseCount: 1, snoozedUntil: "2026-10-19" });
+
+			// Drop, then Undo. A row that was waiting gets its status back with a second change.
+			focus = await send({ action: "outcome", id: drop, outcome: "dropped" });
+			expect(
+				Object.values(focus.groups)
+					.flat()
+					.map((row) => row.id),
+			).not.toContain(drop);
+			focus = await send({ action: "outcome", id: drop, outcome: "carried" });
+			expect(
+				Object.values(focus.groups)
+					.flat()
+					.map((row) => row.id),
+			).toContain(drop);
+			await send({ action: "outcome", id: delegate, outcome: "dropped" });
+			await send({ action: "outcome", id: delegate, outcome: "carried" });
+			focus = await send({ action: "edit", id: delegate, set: { status: "waiting" } });
+			expect(find(remote, delegate)).toMatchObject({ status: "waiting", owner: "Oluchi" });
+
+			// Pin to the top for seven days, set the importance, then unpin.
+			// The task service checks the end of a pin against its own clock, which is the real clock here.
+			const expires = new Date(Date.now() + 7 * 86_400_000).toISOString();
+			focus = await send({ action: "edit", id: pin, set: { manualPriority: 1, pinExpiresAt: expires } });
+			expect(focus.groups.nextUp[0]).toMatchObject({ id: pin, pinned: true, pinExpiresAt: expires });
+			await send({ action: "edit", id: pin, set: { importance: "I2" } });
+			expect(find(remote, pin)?.importance).toBe("I2");
+			focus = await send({ action: "edit", id: pin, set: { manualPriority: null, pinExpiresAt: null } });
+			expect(
+				Object.values(focus.groups)
+					.flat()
+					.find((row) => row.id === pin)?.pinned,
+			).toBe(false);
+			expect(find(remote, pin)).toMatchObject({ manualPriority: null, pinExpiresAt: null, importance: "I2" });
+
+			// A refused change leaves the store and the focus view as they were.
+			const before = await focusOf(list);
+			const refused = await post({ action: "edit", id: pin, set: { snoozedUntil: "not a day" } });
+			expect(refused.status).toBe(400);
+			expect((await focusOf(list)).snapshotId).toBe(before.snapshotId);
+			expect(cache.read()).toEqual(remote.read());
+		} finally {
+			await portal.close();
 		}
 	});
 });
