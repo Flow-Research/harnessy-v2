@@ -732,8 +732,16 @@ describe("jobs", () => {
 
 	it("derives health from launchd, logs and liveness, with next runs in Lagos and last activity as log mtime", async () => {
 		const probes: string[] = [];
+		// The evening reminder has a plist file and is not loaded. The midnight row below has no plist.
+		const homeRoot = tempDir("jobs-installed");
+		mkdirSync(join(homeRoot, "Library", "LaunchAgents"), { recursive: true });
+		writeFileSync(
+			join(homeRoot, "Library", "LaunchAgents", "com.flow-harness.tasks-digest.evening.plist"),
+			"<plist/>",
+		);
 		const list = await readJobs(
 			context({
+				homeRoot,
 				probePort: async (host, port) => {
 					probes.push(`${host}:${port}`);
 					return port === 8770 || (port === 4788 && host === "::1");
@@ -765,6 +773,7 @@ describe("jobs", () => {
 			// A reminder job whose last run failed, or that is not loaded, is an error on the Jobs page.
 			["tasks-digest-morning", "error", "last exit 1"],
 			["tasks-digest-midday", "ok", "waiting for next run"],
+			// Its plist exists and launchd has not loaded it: an error.
 			["tasks-digest-evening", "error", "not loaded"],
 			["community-review", "error", "loaded without a process"],
 			["meeting-publication", "ok", "running"],
@@ -778,6 +787,32 @@ describe("jobs", () => {
 			schedule: "13:00 daily",
 			nextRun: "2026-10-17T12:00:00.000Z",
 		});
+		// Before the reminder jobs are installed there is no plist. The rows are idle and are not errors.
+		const fresh = await readJobs(
+			context({
+				health: {
+					"com.flow-harness.tasks-digest.morning": missing("not_loaded"),
+					"com.flow-harness.tasks-digest.midday": missing("not_loaded"),
+					"com.flow-harness.tasks-digest.evening": missing("not_loaded"),
+					"com.flow-harness.life-orchestrator.weekly-plan": missing("not_loaded"),
+				},
+			}),
+		);
+		expect(
+			fresh.jobs
+				.filter((entry) => entry.id.startsWith("tasks-digest-") || entry.id === "weekly-plan")
+				.map((entry) => [entry.id, entry.health, entry.healthReason, entry.nextRun]),
+		).toEqual([
+			// A job that is not optional stays an error when it is not loaded.
+			["weekly-plan", "error", "not loaded", null],
+			["tasks-digest-morning", "idle", "not installed", null],
+			["tasks-digest-midday", "idle", "not installed", null],
+			["tasks-digest-evening", "idle", "not installed", null],
+		]);
+		expect(fresh.errorCount).toBe(fresh.jobs.filter((entry) => entry.health === "error").length);
+		expect(fresh.jobs.filter((entry) => entry.health === "error").map((entry) => entry.id)).not.toEqual(
+			expect.arrayContaining([expect.stringMatching(/^tasks-digest-/u)]),
+		);
 		expect(byId.get("tasks-digest-morning")?.controls.map((control) => control.target)).toEqual([
 			"harnessy jarvis tasks digest --slot morning --send --channels desktop",
 			"harnessy jarvis tasks reminders status",
