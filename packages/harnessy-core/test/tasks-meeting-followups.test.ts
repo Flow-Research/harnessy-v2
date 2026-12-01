@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,13 +7,21 @@ import { afterEach, describe, expect, it } from "vitest";
 import { extractNextSteps } from "../src/jarvis/fathom/next-steps.ts";
 import {
 	captureMeetingFollowups,
+	captureMeetingPending,
 	capturePublishedBrief,
 	flushTasksQueue,
+	learnMeetingCapability,
+	meetingOwnerNamesNotice,
+	meetingPendingPath,
 	planMeetingCapture,
+	readMeetingPending,
 	renderMeetingNotePlan,
+	resolveMeetingOwnerNames,
+	serviceCapabilitiesPath,
 } from "../src/jarvis/tasks/capture.ts";
 import { startTasksHttpServer, type TasksHttpServer } from "../src/jarvis/tasks/http.ts";
 import {
+	defaultMeetingLoginName,
 	defaultMeetingOwnerNames,
 	MEETING_NEXT_STEPS_CAPABILITY,
 	type MeetingFollowupNote,
@@ -27,7 +35,14 @@ import {
 	sameCommitment,
 } from "../src/jarvis/tasks/meeting-followups.ts";
 import { TASK_ID, TasksState } from "../src/jarvis/tasks/store.ts";
-import { defaultQueuePath, fetchTransport, readQueue, type TasksTransport } from "../src/jarvis/tasks/sync.ts";
+import {
+	applyQueuedLocally,
+	defaultQueuePath,
+	enqueueMutation,
+	fetchTransport,
+	readQueue,
+	type TasksTransport,
+} from "../src/jarvis/tasks/sync.ts";
 import { extractBriefTasks } from "../src/read-model/followups.ts";
 
 const roots: string[] = [];
@@ -437,9 +452,26 @@ describe("meeting Next Steps follow-ups", () => {
 				"- Kemi to send the contract to the lawyer and book the review call",
 			]),
 		).toEqual(["Kemi to send the contract to the lawyer and book the review call"]);
+		// The words must end where a clause of the action item ends.
 		expect(
 			kept("Send the price list to the bank before the audit", null, ["- Send the price list to the bank"]),
+		).toHaveLength(1);
+		expect(
+			kept("Follow up with Kemi: send the price list to the bank", null, ["- Send the price list to the bank."]),
 		).toEqual([]);
+		expect(
+			kept("Send the price list to the bank, then call the auditor", null, ["- Send the price list to the bank"]),
+		).toEqual([]);
+		// "Bola" inside "Bola's lawyer" is another person, and a negation turns the meaning.
+		expect(kept("Send the price list to Bola's lawyer", null, ["- Send the price list to Bola"])).toEqual([
+			"Send the price list to Bola",
+		]);
+		expect(kept("Do not send the price list to the bank", null, ["- Send the price list to the bank"])).toHaveLength(
+			1,
+		);
+		expect(
+			kept("We agreed never to send the price list to the bank", null, ["- Send the price list to the bank"]),
+		).toHaveLength(1);
 		expect(
 			plan("Send the price list to the bank", null, ["- Send the price list to the bank."]).duplicates,
 		).toHaveLength(1);
@@ -527,9 +559,11 @@ describe("meeting Next Steps follow-ups", () => {
 			"Tunde Bello",
 			"TB",
 		]);
-		expect(defaultMeetingOwnerNames({ FLOW_USER: "tunde", USER: "x" })).toEqual(["tunde"]);
-		expect(defaultMeetingOwnerNames({ USER: "x" })).toEqual(["x"]);
-		expect(defaultMeetingOwnerNames({})).toEqual([]);
+		// The login name is not a configured name.
+		expect(defaultMeetingOwnerNames({ FLOW_USER: "tunde", USER: "x" })).toEqual([]);
+		expect(defaultMeetingLoginName({ FLOW_USER: "tunde", USER: "x" })).toBe("tunde");
+		expect(defaultMeetingLoginName({ USER: "x" })).toBe("x");
+		expect(defaultMeetingLoginName({})).toBeNull();
 	});
 
 	it("gives the older batch shape when Next Steps capture is off", () => {
@@ -813,5 +847,335 @@ describe("Next Steps follow-ups and the service capability", () => {
 		expect(after).toHaveLength(2);
 		expect(after[0]).toEqual(before[0]);
 		expect(after[1]).toMatchObject({ title: "Send deck", source: { line: 9 }, captureKind: null });
+	});
+
+	it("knows the user by the login name alone, by the recorder, or by a configured name", () => {
+		const root = tempRoot();
+		// Only the login name: the first word of a full name is enough, so the user's own item is not `waiting`.
+		expect(meetingFollowupStatus("Tunde Bello", [], "tunde")).toEqual({ status: "todo" });
+		expect(meetingFollowupStatus("Tunde", [], "TUNDE")).toEqual({ status: "todo" });
+		expect(meetingFollowupStatus("Kemi & Tunde Bello", [], "tunde")).toEqual({ status: "todo" });
+		expect(meetingFollowupStatus("Kemi Ade", [], "tunde")).toEqual({ status: "waiting", waitingOn: "Kemi Ade" });
+		expect(meetingFollowupStatus("Bello Tunde", [], "tunde")).toMatchObject({ status: "waiting" });
+		expect(meetingFollowupStatus("Tunde Bello", [], null)).toMatchObject({ status: "waiting" });
+		// With a configured or a recorder name the strict rule stays, and the login name is not used.
+		expect(meetingFollowupStatus("Tunde Okafor", ["Tunde Bello"], "tunde")).toMatchObject({ status: "waiting" });
+		expect(meetingFollowupStatus("Tunde Bello", ["tunde"], "tunde")).toMatchObject({ status: "waiting" });
+		const mine = { text: "Order the tents", owner: "Tunde Bello", completed: false, line: 30 };
+		const other = { text: "Book the hall", owner: "Tunde Okafor", completed: false, line: 31 };
+		const statuses = (extra: Partial<MeetingFollowupNote>, options: Parameters<typeof meetingFollowupPlan>[1]) => {
+			const plan = meetingFollowupPlan(note(root, { actionItems: [mine, other], ...extra }), options);
+			return [plan.ownerNamesSource, ...plan.batch.items.map((item) => item.status)];
+		};
+		expect(statuses({}, { ownerNames: [], loginName: "tunde" })).toEqual(["login", "todo", "todo"]);
+		expect(statuses({ recorder: "Tunde Bello" }, { ownerNames: [], loginName: "tunde" })).toEqual([
+			"names",
+			"todo",
+			"waiting",
+		]);
+		expect(statuses({ recorder: "Tunde Bello" }, { ownerNames: ["TB"], loginName: null })).toEqual([
+			"names",
+			"todo",
+			"waiting",
+		]);
+		expect(statuses({ recorder: "Kemi Ade" }, { ownerNames: ["Tunde Okafor"], loginName: "tunde" })).toEqual([
+			"names",
+			"waiting",
+			"todo",
+		]);
+		expect(statuses({}, { ownerNames: [], loginName: null })).toEqual(["none", "waiting", "waiting"]);
+		expect(meetingOwnerNamesNotice(["names", "login"])).toBe("Owner names are not configured; using the login name.");
+		expect(meetingOwnerNamesNotice(["names"])).toBeNull();
+		// The sources, in order: the option, the configuration, the sync configuration file, the environment.
+		const syncConfigFile = join(root, "tasks-sync.json");
+		writeFileSync(
+			syncConfigFile,
+			JSON.stringify({ endpoint: "https://x.example", tokenFile: "t", ownerNames: [" Sync Name ", 7, ""] }),
+		);
+		const env = { HARNESSY_TASKS_OWNER_NAMES: "Env Name", USER: "tunde" };
+		const resolved = (input: Parameters<typeof resolveMeetingOwnerNames>[0]) => {
+			const names = resolveMeetingOwnerNames({ env, ...input });
+			return [names.source, names.ownerNames, names.loginName];
+		};
+		expect(resolved({ explicit: ["Flag Name", " "], configured: ["Config Name"], syncConfigFile })).toEqual([
+			"option",
+			["Flag Name"],
+			"tunde",
+		]);
+		expect(resolved({ explicit: [""], configured: ["Config Name"], syncConfigFile })).toEqual([
+			"config",
+			["Config Name"],
+			"tunde",
+		]);
+		expect(resolved({ syncConfigFile })).toEqual(["sync-config", ["Sync Name"], "tunde"]);
+		expect(resolved({ syncConfigFile: join(root, "absent.json") })).toEqual(["env", ["Env Name"], "tunde"]);
+		writeFileSync(syncConfigFile, "{ not json");
+		expect(resolved({ syncConfigFile, env: { USER: "tunde" } })).toEqual(["none", [], "tunde"]);
+	});
+
+	it("gives the date of a Next Steps line that is left out to its action item", () => {
+		const root = tempRoot();
+		const tasksFile = join(root, "tasks.json");
+		const both = note(root, {
+			actionItems: [
+				{ text: "Send the price list by Friday", owner: "Kemi Ade", completed: false, line: 30 },
+				{ text: "Book the hall", owner: null, completed: false, line: 31 },
+			],
+			nextSteps: extractNextSteps(
+				"### Next Steps\n- Kemi: Send the price list by Friday.\n- Book the hall.",
+				"2026-11-27",
+			),
+		});
+		const plan = meetingFollowupPlan(both, { ownerNames: ME });
+		expect(plan.duplicates).toHaveLength(2);
+		expect(plan.batch.items.map((item) => [item.captureKind, item.due, item.dueAuthority])).toEqual([
+			["action", "2026-12-04", "candidate"],
+			["action", undefined, undefined],
+		]);
+		expect(plan.dueText[plan.batch.items[0]!.id]).toBe("by Friday");
+		captureMeetingFollowups([both], { tasksFile, ownerNames: ME });
+		expect(new TasksState(tasksFile).read().items.map((item) => [item.due, item.dueAuthority])).toEqual([
+			["2026-12-04", "candidate"],
+			[null, null],
+		]);
+	});
+
+	it("refuses an impossible date, a waitingOn without waiting, and a link that is not the recording", () => {
+		const root = tempRoot();
+		const batch = meetingFollowupBatch(withSummary(root), { ownerNames: ME });
+		const dated = batch.items.find((entry) => entry.due !== undefined && entry.status === "waiting")!;
+		const refuse = (change: Record<string, unknown>, code: RegExp) =>
+			expect(() => parseMeetingFollowupBatch({ ...batch, items: [{ ...dated, ...change }] })).toThrow(code);
+		refuse({ due: "2026-02-30" }, /invalid_due/u);
+		refuse({ due: "2026-13-01" }, /invalid_due/u);
+		refuse({ status: "todo" }, /invalid_waiting_on/u);
+		refuse({ status: undefined }, /invalid_waiting_on/u);
+		refuse({ link: "https://example.com/share/example" }, /invalid_link/u);
+		refuse({ link: "http://fathom.video/share/example" }, /invalid_link/u);
+		refuse({ link: "https://fathom.video.example.com/share/x" }, /invalid_link/u);
+		expect(parseMeetingFollowupBatch({ ...batch, items: [{ ...dated, link: null }] }).items[0]!.link).toBeNull();
+		// The client stores no other link either, and cleans the title before it builds the reference.
+		const odd = meetingFollowupBatch(
+			withSummary(root, SUMMARY, { shareUrl: "https://example.com/x", title: "Acme\u200b review\u0007 call\u202e" }),
+			{ ownerNames: ME },
+		);
+		expect(odd.items.every((item) => item.link === null)).toBe(true);
+		expect(odd.displayRef).toBe("meeting 2026-11-27 Acme review call");
+		expect(parseMeetingFollowupBatch(JSON.parse(JSON.stringify(odd)))).toEqual(odd);
+		// An item with no owner stays with no owner: nothing presents it as the user's.
+		const unowned = batch.items.find((item) => item.title === "Publish the meeting notes.")!;
+		expect(unowned).toMatchObject({ owner: null, status: "todo" });
+		expect(unowned).not.toHaveProperty("waitingOn");
+	});
+});
+
+describe("Next Steps follow-ups before the task service is upgraded", () => {
+	const setup = async () => {
+		const root = tempRoot();
+		const remoteFile = join(root, "remote.json");
+		const tasksFile = join(root, "local.json");
+		const tokenFile = join(root, "token");
+		writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
+		const server = await startTasksHttpServer({ file: remoteFile, token, host: "127.0.0.1", port: 0 });
+		servers.push(server);
+		return { root, remoteFile, tasksFile, syncConfig: { endpoint: server.url, tokenFile } };
+	};
+	const OLD_KEYS = ["fingerprint", "id", "line", "link", "owner", "project", "title"];
+	/** A service from before the capability: any item key that it does not know would be lost. */
+	const oldService = (calls: string[]): TasksTransport => ({
+		request: async (request) => {
+			calls.push(`${request.method} ${request.path}`);
+			if (request.path === "/v1/health")
+				return { status: 200, body: { ok: true, capabilities: ["edit", "promote"] } };
+			if (request.path === "/v1/followups/ingest") {
+				const items = (request.body as { items: ReadonlyArray<Record<string, unknown>> }).items;
+				for (const item of items) expect(Object.keys(item).sort()).toEqual(OLD_KEYS);
+			}
+			return fetchTransport.request(request);
+		},
+	});
+	const down: TasksTransport = {
+		request: async () => {
+			throw new TypeError("fetch failed");
+		},
+	};
+	const both = (root: string) =>
+		withSummary(root, SUMMARY, {
+			actionItems: [
+				{ text: "Register the pilot domain", owner: "Tunde Bello", completed: false, line: 40 },
+				{ text: "Send the signed terms", owner: "Kemi Ade", completed: false, line: 41 },
+			],
+		});
+
+	it("learns the capability from the service, from the saved answer, or assumes none", async () => {
+		const { tasksFile, syncConfig } = await setup();
+		expect(await learnMeetingCapability({ tasksFile })).toEqual({ capable: true, source: "local" });
+		// No answer and nothing saved: not capable.
+		expect(await learnMeetingCapability({ tasksFile, syncConfig, transport: down })).toEqual({
+			capable: false,
+			source: "unknown",
+		});
+		// A dry run saves nothing.
+		expect(await learnMeetingCapability({ tasksFile, syncConfig, persist: false })).toEqual({
+			capable: true,
+			source: "service",
+		});
+		expect(readdirSync(join(tasksFile, ".."))).not.toContain("local.json.service-capabilities.json");
+		expect(await learnMeetingCapability({ tasksFile, syncConfig, transport: oldService([]) })).toEqual({
+			capable: false,
+			source: "service",
+		});
+		expect(await learnMeetingCapability({ tasksFile, syncConfig, transport: down })).toEqual({
+			capable: false,
+			source: "saved",
+		});
+		expect(await learnMeetingCapability({ tasksFile, syncConfig })).toEqual({ capable: true, source: "service" });
+		expect(statSync(serviceCapabilitiesPath(tasksFile)).mode & 0o777).toBe(0o600);
+		expect(await learnMeetingCapability({ tasksFile, syncConfig, transport: down })).toEqual({
+			capable: true,
+			source: "saved",
+		});
+	});
+
+	it("keeps the older shape for an old service, lists the note as pending, and holds nothing back", async () => {
+		const { root, remoteFile, tasksFile, syncConfig } = await setup();
+		const state = new TasksState(tasksFile);
+		const calls: string[] = [];
+		const transport = oldService(calls);
+		const { capable } = await learnMeetingCapability({ tasksFile, syncConfig, transport });
+		expect(capable).toBe(false);
+		const [planned] = planMeetingCapture([both(root)], { tasksFile, ownerNames: ME, serviceCapable: capable });
+		expect(planned).toMatchObject({ deferred: true });
+		expect(renderMeetingNotePlan(planned!).filter((line) => line.startsWith("  +"))).toHaveLength(2);
+		expect(renderMeetingNotePlan(planned!).some((line) => line.includes("does not offer meeting-next-steps"))).toBe(
+			true,
+		);
+		const first = captureMeetingFollowups([both(root)], {
+			tasksFile,
+			syncConfig,
+			ownerNames: ME,
+			serviceCapable: capable,
+		});
+		expect(first).toMatchObject({ created: 2, queued: 1, failed: 0, deferred: 1, duplicates: 0 });
+		// Exactly what the release before Next Steps stored: action items, `todo`, no newer field.
+		expect(
+			state.read().items.map((item) => [item.title, item.status, item.waitingOn, item.captureKind, item.due]),
+		).toEqual([
+			["Register the pilot domain", "todo", null, null, null],
+			["Send the signed terms", "todo", null, null, null],
+		]);
+		// The pending list holds the path and the fingerprint, nothing else, with mode 0600.
+		const pendingFile = meetingPendingPath(tasksFile);
+		expect(pendingFile).toBe(join(root, "local.json.meeting-capture-pending.json"));
+		expect(meetingPendingPath(join(root, "tasks.json"))).toBe(join(root, "meeting-capture-pending.json"));
+		expect(JSON.parse(readFileSync(pendingFile, "utf8"))).toEqual({
+			version: 1,
+			items: [{ path: both(root).path, fingerprint: "fathom:501:2026-11-27T09:40:00Z" }],
+		});
+		expect(statSync(pendingFile).mode & 0o777).toBe(0o600);
+		// A second pass with the same note adds no second entry.
+		expect(
+			captureMeetingFollowups([both(root)], { tasksFile, syncConfig, ownerNames: ME, serviceCapable: false }),
+		).toMatchObject({
+			created: 0,
+			deferred: 1,
+		});
+		expect(readMeetingPending(tasksFile)).toHaveLength(1);
+		// A write that is queued after the meeting syncs: nothing waits for a newer service.
+		applyQueuedLocally(state, () => {
+			state.add({ id: "abababab-abab-4bab-8bab-abababababab", title: "Typed after the meeting" });
+			enqueueMutation(
+				defaultQueuePath(tasksFile),
+				{ op: "add", fields: { id: "abababab-abab-4bab-8bab-abababababab", title: "Typed after the meeting" } },
+				state,
+			);
+		});
+		expect(await flushTasksQueue({ tasksFile, syncConfig, transport })).toEqual({
+			state: "synced",
+			replayed: 2,
+			remaining: 0,
+			rejected: 0,
+		});
+		expect(new TasksState(remoteFile).read().items.map((item) => item.title)).toEqual([
+			"Register the pilot domain",
+			"Send the signed terms",
+			"Typed after the meeting",
+		]);
+		expect(calls.filter((call) => call === "POST /v1/followups/ingest")).toHaveLength(1);
+
+		// The service is upgraded. The pending note is captured once, through the note reader.
+		expect((await learnMeetingCapability({ tasksFile, syncConfig })).capable).toBe(true);
+		const reads: string[] = [];
+		const readNote = (entry: { path: string }) => {
+			reads.push(entry.path);
+			return both(root);
+		};
+		const later = captureMeetingPending({ tasksFile, syncConfig, ownerNames: ME }, readNote);
+		expect(later).toMatchObject({
+			captured: 1,
+			remaining: 0,
+			result: { created: 4, existing: 2, failed: 0, duplicates: 1 },
+		});
+		expect(reads).toEqual([both(root).path]);
+		expect(readMeetingPending(tasksFile)).toEqual([]);
+		const items = state.read().items.filter((item) => item.source.kind === "meeting");
+		// The two action items keep their ids and their rows. The Next Steps items are added; the one that an
+		// action item states is not.
+		const ids = meetingFollowupBatch(both(root), { ownerNames: ME }).items.map((item) => item.id);
+		expect(items.map((item) => item.id)).toEqual(ids);
+		expect(items.map((item) => [item.captureKind, item.title, item.status])).toEqual([
+			[null, "Register the pilot domain", "todo"],
+			[null, "Send the signed terms", "todo"],
+			["summary", "Review the pilot report; send comments by tomorrow.", "todo"],
+			["summary", "Write the supplier process by Friday.", "waiting"],
+			["summary", "Hold a handover call.", "todo"],
+			["summary", "Publish the meeting notes.", "todo"],
+		]);
+		expect(await flushTasksQueue({ tasksFile, syncConfig })).toMatchObject({
+			state: "synced",
+			replayed: 1,
+			remaining: 0,
+		});
+		expect(new TasksState(remoteFile).read().items.filter((item) => item.captureKind === "summary")).toHaveLength(4);
+		expect(captureMeetingPending({ tasksFile, syncConfig, ownerNames: ME }, readNote)).toMatchObject({
+			captured: 0,
+			remaining: 0,
+		});
+		expect(state.read().items).toHaveLength(7);
+	});
+
+	it("keeps a pending note whose file cannot be read or has another fingerprint", async () => {
+		const { root, tasksFile } = await setup();
+		captureMeetingFollowups([both(root)], { tasksFile, ownerNames: ME, serviceCapable: false });
+		expect(captureMeetingPending({ tasksFile, ownerNames: ME }, () => null)).toMatchObject({
+			captured: 0,
+			remaining: 1,
+		});
+		expect(
+			captureMeetingPending({ tasksFile, ownerNames: ME }, () => ({
+				...both(root),
+				fingerprint: "fathom:9:2026-11-27T09:40:00Z",
+			})),
+		).toMatchObject({ captured: 0, remaining: 1 });
+		expect(
+			captureMeetingPending({ tasksFile, ownerNames: ME }, () => {
+				throw new Error("unreadable");
+			}),
+		).toMatchObject({ captured: 0, remaining: 1 });
+		expect(readMeetingPending(tasksFile)).toHaveLength(1);
+		// A damaged list is moved aside, and the next entry starts a new list.
+		writeFileSync(meetingPendingPath(tasksFile), "{ not json");
+		expect(readMeetingPending(tasksFile)).toEqual([]);
+		captureMeetingFollowups([both(root)], { tasksFile, ownerNames: ME, serviceCapable: false });
+		expect(readMeetingPending(tasksFile)).toHaveLength(1);
+		expect(readdirSync(root).filter((name) => name.includes(".damaged-"))).toHaveLength(1);
+		// With Next Steps capture off there is nothing to wait for.
+		const off = join(root, "off.json");
+		expect(
+			captureMeetingFollowups([both(root)], { tasksFile: off, nextSteps: false, serviceCapable: false }),
+		).toMatchObject({
+			deferred: 0,
+		});
+		expect(readMeetingPending(off)).toEqual([]);
 	});
 });

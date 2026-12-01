@@ -52,6 +52,8 @@ export interface MeetingFollowupNote {
 	/** The note's `Fingerprint:` metadata, for example `fathom:123:2026-11-27T09:00:00Z`. */
 	readonly fingerprint: string;
 	readonly shareUrl: string | null;
+	/** The person whose Fathom account recorded the meeting. The recorder is the user. */
+	readonly recorder?: string | null;
 	readonly actionItems: ReadonlyArray<{
 		readonly text: string;
 		readonly owner: string | null;
@@ -107,13 +109,28 @@ export interface MeetingFollowupOptions {
 	 * only, every item `todo`, no capture kind. Default true.
 	 */
 	readonly nextSteps?: boolean;
-	/** Names that mean the user in an owner text. Default: `defaultMeetingOwnerNames()`. */
+	/**
+	 * Configured names that mean the user in an owner text. Default:
+	 * `defaultMeetingOwnerNames()`. The recorder of each note is added to them.
+	 */
 	readonly ownerNames?: ReadonlyArray<string>;
+	/**
+	 * The login name. It is used only for a note that has no configured name and
+	 * no recorder. Default: `defaultMeetingLoginName()`.
+	 */
+	readonly loginName?: string | null;
 }
+
+/**
+ * Where the user's names came from for one note. `login`: only the login name
+ * was known, so the looser first-word rule was used. `none`: no name at all.
+ */
+export type MeetingOwnerNamesSource = "names" | "login" | "none";
 
 /** What one note gives, with the detail that a dry run prints. Nothing here reads or writes the store. */
 export interface MeetingFollowupPlan {
 	readonly batch: MeetingFollowupBatch;
+	readonly ownerNamesSource: MeetingOwnerNamesSource;
 	/** The date phrase behind each `due`, by item id. */
 	readonly dueText: Readonly<Record<string, string>>;
 	/** Next Steps commitments left out because an action item of the same note states them. */
@@ -155,18 +172,17 @@ export const meetingSummaryFingerprint = (noteFingerprint: string, text: string,
 		)
 		.digest("hex");
 
-/**
- * Names that mean the user: `HARNESSY_TASKS_OWNER_NAMES` (comma-separated),
- * else the login name from `FLOW_USER` or `USER`.
- */
-export const defaultMeetingOwnerNames = (env: NodeJS.ProcessEnv = process.env): ReadonlyArray<string> => {
-	const listed = (env.HARNESSY_TASKS_OWNER_NAMES ?? "")
+/** The configured names in `HARNESSY_TASKS_OWNER_NAMES` (comma-separated). The login name is not one of them. */
+export const defaultMeetingOwnerNames = (env: NodeJS.ProcessEnv = process.env): ReadonlyArray<string> =>
+	(env.HARNESSY_TASKS_OWNER_NAMES ?? "")
 		.split(",")
 		.map((name) => name.trim())
 		.filter((name) => name.length > 0);
-	if (listed.length > 0) return listed;
-	const login = (env.FLOW_USER ?? env.USER ?? "").trim();
-	return login.length === 0 ? [] : [login];
+
+/** The login name from `FLOW_USER` or `USER`, or null. */
+export const defaultMeetingLoginName = (env: NodeJS.ProcessEnv = process.env): string | null => {
+	const login = env.FLOW_USER?.trim() || env.USER?.trim() || "";
+	return login.length === 0 ? null : login;
 };
 
 /** Lower case, accents and punctuation removed, one space between words. */
@@ -181,20 +197,34 @@ const fold = (value: string): string =>
 const withoutBrackets = (value: string): string => value.replace(/\([^()]*\)/gu, " ");
 
 /**
- * True when `owner` names the user: the folded texts are equal, or the owner
- * is one word and is the first word of a configured name of several words
- * ("Ada" for the configured name "Ada Obi"). Nothing else matches: a
- * configured "ada" does not claim "Ada Obi".
+ * True when `owner` names the user.
+ *
+ * With one or more names (configured, or the recorder of the note) the rule is
+ * strict: the folded texts are equal, or the owner is one word and is the
+ * first word of a name of several words ("Ada" for "Ada Obi"). A name of one
+ * word does not claim an owner of several words.
+ *
+ * With no name, only the login name is known. Then an owner whose first word
+ * is the login name is the user ("Ada Obi" for the login `ada`). This can
+ * take another person with the same first name for the user, and the item is
+ * then `todo` and in view. The opposite fault would hide the user's own items
+ * as `waiting`, and a stored status is never changed.
  */
-export const ownerIsUser = (owner: string, ownerNames: ReadonlyArray<string>): boolean => {
+export const ownerIsUser = (
+	owner: string,
+	ownerNames: ReadonlyArray<string>,
+	loginName: string | null = null,
+): boolean => {
 	const own = fold(withoutBrackets(owner));
 	if (own.length === 0) return false;
-	return ownerNames.some((name) => {
-		const configured = fold(name);
-		if (configured.length === 0) return false;
-		if (own === configured) return true;
-		return !own.includes(" ") && configured.includes(" ") && configured.split(" ")[0] === own;
-	});
+	const names = ownerNames.map(fold).filter((name) => name.length > 0);
+	if (names.length === 0) {
+		const login = loginName === null ? "" : fold(loginName);
+		return login.length > 0 && (own === login || (!login.includes(" ") && own.split(" ")[0] === login));
+	}
+	return names.some(
+		(name) => own === name || (!own.includes(" ") && name.includes(" ") && name.split(" ")[0] === own),
+	);
 };
 
 /** An owner text that means every person in the meeting, the user too. */
@@ -208,6 +238,7 @@ const GROUP_OWNER = /^(?:all|all .+|everyone|everybody|both|team|the team|whole 
 export const meetingFollowupStatus = (
 	owner: string | null,
 	ownerNames: ReadonlyArray<string>,
+	loginName: string | null = null,
 ): { readonly status: "todo" | "waiting"; readonly waitingOn?: string } => {
 	if (owner === null || owner.trim().length === 0) return { status: "todo" };
 	// One pass with no optional whitespace around the separators; each part is trimmed after the split.
@@ -216,7 +247,8 @@ export const meetingFollowupStatus = (
 		.replace(/\s+/gu, " ")
 		.split(/[&+/,]| and /iu)
 		.filter((part) => part.trim().length > 0);
-	if (ownerIsUser(owner, ownerNames) || parts.some((part) => ownerIsUser(part, ownerNames))) return { status: "todo" };
+	if (ownerIsUser(owner, ownerNames, loginName) || parts.some((part) => ownerIsUser(part, ownerNames, loginName)))
+		return { status: "todo" };
 	if (GROUP_OWNER.test(fold(withoutBrackets(owner)))) return { status: "todo" };
 	return { status: "waiting", waitingOn: owner.trim().slice(0, TASK_WAITING_ON_MAX) };
 };
@@ -295,16 +327,61 @@ const equalCommitment = (a: Commitment, b: Commitment): boolean => {
 /** A contained text must have this many characters before "one text contains the other" counts. */
 export const MEETING_CONTAINED_TEXT_MIN = 20;
 
+/** Words that turn a statement into its opposite, as `fold` writes them ("don't" is "don t"). */
+const NEGATIONS = new Set(["not", "never", "no", "don", "dont", "doesn", "didn", "cannot", "can", "won", "without"]);
+
+/**
+ * The words of a commitment with a `|` at each end of a clause, no owner name
+ * at the start and no leading "to". "Send it to Bola's lawyer, then call" is
+ * `send it to bola s lawyer | then call`.
+ */
+const clauseWords = (text: string, owner: string | null): string[] => {
+	const marked = plainText(text)
+		.replace(/[.;,:!?()\u2013\u2014]+/gu, " | ")
+		.split(" ")
+		.map((word) => (word === "|" ? word : fold(word)))
+		.join(" ");
+	const words = marked.split(" ").filter((word) => word.length > 0);
+	while (words[0] === "|") words.shift();
+	while (words.at(-1) === "|") words.pop();
+	const name = owner === null ? [] : fold(withoutBrackets(owner)).split(" ").filter(Boolean);
+	if (name.length > 0 && name.every((word, index) => words[index] === word)) words.splice(0, name.length);
+	else if (name.length > 0 && words[0] === name[0]) words.shift();
+	while (words[0] === "|") words.shift();
+	if (words[0] === "to" || words[0] === "will") words.shift();
+	return words;
+};
+
+/**
+ * True when the action text holds the step text as one run of words that ends
+ * where a clause of the action ends, with no negation in the four words
+ * before it. "Send the list to Bola" is not held in "Send the list to Bola's
+ * lawyer" (the run goes on), and not in "Do not send the list to Bola".
+ */
+const actionHoldsStep = (action: Commitment, step: Commitment): boolean => {
+	const long = clauseWords(action.text, action.owner);
+	const short = clauseWords(step.text, step.owner);
+	if (short.length === 0 || short.join(" ").length < MEETING_CONTAINED_TEXT_MIN) return false;
+	for (let start = 0; start + short.length <= long.length; start += 1) {
+		if (!short.every((word, index) => long[start + index] === word)) continue;
+		const next = long[start + short.length];
+		if (next !== undefined && next !== "|") continue;
+		if (long.slice(Math.max(0, start - 4), start).some((word) => NEGATIONS.has(word))) continue;
+		return true;
+	}
+	return false;
+};
+
 /**
  * True when the Next Steps line `step` states nothing more than the action
  * item `action`: the two are equal after normalising (case, punctuation,
  * whitespace, an owner name at the start, a leading "to"), or the action text
- * holds the step text as whole words and the step text has at least 20
- * characters. A step that holds the action text and more words ("… and book
- * the call") can state a second commitment, so it is kept. Never true when
- * the texts name different numbers or different months, or when the owners
- * are two different people. In doubt the answer is false: two visible items
- * are better than one lost commitment.
+ * holds the step text (see `actionHoldsStep`) and the step text has at least
+ * 20 characters. A step that holds the action text and more words ("… and
+ * book the call") can state a second commitment, so it is kept. Never true
+ * when the texts name different numbers or different months, or when the
+ * owners are two different people. In doubt the answer is false: two visible
+ * items are better than one lost commitment.
  */
 export const sameCommitment = (action: Commitment, step: Commitment): boolean => {
 	if (equalCommitment(action, step)) return true;
@@ -312,7 +389,22 @@ export const sameCommitment = (action: Commitment, step: Commitment): boolean =>
 	const long = commitmentKey(action.text, action.owner);
 	const short = commitmentKey(step.text, step.owner);
 	if (numbersOf(long) !== numbersOf(short) || monthsOf(long) !== monthsOf(short)) return false;
-	return short.length >= MEETING_CONTAINED_TEXT_MIN && ` ${long} `.includes(` ${short} `);
+	return actionHoldsStep(action, step);
+};
+
+/** A recording link: https on the host `fathom.video`. Any other link is not stored on a meeting item. */
+export const fathomLink = (value: string | null | undefined): string | null => {
+	if (typeof value !== "string" || value.length === 0 || value.length > TASK_LINK_MAX || !URL.canParse(value))
+		return null;
+	const url = new URL(value);
+	return url.protocol === "https:" && url.hostname === "fathom.video" ? value : null;
+};
+
+/** True when `day` is YYYY-MM-DD and a day that exists. "2026-02-30" is not. */
+const isRealDay = (day: string): boolean => {
+	if (!TASK_DAY.test(day)) return false;
+	const time = Date.parse(`${day}T00:00:00.000Z`);
+	return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === day;
 };
 
 const boundedOwner = (owner: string | null): string | null =>
@@ -328,8 +420,17 @@ export const meetingFollowupPlan = (
 	options: MeetingFollowupOptions = {},
 ): MeetingFollowupPlan => {
 	const current = options.nextSteps !== false;
-	const ownerNames = options.ownerNames ?? defaultMeetingOwnerNames();
-	const link = note.shareUrl;
+	// The user's names for this note: the configured names and the recorder of the meeting.
+	const recorder = (note.recorder ?? "").replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim();
+	const ownerNames = [
+		...new Set([...(options.ownerNames ?? defaultMeetingOwnerNames()), ...(recorder.length > 0 ? [recorder] : [])]),
+	];
+	const loginName =
+		ownerNames.length > 0 ? null : options.loginName === undefined ? defaultMeetingLoginName() : options.loginName;
+	const ownerNamesSource: MeetingOwnerNamesSource =
+		ownerNames.length > 0 ? "names" : loginName === null ? "none" : "login";
+	const statusOf = (owner: string | null) => meetingFollowupStatus(owner, ownerNames, loginName);
+	const link = fathomLink(note.shareUrl);
 	const project = note.project === null ? null : note.project.slice(0, TASK_PROJECT_MAX);
 	const seen = new Map<string, number>();
 	const items: MeetingFollowupItem[] = [];
@@ -360,7 +461,7 @@ export const meetingFollowupPlan = (
 			link,
 			project,
 			// Fathom gives an action item no due date, so there is none here.
-			...(current ? { captureKind: "action" as const, ...meetingFollowupStatus(owner, ownerNames) } : {}),
+			...(current ? { captureKind: "action" as const, ...statusOf(owner) } : {}),
 		});
 	}
 	const stored = new Set(items.map((item) => item.id));
@@ -378,17 +479,22 @@ export const meetingFollowupPlan = (
 		if (same !== undefined) {
 			same.used = true;
 			duplicates.push({ text: step.text, owner, line: step.line, sameAs: same.id });
-			// Fathom gave the action item no owner and the summary names one: the follow-up takes that owner.
 			const at = items.findIndex((item) => item.id === same.id);
+			// Fathom gave the action item no owner and the summary names one: the follow-up takes that owner.
 			if (same.action.owner === null && owner !== null && at >= 0) {
 				const { status: _status, waitingOn: _waitingOn, ...rest } = items[at]!;
-				items[at] = { ...rest, owner, ...meetingFollowupStatus(owner, ownerNames) };
+				items[at] = { ...rest, owner, ...statusOf(owner) };
+			}
+			// The line that is left out had a date and the action item has none: the follow-up takes that date.
+			if (at >= 0 && items[at]!.due === undefined && step.due !== null && isRealDay(step.due)) {
+				items[at] = { ...items[at]!, due: step.due, dueAuthority: "candidate" };
+				if (step.dueText !== null) dueText[same.id] = step.dueText;
 			}
 			continue;
 		}
 		const fingerprint = meetingSummaryFingerprint(note.fingerprint, step.text, step.occurrence);
 		const id = meetingFollowupId(fingerprint);
-		const due = step.due !== null && TASK_DAY.test(step.due) ? step.due : null;
+		const due = step.due !== null && isRealDay(step.due) ? step.due : null;
 		items.push({
 			id,
 			title: step.text.slice(0, TASK_TITLE_MAX),
@@ -398,7 +504,7 @@ export const meetingFollowupPlan = (
 			link,
 			project,
 			captureKind: "summary",
-			...meetingFollowupStatus(owner, ownerNames),
+			...statusOf(owner),
 			...(due === null ? {} : { due, dueAuthority: "candidate" as const }),
 		});
 		summaryCount += 1;
@@ -410,8 +516,14 @@ export const meetingFollowupPlan = (
 		);
 		if (done !== undefined) done.summaryId = id;
 	}
+	// The service refuses a reference with a control or format character, so the title is cleaned here.
+	const title = note.title
+		.replace(/[\p{Cc}\p{Cf}]+/gu, " ")
+		.replace(/\s+/gu, " ")
+		.trim();
 	return {
-		batch: { path: note.path, displayRef: `meeting ${note.date} ${note.title}`.slice(0, 96), items },
+		batch: { path: note.path, displayRef: `meeting ${note.date} ${title}`.trim().slice(0, 96), items },
+		ownerNamesSource,
 		dueText,
 		duplicates,
 		completed,
@@ -462,9 +574,12 @@ export const parseMeetingFollowupBatch = (value: unknown): MeetingFollowupBatch 
 		if (given("captureKind") && raw.captureKind !== "action" && raw.captureKind !== "summary")
 			throw new TaskRefused("invalid_body");
 		if (given("status") && raw.status !== "todo" && raw.status !== "waiting") throw new TaskRefused("invalid_status");
-		if (given("waitingOn") && !text(raw.waitingOn, TASK_WAITING_ON_MAX)) throw new TaskRefused("invalid_waiting_on");
-		if (given("due") && (typeof raw.due !== "string" || !TASK_DAY.test(raw.due)))
-			throw new TaskRefused("invalid_due");
+		// An item waits on a person only when its status is `waiting`.
+		if (given("waitingOn") && (!text(raw.waitingOn, TASK_WAITING_ON_MAX) || raw.status !== "waiting"))
+			throw new TaskRefused("invalid_waiting_on");
+		if (given("due") && (typeof raw.due !== "string" || !isRealDay(raw.due))) throw new TaskRefused("invalid_due");
+		// A meeting item links to its recording and to nothing else.
+		if (given("link") && fathomLink(raw.link as string) === null) throw new TaskRefused("invalid_link");
 		// A captured day is never confirmed here. Only the user confirms a day, with an edit.
 		if (given("dueAuthority") && (raw.dueAuthority !== "candidate" || !given("due")))
 			throw new TaskRefused("invalid_due_authority");

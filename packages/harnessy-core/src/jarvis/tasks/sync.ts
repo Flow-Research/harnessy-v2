@@ -289,7 +289,8 @@ export const readQueue = (path: string): TasksSyncQueue => {
 	return { version: 1, items: value.items as QueuedMutation[] };
 };
 
-const atomicWrite = (file: string, value: unknown): void => {
+/** Write JSON through a temporary file and a rename, with mode 0600. */
+export const atomicWrite = (file: string, value: unknown): void => {
 	mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
 	const temp = `${file}.${randomUUID()}.tmp`;
 	const written = Result.try(() => {

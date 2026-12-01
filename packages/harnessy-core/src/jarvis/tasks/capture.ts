@@ -7,7 +7,8 @@
  * lets one `syncTasks` pass replay the queue. A failed sync leaves the queue
  * for the next pass or for `harnessy jarvis tasks sync`.
  */
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, renameSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import process from "node:process";
 
 import * as Effect from "effect/Effect";
@@ -16,17 +17,24 @@ import * as Result from "effect/Result";
 import { ingestBriefFile, ingestPublishedBrief } from "./ingest.ts";
 import {
 	applyMeetingFollowupBatch,
+	defaultMeetingLoginName,
+	defaultMeetingOwnerNames,
+	MEETING_NEXT_STEPS_CAPABILITY,
 	type MeetingFollowupItem,
 	type MeetingFollowupNote,
 	type MeetingFollowupOptions,
+	type MeetingOwnerNamesSource,
 	meetingFollowupPlan,
 } from "./meeting-followups.ts";
 import { defaultTasksFile, type StoredTask, TaskRefused, TasksState } from "./store.ts";
 import {
 	applyQueuedLocally,
+	atomicWrite,
 	defaultQueuePath,
 	enqueueMutation,
+	fetchTransport,
 	readQueue,
+	readSyncToken,
 	syncTasks,
 	type TasksHeldBack,
 	type TasksSyncConfig,
@@ -39,6 +47,162 @@ export interface CaptureStoreOptions {
 	readonly syncConfig?: TasksSyncConfig;
 	readonly queuePath?: string;
 }
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	!!value && typeof value === "object" && !Array.isArray(value);
+const cleanNames = (names: ReadonlyArray<unknown> | undefined): string[] =>
+	(names ?? []).flatMap((name) =>
+		typeof name === "string" && name.trim().length > 0 ? [name.trim().slice(0, 64)] : [],
+	);
+
+/**
+ * The user's configured names for meeting capture. The first source that gives
+ * a name is used: the command option, `fathom.owner_names`, `ownerNames` in the
+ * tasks sync configuration file, `HARNESSY_TASKS_OWNER_NAMES`. The recorder of
+ * each note is added to these names later, and the login name is used only for
+ * a note that has no configured name and no recorder.
+ */
+export const resolveMeetingOwnerNames = (input: {
+	readonly explicit?: ReadonlyArray<string>;
+	readonly configured?: ReadonlyArray<string>;
+	/** Path of the tasks sync configuration. Only its `ownerNames` key is read; a missing or damaged file gives no name. */
+	readonly syncConfigFile?: string;
+	readonly env?: NodeJS.ProcessEnv;
+}): {
+	readonly ownerNames: ReadonlyArray<string>;
+	readonly loginName: string | null;
+	readonly source: "option" | "config" | "sync-config" | "env" | "none";
+} => {
+	const env = input.env ?? process.env;
+	const loginName = defaultMeetingLoginName(env);
+	const fromSync = (): string[] => {
+		if (input.syncConfigFile === undefined) return [];
+		const parsed = Result.getOrUndefined(
+			Result.try((): unknown => JSON.parse(readFileSync(input.syncConfigFile as string, "utf8"))),
+		);
+		return isRecord(parsed) && Array.isArray(parsed.ownerNames) ? cleanNames(parsed.ownerNames) : [];
+	};
+	const sources = [
+		["option", () => cleanNames(input.explicit)],
+		["config", () => cleanNames(input.configured)],
+		["sync-config", fromSync],
+		["env", () => cleanNames(defaultMeetingOwnerNames(env))],
+	] as const;
+	for (const [source, read] of sources) {
+		const ownerNames = read();
+		if (ownerNames.length > 0) return { ownerNames, loginName, source };
+	}
+	return { ownerNames: [], loginName, source: "none" };
+};
+
+/** The line that the poll and a dry run print one time when only the login name was known for a note. */
+export const meetingOwnerNamesNotice = (sources: ReadonlyArray<MeetingOwnerNamesSource>): string | null =>
+	sources.includes("login")
+		? "Owner names are not configured; using the login name."
+		: sources.includes("none")
+			? "Owner names are not configured and there is no login name; no owner is read as you."
+			: null;
+
+/** The capabilities that the task service last reported, kept beside the cache for a pass with no connection. */
+export const serviceCapabilitiesPath = (tasksFile: string): string => `${tasksFile}.service-capabilities.json`;
+
+/**
+ * Does the task service store Next Steps follow-ups? One health read. With no
+ * sync configured the cache is the only store, so the answer is yes. When the
+ * service gives no answer, the last answer that was saved is used; with none
+ * saved the answer is no, and capture keeps the older batch shape.
+ */
+export const learnMeetingCapability = async (
+	options: CaptureStoreOptions & {
+		readonly transport?: TasksTransport;
+		/** False in a dry run: the answer is not saved. */
+		readonly persist?: boolean;
+	},
+): Promise<{ readonly capable: boolean; readonly source: "local" | "service" | "saved" | "unknown" }> => {
+	if (options.syncConfig === undefined) return { capable: true, source: "local" };
+	const config = options.syncConfig;
+	const path = serviceCapabilitiesPath(options.tasksFile);
+	const answer = await Effect.runPromise(
+		Effect.tryPromise({
+			try: async () => {
+				const response = await (options.transport ?? fetchTransport).request({
+					method: "GET",
+					path: "/v1/health",
+					token: readSyncToken(config.tokenFile),
+					endpoint: config.endpoint,
+				});
+				if (response.status !== 200 || !response.body.ok || response.body.unparsed === true)
+					throw new Error("tasks_health_unavailable");
+				return [...(response.body.capabilities ?? [])];
+			},
+			catch: (error) => error,
+		}).pipe(Effect.result),
+	);
+	if (Result.isSuccess(answer)) {
+		if (options.persist !== false)
+			Result.try(() => atomicWrite(path, { capabilities: answer.success, at: new Date().toISOString() }));
+		return { capable: answer.success.includes(MEETING_NEXT_STEPS_CAPABILITY), source: "service" };
+	}
+	const saved = Result.getOrUndefined(Result.try((): unknown => JSON.parse(readFileSync(path, "utf8"))));
+	if (isRecord(saved) && Array.isArray(saved.capabilities))
+		return { capable: saved.capabilities.includes(MEETING_NEXT_STEPS_CAPABILITY), source: "saved" };
+	return { capable: false, source: "unknown" };
+};
+
+/** A note whose Next Steps wait for a task service that can store them. Paths and fingerprints only. */
+export interface MeetingPendingEntry {
+	readonly path: string;
+	readonly fingerprint: string;
+}
+
+export const MEETING_PENDING_MAX = 500;
+
+/** `meeting-capture-pending.json` beside the task cache. */
+export const meetingPendingPath = (tasksFile: string): string => {
+	const name = basename(tasksFile);
+	return join(
+		dirname(tasksFile),
+		name === "tasks.json" ? "meeting-capture-pending.json" : `${name}.meeting-capture-pending.json`,
+	);
+};
+
+const pendingEntries = (value: unknown): MeetingPendingEntry[] | undefined =>
+	isRecord(value) && value.version === 1 && Array.isArray(value.items)
+		? value.items.flatMap((entry) =>
+				isRecord(entry) &&
+				typeof entry.path === "string" &&
+				entry.path.length > 0 &&
+				entry.path.length <= 512 &&
+				typeof entry.fingerprint === "string" &&
+				entry.fingerprint.length > 0 &&
+				entry.fingerprint.length <= 256
+					? [{ path: entry.path, fingerprint: entry.fingerprint }]
+					: [],
+			)
+		: undefined;
+
+/** The pending notes, oldest first. An absent or damaged file reads as an empty list. */
+export const readMeetingPending = (tasksFile: string): ReadonlyArray<MeetingPendingEntry> =>
+	pendingEntries(
+		Result.getOrUndefined(Result.try((): unknown => JSON.parse(readFileSync(meetingPendingPath(tasksFile), "utf8")))),
+	) ?? [];
+
+/** Change the pending list in one locked step. A damaged file is moved aside, never overwritten. */
+const updateMeetingPending = (
+	state: TasksState,
+	tasksFile: string,
+	update: (entries: ReadonlyArray<MeetingPendingEntry>) => ReadonlyArray<MeetingPendingEntry>,
+): void =>
+	state.runExclusive(() => {
+		const path = meetingPendingPath(tasksFile);
+		const raw = Result.getOrUndefined(Result.try(() => readFileSync(path, "utf8")));
+		const current =
+			raw === undefined ? [] : pendingEntries(Result.getOrUndefined(Result.try((): unknown => JSON.parse(raw))));
+		if (current === undefined) renameSync(path, `${path}.damaged-${Date.now()}`);
+		const next = update(current ?? []).slice(-MEETING_PENDING_MAX);
+		if (next.length === 0 && raw === undefined) return;
+		atomicWrite(path, { version: 1, items: next });
+	});
 
 /**
  * Fathom marked an action item complete and the store holds an open follow-up
@@ -62,6 +226,23 @@ export interface MeetingCaptureResult {
 	readonly duplicates: number;
 	/** Open follow-ups that Fathom reports as complete. They are reported here and stored nowhere. */
 	readonly suggestions: ReadonlyArray<MeetingCompletionSuggestion>;
+	/**
+	 * Notes captured in the older shape (action items only) because the task
+	 * service cannot store Next Steps yet. They are in the pending list.
+	 */
+	readonly deferred: number;
+	/** How the user's names were known, one entry for each kind that a note of this pass used. */
+	readonly ownerNamesSources: ReadonlyArray<MeetingOwnerNamesSource>;
+}
+
+export interface MeetingCaptureOptions extends CaptureStoreOptions, MeetingFollowupOptions {
+	/**
+	 * False when the task service does not offer `meeting-next-steps`. Capture
+	 * then stores what the release before Next Steps stored, so the sync queue
+	 * holds nothing that the service cannot take, and lists the note as pending.
+	 * Default true.
+	 */
+	readonly serviceCapable?: boolean;
 }
 
 const isOpen = (item: StoredTask): boolean => item.status !== "done" && item.status !== "dropped";
@@ -86,7 +267,7 @@ const completionSuggestions = (
  */
 export const captureMeetingFollowups = (
 	notes: ReadonlyArray<MeetingFollowupNote>,
-	options: CaptureStoreOptions & MeetingFollowupOptions,
+	options: MeetingCaptureOptions,
 ): MeetingCaptureResult => {
 	const state = new TasksState(options.tasksFile);
 	const queuePath = options.queuePath ?? defaultQueuePath(options.tasksFile);
@@ -95,9 +276,24 @@ export const captureMeetingFollowups = (
 	let queued = 0;
 	let failed = 0;
 	let duplicates = 0;
+	let deferred = 0;
+	const sources = new Set<MeetingOwnerNamesSource>();
 	const suggestions: MeetingCompletionSuggestion[] = [];
 	for (const note of notes) {
-		const plan = meetingFollowupPlan(note, options);
+		const full = meetingFollowupPlan(note, options);
+		// The service cannot store the newer fields: keep the older shape now and capture the rest later.
+		const defer = options.serviceCapable === false && options.nextSteps !== false && full.batch.items.length > 0;
+		const plan = defer ? meetingFollowupPlan(note, { ...options, nextSteps: false }) : full;
+		if (defer) {
+			const listed = Result.try(() =>
+				updateMeetingPending(state, options.tasksFile, (entries) =>
+					entries.some((entry) => entry.path === note.path && entry.fingerprint === note.fingerprint)
+						? entries
+						: [...entries, { path: note.path, fingerprint: note.fingerprint }],
+				),
+			);
+			if (Result.isSuccess(listed)) deferred += 1;
+		} else if (options.nextSteps !== false && full.batch.items.length > 0) sources.add(full.ownerNamesSource);
 		const batch = plan.batch;
 		duplicates += plan.duplicates.length;
 		if (batch.items.length > 0) {
@@ -135,7 +331,72 @@ export const captureMeetingFollowups = (
 				suggestions.push(...completionSuggestions(stored.success, note.path, plan.completed));
 		}
 	}
-	return { notes: notes.length, created, existing, queued, failed, duplicates, suggestions };
+	return {
+		notes: notes.length,
+		created,
+		existing,
+		queued,
+		failed,
+		duplicates,
+		suggestions,
+		deferred,
+		ownerNamesSources: [...sources],
+	};
+};
+
+export interface MeetingPendingResult {
+	/** Pending notes captured in this pass and removed from the list. */
+	readonly captured: number;
+	/** Pending notes that stay: the file cannot be read, it changed, or the store refused its items. */
+	readonly remaining: number;
+	readonly result: MeetingCaptureResult;
+}
+
+/**
+ * Capture the notes of the pending list, oldest first, now that the task
+ * service can store Next Steps. `readNote` reads one note file as
+ * `capture-note` does. An entry leaves the list only after its capture
+ * succeeded. An item that the earlier pass stored in the older shape has the
+ * same id, so it is not created again.
+ */
+export const captureMeetingPending = (
+	options: MeetingCaptureOptions,
+	readNote: (entry: MeetingPendingEntry) => MeetingFollowupNote | null,
+): MeetingPendingResult => {
+	const state = new TasksState(options.tasksFile);
+	const done: MeetingPendingEntry[] = [];
+	const results: MeetingCaptureResult[] = [];
+	const entries = readMeetingPending(options.tasksFile);
+	for (const entry of entries) {
+		const note = Result.getOrUndefined(Result.try(() => readNote(entry))) ?? null;
+		if (note === null || note.fingerprint !== entry.fingerprint) continue;
+		const result = captureMeetingFollowups([note], { ...options, serviceCapable: true });
+		results.push(result);
+		if (result.failed === 0) done.push(entry);
+	}
+	if (done.length > 0)
+		updateMeetingPending(state, options.tasksFile, (current) =>
+			current.filter(
+				(entry) => !done.some((other) => other.path === entry.path && other.fingerprint === entry.fingerprint),
+			),
+		);
+	const sum = (pick: (result: MeetingCaptureResult) => number): number =>
+		results.reduce((total, result) => total + pick(result), 0);
+	return {
+		captured: done.length,
+		remaining: entries.length - done.length,
+		result: {
+			notes: results.length,
+			created: sum((result) => result.created),
+			existing: sum((result) => result.existing),
+			queued: sum((result) => result.queued),
+			failed: sum((result) => result.failed),
+			duplicates: sum((result) => result.duplicates),
+			suggestions: results.flatMap((result) => result.suggestions),
+			deferred: 0,
+			ownerNamesSources: [...new Set(results.flatMap((result) => result.ownerNamesSources))],
+		},
+	};
 };
 
 /** One item of a dry run: what a capture would store, and whether the store already holds it. */
@@ -154,6 +415,9 @@ export interface MeetingNotePlan {
 	readonly items: ReadonlyArray<MeetingPlannedItem>;
 	readonly duplicates: ReadonlyArray<{ readonly text: string; readonly owner: string | null }>;
 	readonly suggestions: ReadonlyArray<MeetingCompletionSuggestion>;
+	readonly ownerNamesSource: MeetingOwnerNamesSource;
+	/** True when the task service cannot store Next Steps yet: the plan holds action items only, in the older shape. */
+	readonly deferred: boolean;
 }
 
 /**
@@ -162,13 +426,15 @@ export interface MeetingNotePlan {
  */
 export const planMeetingCapture = (
 	notes: ReadonlyArray<MeetingFollowupNote>,
-	options: Pick<CaptureStoreOptions, "tasksFile"> & MeetingFollowupOptions,
+	options: Pick<MeetingCaptureOptions, "tasksFile" | "serviceCapable"> & MeetingFollowupOptions,
 ): ReadonlyArray<MeetingNotePlan> => {
 	const stored = existsSync(options.tasksFile) ? new TasksState(options.tasksFile).read().items : [];
 	const ids = new Set(stored.map((item) => item.id));
 	const fingerprints = new Set(stored.flatMap((item) => (item.fingerprint === null ? [] : [item.fingerprint])));
 	return notes.map((note) => {
-		const plan = meetingFollowupPlan(note, options);
+		const full = meetingFollowupPlan(note, options);
+		const deferred = options.serviceCapable === false && options.nextSteps !== false && full.batch.items.length > 0;
+		const plan = deferred ? meetingFollowupPlan(note, { ...options, nextSteps: false }) : full;
 		const items = plan.batch.items.map(
 			(item): MeetingPlannedItem => ({
 				item,
@@ -192,6 +458,8 @@ export const planMeetingCapture = (
 			items,
 			duplicates: plan.duplicates.map((entry) => ({ text: entry.text, owner: entry.owner })),
 			suggestions: [...completionSuggestions(stored, note.path, plan.completed), ...fresh],
+			ownerNamesSource: plan.ownerNamesSource,
+			deferred,
 		};
 	});
 };
@@ -203,6 +471,11 @@ export const renderMeetingNotePlan = (plan: MeetingNotePlan): ReadonlyArray<stri
 		({ item, dueText, state }) =>
 			`  ${state === "new" ? "+" : "="} ${item.captureKind ?? "action"} | owner ${item.owner ?? "none"} | ${item.status ?? "todo"} | due ${item.due === undefined ? "none" : `${item.due} unconfirmed`} | dueText ${dueText === null ? "none" : `"${dueText}"`} | ${item.title}`,
 	),
+	...(plan.deferred
+		? [
+				`  ! the task service does not offer ${MEETING_NEXT_STEPS_CAPABILITY}: action items only now; the Next Steps of this note are captured after the service is deployed`,
+			]
+		: []),
 	...plan.duplicates.map((entry) => `  ~ same as an action item | owner ${entry.owner ?? "none"} | ${entry.text}`),
 	...plan.suggestions.map(
 		(entry) => `  ? Fathom marks this complete; it stays open until you close it | ${entry.title}`,
