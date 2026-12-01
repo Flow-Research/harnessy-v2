@@ -33,7 +33,7 @@ If that time is unavailable, `lastSuccessfulSyncAt` is `null` and the line says 
 ```
 harnessy jarvis tasks list [--include-done] [--tasks-file FILE]
 harnessy jarvis tasks focus [--format json|text] [--at INSTANT] [--owner-names NAMES]
-harnessy jarvis tasks digest [--slot morning|midday|evening|now] [--format text|json] [--at INSTANT] [--owner-names NAMES] [--send [--channels desktop,push] [--force]]
+harnessy jarvis tasks digest [--slot morning|midday|evening|now] [--format text|json] [--at INSTANT] [--owner-names NAMES] [--send [--channels desktop,push] [--force] [--scheduled]]
 harnessy jarvis tasks reminders status
 harnessy jarvis tasks schedule plan|install --cli-entry PATH [--apply]
 harnessy jarvis tasks health [--format json|text]
@@ -435,7 +435,9 @@ All times are Africa/Lagos times.
 - The push body has the summary line and at most 6 item lines, in at most 900
   bytes. A push has a click target only when you set a portal URL that a
   phone can open. An address on the Mac itself is left out.
-- A reminder contains task titles.
+- A reminder contains task titles. A token in a known format, a long random
+  string and a password inside a web address are replaced with `<redacted>`.
+  Your home folder is shown as `~`. Other text of a title is not changed.
 
 The morning digest has one more line when something is broken:
 "Needs a look: 2 refused changes; daily brief job failed (exit 1)." It names
@@ -447,17 +449,38 @@ push from the server does not have this line.
 
 ### Sent once
 
-Each reminder has a key: the Lagos day, the slot and the channel, for example
+Each reminder has a key: the day, the slot and the channel, for example
 `2026-12-01:morning:desktop`. A key is sent at most once. The keys are in
 `reminders-state.json`, next to `tasks.json`. The file has mode 0600. It holds
-times, snapshot IDs and reason codes. It holds no task text. Keys older than
-14 days are removed.
+times, snapshot IDs, attempt counts and codes. It holds no task text. Keys
+older than 14 days are removed.
 
-- A midday digest with no item is not sent. The key is recorded as skipped
-  (`empty`), so a later run on that day stays silent.
-- If a send fails, the key is not recorded. The next run tries again. One
-  channel that fails does not stop the other channel.
+Each key ends in one of these states:
+
+| State         | Meaning                                                                                   |
+| ------------- | ----------------------------------------------------------------------------------------- |
+| `sent`        | The reminder was sent and the notifier confirmed it                                       |
+| `unconfirmed` | The reminder may have arrived, and no answer came. It is recorded as sent and is never sent again |
+| `empty`       | The midday digest had no item. Nothing was sent                                           |
+| `too_late`    | The slot was over. Nothing was sent                                                       |
+| `failed`      | Every attempt was refused, or the slot ended after a refused attempt                      |
+
+- A failure where the reminder certainly did not arrive is tried again. This
+  is a refusal by ntfy (HTTP 401, 403, 404, 429 or another 4xx), a connection
+  that was never made, a missing setting, or a desktop notifier that did not
+  start. The next attempt comes at least 1 minute later. After 10 attempts the
+  key is `failed`.
+- A failure where the reminder may have arrived is `unconfirmed` at once.
+  This is a timeout, a network error after the request was sent, an HTTP 5xx
+  answer or a redirect. One reminder that is possibly missed is better than
+  the same reminder each minute.
+- One channel that fails does not stop the other channel.
 - If the state file cannot be read or written, nothing is sent.
+- Two runs at the same time are safe. A run marks a key as "in progress"
+  before it sends. A second run for the same key then sends nothing and
+  reports `in_progress`. A mark that is older than 2 minutes has no result:
+  that key becomes `unconfirmed`. A run waits up to 15 seconds for the state
+  file when another run uses it.
 
 ### The late rule
 
@@ -468,15 +491,32 @@ A job can start late, for example when the Mac was asleep at 08:00.
 | Before the time of the slot                           | Nothing is sent and nothing is recorded (`not_due`) |
 | At most 20 minutes after the time of the slot         | Sent                                           |
 | More than 20 minutes after, before the next slot      | Sent, with " (late)" after the title           |
-| At or after the time of the next slot                 | Not sent. Recorded as skipped (`too_late`)     |
+| At or after the time of the next slot                 | Not sent. Recorded as `too_late`               |
 
 The next slot of the morning is 13:00, and of midday 18:30. The evening
 reminder can be sent until 23:59.
 
+### A Mac in another time zone
+
+launchd starts each job at 08:00, 13:00 and 18:30 in the time zone of the
+Mac. The jobs run with `--scheduled`, which tells the command that its
+schedule started it.
+
+- When the Mac is on Africa/Lagos time, nothing changes: the late rule above
+  applies.
+- When the Mac is in another time zone, each job sends when it starts, at
+  that local time. The Lagos clock is not used. The key has the calendar day
+  of the Mac. No "(late)" mark is added. A job is `too_late` only when the
+  reminder of the next slot of that day already has a key.
+- The dates inside the digest ("overdue", "due today") are still Lagos days.
+
+`tasks health` shows a warning (`timezone_not_lagos`) while the Mac is not on
+Lagos time.
+
 ### Commands
 
 ```
-harnessy jarvis tasks digest --slot morning|midday|evening --send [--channels desktop,push] [--force]
+harnessy jarvis tasks digest --slot morning|midday|evening --send [--channels desktop,push] [--force] [--scheduled]
 harnessy jarvis tasks digest --send
 harnessy jarvis tasks reminders status
 harnessy jarvis tasks health [--format json|text]
@@ -485,53 +525,74 @@ harnessy jarvis tasks schedule install --cli-entry PATH [--apply]
 ```
 
 - Without `--send`, `digest` only prints. It sends nothing.
-- With `--send`, `digest` sends the reminder and prints the result for each
-  channel: `sent`, `skipped` with a reason, or `failed` with a code. The
-  default channel is `desktop`. `--format json` prints the result object. If
-  a channel fails, the exit code is 1.
-- `--force` sends also when the reminder was already sent, is not yet due, is
-  over, or is an empty midday one. Use it only for a test by hand. The key is
-  recorded, so the scheduled run of that slot on that day then sends nothing.
-- `--send` with the slot `now` (the default slot) always sends and records
+- With `--send`, `digest` sends the reminder and prints one result for each
+  channel: `sent`, `unconfirmed` with a code, `skipped` with a reason, or
+  `failed` with a code. The default channel is `desktop`. `--format json`
+  prints the result object. If a channel is `failed`, the exit code is 1.
+- The skip reasons are `already_sent`, `already_skipped`, `gave_up` (the key
+  is `failed`), `empty`, `too_late`, `not_due`, `in_progress` and
+  `retry_wait` (the last attempt was less than 1 minute ago).
+- `--force` is for a test by hand. It only sends. It does not count as the
+  reminder of the slot: it does not read, write or clean the state file, so
+  the real reminder is still sent at its time.
+- `--send` with the slot `now` (the default slot) also only sends and records
   nothing. Use it to see a notification at once.
 - `--at` with `--send` is refused unless you add `--force`. A real reminder
   always uses the real time.
-- The desktop channel uses the Harnessy notification settings. `NO_NOTIFY`
-  or `HSY_NOTIFY=off` turns it off; the result is then `failed
+- The desktop channel obeys the Harnessy notification mode. `NO_NOTIFY` or
+  `HSY_NOTIFY=off` turns it off; the result is then `failed
   (notifications_off)`.
-- The `push` channel on the Mac uses the ntfy topic of the Harnessy
-  notification settings (`HSY_NOTIFY_NTFY_URL`, `HSY_NOTIFY_NTFY_TOKEN`). Use
-  it only for a test. The server is the one sender of the scheduled push. The
-  Mac and the server have separate state files, so the two together can send
-  the same push twice.
+- The `push` channel on the Mac needs its own three settings:
+  `HARNESSY_TASKS_NTFY_URL` (`https`, with no user name or password),
+  `HARNESSY_TASKS_NTFY_TOPIC` and `HARNESSY_TASKS_NTFY_TOKEN_FILE`. Without
+  them the command is refused with `push_not_configured` and nothing is sent.
+  The general ntfy settings of Harnessy (`HSY_NOTIFY_NTFY_URL` and the
+  settings file) are never used for task text.
+- Use the `push` channel on the Mac only for a test. The server is the one
+  sender of the scheduled push. The Mac and the server have separate state
+  files, so the two together can send the same push twice.
 - `--portal-url` or `HARNESSY_TASKS_PORTAL_URL` sets the click target of the
   desktop reminder. `--public-portal-url` or
   `HARNESSY_TASKS_PUBLIC_PORTAL_URL` sets the click target of a push. A click
   target must use `https`, or `http` to this machine only.
 
-`reminders status` prints the keys of the last 3 days, with the time of each
-send or the reason of each skip.
+`reminders status` prints the keys of the last 3 days. Each one has a
+`status`: `sent`, `unconfirmed`, `failed`, `empty`, `too_late`, `retrying` or
+`in_progress`, with the time, the number of attempts and the last code.
 
-`health` prints one report and changes nothing. It does not sync. It shows:
-the last successful sync, the number of queued and refused changes, the
-changes that wait for a newer service, recent safety copies, the revision of
-the Mac cache, the revision, `api`, `build`, `capabilities` and
-`reminders.enabled` of the service, the reminder keys of the last 3 days, the
-reminder plist files that exist, the last exit status of each job, and when
-the latest daily brief and the Fathom poll log changed. The exit code is 1
-when the service cannot be read, a change was refused, the last run of a
-reminder job failed, or the reminder state file cannot be read.
+### Health
+
+`harnessy jarvis tasks health` prints one report and changes nothing. It does
+not run a sync. It checks that the task service answers and accepts the
+token. It shows: that check, the last successful sync, the number of queued
+and refused changes, the changes that wait for a newer service, recent safety
+copies, the revision of the Mac cache, the revision, `api`, `build`,
+`capabilities` and `reminders.enabled` of the service, the reminder keys of
+the last 3 days, the reminder plist files that exist, the last exit status of
+each job, the time zone of the Mac, and when the latest daily brief and the
+Fathom poll log changed.
+
+The exit code is 1 when the report has one of these problems:
+
+| Problem                      | Meaning                                                                        |
+| ---------------------------- | ------------------------------------------------------------------------------ |
+| `service_check_failed`       | The service does not answer, refuses the token, or the sync config is not valid |
+| `rejected_changes`           | The service refused a change, or the file of refused changes cannot be read    |
+| `held_back_changes`          | Queued changes wait for a newer service                                        |
+| `reminder_job_failed`        | The last run of a reminder job did not end with status 0                       |
+| `reminder_plist_not_loaded`  | The plist file of a reminder job exists and launchd has not loaded it          |
+| `reminder_failed`            | A reminder of the last 3 days is `failed`                                      |
+| `reminder_missing`           | A reminder job is loaded, its time today (time of the Mac) passed more than 30 minutes ago, and it has no key |
+| `reminders_state_unreadable` | The reminder state file cannot be read                                         |
+
+A warning does not change the exit code: `reminder_unconfirmed` (a reminder
+of the last 3 days is `unconfirmed`) and `timezone_not_lagos`.
 
 ### Install the three jobs on the Mac
 
 The three jobs are LaunchAgents: `com.flow-harness.tasks-digest.morning`
 (08:00), `.midday` (13:00) and `.evening` (18:30). Each one runs
-`harnessy jarvis tasks digest --slot <slot> --send --channels desktop`.
-
-launchd uses the time zone of the Mac. The times are Africa/Lagos times only
-when the Mac is set to Africa/Lagos. When the Mac is in another time zone, a
-job starts at 08:00 of that zone, and the late rule then decides with the
-Lagos time.
+`harnessy jarvis tasks digest --slot <slot> --send --scheduled --channels desktop`.
 
 1. Print the plan. This step writes nothing.
 
@@ -547,9 +608,10 @@ Lagos time.
    ```
 
    The files go to `~/Library/LaunchAgents`. This command does not load a
-   job. macOS loads the files of that folder at the next login. To keep them
-   out of launchd for now, add `--launch-agents-directory DIR` and copy the
-   files later.
+   job. But macOS loads every file of that folder at the next login, also
+   when you do not run `launchctl`. To keep the jobs out of launchd, add
+   `--launch-agents-directory DIR` and copy the files later. The command
+   prints this note.
 
 3. Load each job by hand.
 
@@ -563,9 +625,11 @@ Lagos time.
    its file.
 
 The log of each job is `~/.harnessy/jarvis/logs/<label>.log`. A log has
-result lines only, with no task text. The Jobs page of the portal lists the
-three jobs. A job that is not loaded, or whose last run failed, shows as an
-error there.
+result lines only, with no task text.
+
+The Jobs page of the portal lists the three jobs. Before you install them,
+each row says "not installed" and is not an error. A plist file that exists
+and is not loaded is an error. A job whose last run failed is an error.
 
 The click on a desktop reminder works with `terminal-notifier`
 (`brew install terminal-notifier`). Without it, macOS shows the reminder
@@ -576,7 +640,7 @@ through `osascript`, and a click opens nothing.
 The task service sends the push. A timer in the service wakes each minute. At
 or after the time of each slot it sends the digest of that slot to an ntfy
 topic, once. Its state file is `reminders-state.json` in the data directory.
-The same slot rules and late rule apply.
+The same slot rules, late rule and failure rules apply.
 
 The timer is on only when all these variables are set and valid:
 
@@ -588,18 +652,29 @@ The timer is on only when all these variables are set and valid:
 | `TASKS_NTFY_TOKEN_FILE` | A file that holds the ntfy access token (mode 0600)                     |
 | `TASKS_OWNER_NAMES`     | The names that mean "me", with commas between them                      |
 | `TASKS_PORTAL_URL`      | Optional. A portal URL that a phone can open, for the click on a push   |
+| `TASKS_NTFY_ALLOW_INTERNAL_HTTP` | Optional. Only `1` allows plain `http` to an internal ntfy host |
 
 - If `TASKS_OWNER_NAMES` is not set, the server sends nothing. The server
   cannot guess who the owner is.
 - The token is read from the file for each send and goes only in the
   `Authorization` header. It is never logged.
+- With `TASKS_NTFY_ALLOW_INTERNAL_HTTP=1`, `TASKS_NTFY_URL` can be plain
+  `http` to a Docker service name with no dot (for example `http://ntfy:80`),
+  or to a private address (10.x, 172.16 to 172.31, 192.168.x, or an IPv6
+  address that starts with `fc` or `fd`). The push service can then stay off
+  the public internet. The token then travels without encryption inside that
+  network. `http` to a public host is always refused. The service logs one
+  line at start when this mode is in use.
 - At start the service logs one line: `tasks-service reminders: on`, or
   `tasks-service reminders: off (<reason>)`. The reason names variables and
   never a value.
 - `GET /health` shows `"reminders": { "enabled": true }` and the capability
   `reminders`. It does not show the topic or the URL.
-- A send that fails is tried again in the next minute, until the next slot
-  starts. A fault in the timer does not stop the HTTP service.
+- A push that ntfy refused is tried again in the next minute, at most 10
+  times. A push that may have arrived is recorded as `unconfirmed` and is not
+  sent again.
+- A fault in the timer does not stop the HTTP service. The log has one line
+  when a fault starts and one line when it ends.
 
 ## Sync, old services and local copies
 

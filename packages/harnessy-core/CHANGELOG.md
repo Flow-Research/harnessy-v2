@@ -255,25 +255,36 @@
 - A notification can have a click target (`url`). terminal-notifier opens it,
   ntfy gets the `Click` header and a webhook gets the `url` field. Only an
   `https` URL, or an `http` URL to this machine, is accepted.
-- `harnessy jarvis tasks digest --send [--channels desktop,push] [--force]`
-  sends the task reminder of a slot, once for each day, slot and channel. The
-  midday reminder is sent only when it has an item. A reminder that starts
-  more than 20 minutes late is marked "(late)", and one that starts after the
-  next slot is not sent. `--at` with `--send` needs `--force`.
-  `tasks reminders status` prints the last 3 days of
-  `reminders-state.json`. See "Reminders" in `docs/tasks-local-store.md`.
+- `harnessy jarvis tasks digest --send [--channels desktop,push]` sends the
+  task reminder of a slot, once for each day, slot and channel. The midday
+  reminder is sent only when it has an item. A reminder that starts more than
+  20 minutes late is marked "(late)", and one that starts after the next slot
+  is not sent. A send that was refused is tried again one minute later, at
+  most 10 times; a send that may have arrived is recorded as `unconfirmed`
+  and is never sent again. `--force` only sends and does not count as the
+  reminder of the slot. `--at` with `--send` needs `--force`. `--scheduled`
+  is for the LaunchAgents: on a Mac that is not on Lagos time the job sends at
+  its local time. The push channel on the Mac needs
+  `HARNESSY_TASKS_NTFY_URL`, `HARNESSY_TASKS_NTFY_TOPIC` and
+  `HARNESSY_TASKS_NTFY_TOKEN_FILE`. `tasks reminders status` prints the last
+  3 days of `reminders-state.json`. See "Reminders" in
+  `docs/tasks-local-store.md`.
 - `harnessy jarvis tasks schedule plan` prints three LaunchAgents
   (`com.flow-harness.tasks-digest.morning`, `.midday`, `.evening`) and
   `schedule install --apply` writes them with a backup. Neither loads a job.
-  The portal Jobs page lists the three jobs.
+  The portal Jobs page lists the three jobs, as "not installed" until their
+  plist files exist.
 - The tasks service can send the reminder to a phone through ntfy when
   `TASKS_REMINDER_SLOTS`, `TASKS_NTFY_URL`, `TASKS_NTFY_TOPIC`,
   `TASKS_NTFY_TOKEN_FILE` and `TASKS_OWNER_NAMES` are set. It is off by
-  default. `GET /health` adds `reminders: { enabled }` and the capability
-  `reminders`.
-- `harnessy jarvis tasks health` prints one report on sync, the queue, the
-  service, the reminders and the scheduled jobs. Its exit code is 1 when sync
-  fails, a change was refused or a reminder job failed.
+  default. `TASKS_NTFY_ALLOW_INTERNAL_HTTP=1` allows plain `http` to an ntfy
+  host on the internal network. `GET /health` adds `reminders: { enabled }`
+  and the capability `reminders`.
+- `harnessy jarvis tasks health` prints one report on the task service, the
+  queue, the reminders and the scheduled jobs. Its exit code is 1 when the
+  service does not answer or refuses the token, a change was refused or is
+  held back, or a reminder failed, is missing, or its job failed or is not
+  loaded.
 - The morning task digest has a "Needs a look:" line when a change was
   refused or the last run of a scheduled job failed.
 
