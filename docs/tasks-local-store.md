@@ -42,6 +42,8 @@ harnessy jarvis tasks pin --id UUID --priority N [--days N]
 harnessy jarvis tasks unpin --id UUID
 harnessy jarvis tasks rejected list
 harnessy jarvis tasks rejected clear --confirm
+harnessy jarvis tasks queue list
+harnessy jarvis tasks queue reject-first --confirm
 harnessy jarvis tasks outcome --id UUID --outcome done|carried|dropped|delegated [--owner NAME] [--date YYYY-MM-DD]
 harnessy jarvis tasks closeout --input FILE|- [--write-note] [--note TEXT] [--target DIR]
 harnessy jarvis tasks followup add --title TEXT [--owner NAME] [--waiting-on TEXT] [--due YYYY-MM-DD] [--priority N] [--link URL] [--project NAME]
@@ -88,8 +90,9 @@ Africa/Lagos. `monday` is the next Monday after today. `--clear` removes the sno
 
 `chased` records that you chased the item today. It sets `chasedAt` to today
 and adds 1 to `chaseCount`. Only a later day counts: a second `chased` on the
-same day, or a replay of an earlier day, changes nothing. A day after today
-(Africa/Lagos) is refused with `invalid_chased`. It also snoozes the item for 2 days. Use `--snooze-days N` for a
+same day, or a replay of an earlier day, changes nothing. A day later than
+tomorrow (Africa/Lagos) is refused with `invalid_chased`. The command sends
+today; the one day of tolerance is for two clocks that differ at midnight. It also snoozes the item for 2 days. Use `--snooze-days N` for a
 different number of days, or `--snooze-days 0` for no snooze.
 
 `pin` sets `manualPriority` (0 to 10000, lower numbers first) and
@@ -179,6 +182,15 @@ sends, so its commands fail after the write has arrived on the service.
   - `harnessy jarvis tasks rejected clear --confirm` moves the file to
     `tasks-sync-rejected.<UTC time>.json`. It deletes nothing.
   - If a change in the file later succeeds, the sync removes its entry.
+  - An entry with `task_closed` for an item that is already closed can be a
+    harmless repeat of a change that the service already has.
+  - `harnessy jarvis tasks queue list` prints the waiting changes in order:
+    `position`, `op`, a short `description` and `queuedAt` (always `null`: the
+    queue does not record the time).
+  - If the service refuses the first waiting change again and again with a
+    failure that is not on the list (for example `tasks_full`), it blocks the
+    queue. `harnessy jarvis tasks queue reject-first --confirm` moves that one
+    change to the rejected file with code `moved_by_user`. It deletes nothing.
   - If the file is damaged, the sync moves it to
     `tasks-sync-rejected.damaged-<UTC time>.json`, starts a new file and
     gives the path in `rejectedQuarantined`.
@@ -197,6 +209,16 @@ sends, so its commands fail after the write has arrived on the service.
   and does not replace the cache. The file `tasks.json.last-install.json`
   records the cache as the last sync or the last queued change left it; do
   not edit it. A sync of queued changes only makes no copy.
+  - `sync` and each write command give the path of a new copy in `safetyCopy`.
+  - For 7 days after a copy, `tasks list` and `followup list` add
+    `safetyCopyWarning` (`count`, `newest`, `message`) and print one line to
+    stderr. The `showSyncFailure` setting does not turn this off.
+- **Priority changes in the portal while changes wait.** The portal refuses a
+  priority or order change with `sync_pending_edits_first` while the sync
+  queue has any entry, also an entry that waits for a newer service. The
+  priority request must name the exact revision and order of the service, and
+  the cache is ahead of the service while changes wait. Deploy the newer
+  service and sync, or move the waiting change with `queue reject-first`.
 
 ## Follow-ups
 
