@@ -2,7 +2,40 @@
 
 ## [Unreleased]
 
+### Added
+
+- `harnessy jarvis tasks edit`, `snooze`, `chased`, `pin` and `unpin` change
+  one stored task. They write to the hosted store first and queue the change
+  when it is not reachable. The tasks service adds `POST /v1/tasks/edit` and
+  `POST /v1/tasks/promote`.
+- Task items have nine optional fields: `dueAuthority`, `snoozedUntil`,
+  `chasedAt`, `chaseCount`, `manualPriority`, `pinExpiresAt`, `importance`,
+  `editedAt` and `captureKind`. The store schema stays at version 1.
+- A task sync moves a queued change that the service refuses for good to
+  `tasks-sync-rejected.json` and continues with the rest of the queue.
+- Before a task sync replaces a cache that has changes that were never queued,
+  it copies the cache to `tasks.json.pre-sync-<UTC time>` and keeps the five
+  newest copies.
+- `tasks-service/README.md` has a `jq` command that removes the nine optional
+  fields, for a rollback to a release with the strict reader.
+
 ### Changed
+
+- The task store reader accepts an item without the nine optional fields and
+  keeps small primitive keys that it does not know. A read does not rewrite
+  the file. Each write stores the nine fields on every item, so a release
+  older than this one cannot read the store after the first write. Deploy the
+  tasks service first, then install this version on each Mac that syncs.
+- `GET /health` of the tasks service returns
+  `{ ok, api: 2, build, capabilities }`. `build` comes from `TASKS_BUILD`.
+  The sync client reads it before it sends an edit or a promote and reports
+  `service_too_old` when the service does not offer the capability.
+- A request to the tasks service times out after 10 seconds. A timeout counts
+  as "not reachable", so the change is applied locally and queued.
+- Brief ingest keeps a title that the user edited. For 30 days it does not
+  create again, and does not reopen, an item that the user dropped. A due date
+  that ingest takes from a source is stored as `dueAuthority: "candidate"`; a
+  date given to `add`, `followup add` or `edit` is stored as `human`.
 
 - The Fathom poll writes every new note to one folder,
   `meeting_publication.source_path` (`flow/meetings`). `meeting-routes.yaml`

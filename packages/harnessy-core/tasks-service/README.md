@@ -50,3 +50,59 @@ Then start the compose project. The token is mounted into the container and is
 not set as an environment variable. Keep the service non-root.
 
 Default URL: `https://tasks.187-77-170-118.sslip.io`
+
+## Health and capabilities
+
+`GET /health` and `GET /v1/health` need no token. The answer is:
+
+```json
+{ "ok": true, "api": 2, "build": "dev", "capabilities": ["edit", "promote"] }
+```
+
+- `api` is the API generation. Generation 2 added `build` and `capabilities`.
+- `build` is the value of the `TASKS_BUILD` environment variable. Set it to the
+  commit of the image, for example in the compose file. The default is `dev`.
+- `capabilities` always has `edit` and `promote`. It also has `priority-batch`
+  when `TASKS_ENABLE_PRIORITY_BATCH=1`.
+
+The Mac reads this route before it sends an edit or a promote. If the service
+does not list the capability, the Mac keeps its queue and reports
+`service_too_old`. Deploy the service before you install a Mac release that
+has `tasks edit`.
+
+## Item fields and older readers
+
+Schema `version` stays 1. An item has 18 required keys. This version adds nine
+optional keys: `dueAuthority`, `snoozedUntil`, `chasedAt`, `chaseCount`,
+`manualPriority`, `pinExpiresAt`, `importance`, `editedAt` and `captureKind`.
+
+- A read fills an absent optional key with its default. A read does not write
+  the file.
+- Each write stores all nine keys on every item.
+- A key that this version does not know is kept when its value is a string, a
+  number, a boolean or null, the key and value are smaller than 256 bytes, and
+  the item has at most 16 such keys.
+
+A release older than this one has a strict reader. It refuses a store in which
+an item has one of the nine keys. Upgrade the service and the Mac together.
+
+## Roll back to the strict reader
+
+Use this procedure only if the service must go back to a release that has the
+strict reader. It removes the nine optional keys from every item. The values
+in those keys are lost, so keep the original file.
+
+1. Stop the service.
+2. Make a copy of `tasks.json`.
+3. Run this command in the data directory:
+
+   ```sh
+   jq -c '.items |= map(del(.dueAuthority, .snoozedUntil, .chasedAt, .chaseCount, .manualPriority, .pinExpiresAt, .importance, .editedAt, .captureKind))' tasks.json > tasks.downgraded.json
+   ```
+
+4. Replace `tasks.json` with `tasks.downgraded.json`. Keep mode 0600 and the
+   owner of the service (uid/gid 1003).
+5. Start the old release.
+
+The command does not remove keys that a later version added. If an item has
+such a key, remove that key in the same way.
