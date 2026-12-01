@@ -49,7 +49,12 @@ import {
 } from "../jarvis/life-orchestrator/service.ts";
 import { JarvisParityReporter } from "../jarvis/parity-report.ts";
 import { JarvisPathResolver } from "../jarvis/paths.ts";
-import { defaultTasksFile, homeTasksSyncConfig, renderMeetingNotePlan } from "../jarvis/tasks/index.ts";
+import {
+	defaultTasksFile,
+	homeTasksSyncConfig,
+	meetingOwnerNamesNotice,
+	renderMeetingNotePlan,
+} from "../jarvis/tasks/index.ts";
 import { jarvisCalendarCommand } from "./calendar.ts";
 import { communityDraftCommand, communityReviewServeCommand } from "./community-draft.ts";
 import { jarvisTasksCommand } from "./jarvis-tasks.ts";
@@ -1051,6 +1056,8 @@ const pollFollowupStore = () => {
 	return {
 		tasksFile: process.env.HARNESSY_TASKS_FILE?.trim() || defaultTasksFile(home),
 		syncConfig: Result.isSuccess(syncConfig) ? syncConfig.success : undefined,
+		syncConfigFile:
+			process.env.HARNESSY_TASKS_SYNC_CONFIG?.trim() || join(home, ".config", "harnessy", "tasks-sync.json"),
 	};
 };
 
@@ -1070,7 +1077,7 @@ export const jarvisMeetingFathomPollCommand = Command.make(
 		ownerNames: Options.String("owner-names").pipe(
 			Options.optional,
 			Options.withDescription(
-				'Comma-separated names that mean "me" in an owner field. Default: HARNESSY_TASKS_OWNER_NAMES, then the login name.',
+				'Comma-separated names that mean "me" in an owner field. Default: fathom.owner_names, then ownerNames in the tasks sync configuration, then HARNESSY_TASKS_OWNER_NAMES. The recorder of each meeting is added. The login name is used only when there is no other name.',
 			),
 		),
 		json: jsonOption,
@@ -1127,8 +1134,14 @@ export const jarvisMeetingFathomPollCommand = Command.make(
 					);
 				}
 				yield* Console.log(`notes: would import ${result.importedNotes?.imported ?? 0}`);
+				const notice = meetingOwnerNamesNotice((result.plan ?? []).map((note) => note.ownerNamesSource));
+				if (notice !== null) yield* Console.log(notice);
 				for (const note of result.plan ?? [])
 					for (const line of renderMeetingNotePlan(note)) yield* Console.log(line);
+				if (result.pendingNotes > 0)
+					yield* Console.log(
+						`pending notes: ${result.pendingNotes} ${result.serviceCapable ? "would be captured first" : "wait for the task service"}`,
+					);
 			} else {
 				// One short line per fact: the LaunchAgent log keeps this output, never payloads.
 				yield* Console.log(`Fathom V2 poll: ${result.accounts.join(", ")}`);
@@ -1150,6 +1163,19 @@ export const jarvisMeetingFathomPollCommand = Command.make(
 					yield* Console.log(
 						`follow-ups: created ${result.followups.created}, existing ${result.followups.existing}, queued ${result.followups.queued}${result.followups.failed === 0 ? "" : `, failed ${result.followups.failed}`}${result.followups.duplicates === 0 ? "" : `, same as an action item ${result.followups.duplicates}`}${result.followups.suggestions.length === 0 ? "" : `, marked complete in Fathom and still open ${result.followups.suggestions.length} (nothing was closed)`}`,
 					);
+				if (result.pending !== null)
+					yield* Console.log(
+						`pending notes: captured ${result.pending.captured} (follow-ups created ${result.pending.result.created}), still pending ${result.pending.remaining}`,
+					);
+				if (!result.serviceCapable)
+					yield* Console.log(
+						`Next Steps wait for the task service (it does not offer meeting-next-steps): ${result.pendingNotes} ${result.pendingNotes === 1 ? "note" : "notes"} pending, action items captured as before`,
+					);
+				const notice = meetingOwnerNamesNotice([
+					...(result.followups?.ownerNamesSources ?? []),
+					...(result.pending?.result.ownerNamesSources ?? []),
+				]);
+				if (notice !== null) yield* Console.log(notice);
 				if (result.tasksSync !== null && result.tasksSync.state !== "skipped")
 					yield* Console.log(
 						`tasks sync: ${result.tasksSync.state}${result.tasksSync.state === "failed" ? ` (${result.tasksSync.code})` : ""}, queue ${result.tasksSync.remaining}${

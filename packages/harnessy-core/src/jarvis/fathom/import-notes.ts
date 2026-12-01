@@ -16,6 +16,7 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 
+import { fathomLink } from "../tasks/meeting-followups.ts";
 import type { FathomImportEnvelope } from "./ingest.ts";
 import { extractNextSteps, type NextStep } from "./next-steps.ts";
 import { type MeetingRoute, type MeetingRouteRules, routeMeeting } from "./routes.ts";
@@ -58,6 +59,8 @@ export interface ImportedFathomNote {
 	readonly date: string;
 	readonly fingerprint: string;
 	readonly shareUrl: string | null;
+	/** `recorded_by.name` of the payload: the person whose Fathom account recorded the meeting. */
+	readonly recorder: string | null;
 	/** With the 1-based line of each item in the written note. */
 	readonly actionItems: ReadonlyArray<FathomActionItem & { readonly line: number }>;
 	/** The commitments under "Next Steps" in the summary, with the line of each in the written note. */
@@ -150,6 +153,32 @@ const actionItemLines = (content: string, items: ReadonlyArray<FathomActionItem>
 	return items.map((_item, index) => start + 3 + index);
 };
 
+const IMPORT_COMMENT = /^<!-- Imported by Harnessy V2 from [^>]{0,600}\. -->$/u;
+
+/**
+ * Where the parts of a written note start (line indexes, -1 when absent).
+ * `actions` is the note's own `## Action Items` section: the last section of
+ * the file, with only item lines, empty lines and the import comment below
+ * it. A heading with these words inside the summary body is not that section.
+ */
+const noteSections = (
+	lines: ReadonlyArray<string>,
+): { readonly metadata: number; readonly summary: number; readonly actions: number } => {
+	const metadata = lines.indexOf("## Metadata");
+	const summary = lines.indexOf("## Executive Summary");
+	const last = lines.lastIndexOf("## Action Items");
+	const own =
+		last > summary &&
+		summary >= 0 &&
+		lines
+			.slice(last + 1)
+			.every(
+				(line) =>
+					line === "" || line.startsWith("- [ ] ") || line.startsWith("- [x] ") || IMPORT_COMMENT.test(line),
+			);
+	return { metadata, summary, actions: own ? last : -1 };
+};
+
 /**
  * The Next Steps commitments of a written note, with the line of each in the
  * note. Only the text between `## Executive Summary` and `## Action Items` is
@@ -159,14 +188,11 @@ const actionItemLines = (content: string, items: ReadonlyArray<FathomActionItem>
  */
 export const noteNextSteps = (content: string, date: string | null): ReadonlyArray<NextStep> => {
 	const lines = content.split(/\r?\n/u);
-	const start = lines.indexOf("## Executive Summary");
-	if (start < 0) return [];
-	const actions = lines.lastIndexOf("## Action Items");
-	const end = actions > start ? actions : lines.length;
-	return extractNextSteps(lines.slice(start + 1, end).join("\n"), date).map((step) => ({
-		...step,
-		line: step.line + start + 1,
-	}));
+	const { summary, actions } = noteSections(lines);
+	if (summary < 0) return [];
+	return extractNextSteps(lines.slice(summary + 1, actions < 0 ? lines.length : actions).join("\n"), date).map(
+		(step) => ({ ...step, line: step.line + summary + 1 }),
+	);
 };
 
 /** The route for one Fathom payload, scored on the same fields the import writes. */
@@ -196,7 +222,22 @@ const markdownFor = (
 	const executiveSummary =
 		summary.length > 0 ? summary.replace(/^## /gmu, "### ") : `Imported Fathom meeting: ${title}.`;
 	const projectLine = project?.trim() ? `- Project: ${project.trim().replace(/[\r\n]+/gu, " ")}\n` : "";
-	return `# ${title}\n\n## Metadata\n\n- Date: ${date}\n- Source Type: fathom\n- Source Ref: fathom:${payload.recording_id}\n${projectLine}- Participants: ${participants || "Unknown"}\n- Tags: ${["fathom", ...tags].join(", ")}\n- Fingerprint: ${fingerprintOf(payload)}\n\n## Executive Summary\n\n${executiveSummary}\n\n${actionItemsMarkdown(actionItems)}<!-- Imported by Harnessy V2 from ${source}. -->\n`;
+	// Two optional lines for `capture-note`: the recording link and the recorder, as the poll used them.
+	const link = shareUrlOf(payload);
+	const recorder = recorderOf(payload);
+	const captureLines = `${link === null || fathomLink(link) === null || /\s/u.test(link) ? "" : `- Recording: ${link}\n`}${recorder === null ? "" : `- Recorded By: ${recorder}\n`}`;
+	return `# ${title}\n\n## Metadata\n\n- Date: ${date}\n- Source Type: fathom\n- Source Ref: fathom:${payload.recording_id}\n${projectLine}- Participants: ${participants || "Unknown"}\n- Tags: ${["fathom", ...tags].join(", ")}\n- Fingerprint: ${fingerprintOf(payload)}\n${captureLines}\n## Executive Summary\n\n${executiveSummary}\n\n${actionItemsMarkdown(actionItems)}<!-- Imported by Harnessy V2 from ${source}. -->\n`;
+};
+
+const shareUrlOf = (payload: Record<string, unknown>): string | null =>
+	httpsUrl(payload.share_url) ?? httpsUrl(payload.url);
+
+/** `recorded_by.name`: the owner of the Fathom account that recorded the meeting. */
+const recorderOf = (payload: Record<string, unknown>): string | null => {
+	const by = payload.recorded_by;
+	const name = by && typeof by === "object" ? (by as Record<string, unknown>).name : undefined;
+	const text = typeof name === "string" ? oneLine(name, 64) : "";
+	return text.length > 0 ? text : null;
 };
 
 const pendingFiles = (root: string, accounts?: ReadonlyArray<string>): string[] => {
@@ -315,7 +356,8 @@ export const importRecentFathomNotes = (options: FathomNoteImportOptions): Fatho
 			title,
 			date,
 			fingerprint: fingerprintOf(payload),
-			shareUrl: httpsUrl(payload.share_url) ?? httpsUrl(payload.url),
+			shareUrl: shareUrlOf(payload),
+			recorder: recorderOf(payload),
 			actionItems: actionItems.map((item, index) => ({ ...item, line: lines[index]! })),
 			// Read from the note text, so a later `capture-note` on the file gives the same items.
 			nextSteps: noteNextSteps(content, date),
@@ -334,9 +376,18 @@ export interface ParsedFathomNote {
 	/** The `Fingerprint:` metadata line. The ids of the note's follow-ups hash it. */
 	readonly fingerprint: string;
 	readonly shareUrl: string | null;
+	/** The `Recorded By:` metadata line. Notes written before that line have none. */
+	readonly recorder: string | null;
 	readonly actionItems: ReadonlyArray<FathomActionItem & { readonly line: number }>;
 	readonly nextSteps: ReadonlyArray<NextStep>;
 }
+
+/** A note file larger than this is not a note that the import wrote. */
+export const FATHOM_NOTE_MAX_BYTES = 2 * 1024 * 1024;
+/** `fathom:<recording id>:<created_at>`, as the import writes it for a Fathom recording. */
+const NOTE_FINGERPRINT = /^fathom:\d{1,20}:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u;
+/** A summary link to the recording: the share address, then the query or the end of the link. */
+const SUMMARY_SHARE_LINK = /\]\((https:\/\/fathom\.video\/share\/[A-Za-z0-9_-]{1,200})[?)]/u;
 
 /**
  * One line that `actionItemLine` wrote: `- [ ] text` or `- [x] text (owner: Name)`.
@@ -355,40 +406,56 @@ const parseActionItemLine = (line: string): FathomActionItem | null => {
 };
 
 /**
- * Read a note that `importRecentFathomNotes` wrote. Null when the text has no
- * `Fingerprint:` or no `Date:` metadata line: without them the follow-up ids of
- * the poll cannot be derived, so nothing is captured from such a file.
+ * Read a note that `importRecentFathomNotes` wrote. The file is not trusted:
+ * the result is null when the text is larger than 2 MB, has no `## Metadata`
+ * section before `## Executive Summary`, or has no `Date:` and no
+ * `Fingerprint:` of the form `fathom:<digits>:<ISO time>` in that section.
+ * Without these the follow-up ids of the poll cannot be derived, so nothing is
+ * captured. The link comes from the `Recording:` metadata line, or from the
+ * first link of the summary that is exactly a Fathom share address; never
+ * from the title.
  */
 export const parseFathomNote = (content: string): ParsedFathomNote | null => {
+	if (Buffer.byteLength(content, "utf8") > FATHOM_NOTE_MAX_BYTES) return null;
 	const lines = content.split(/\r?\n/u);
-	const end = lines.indexOf("## Executive Summary");
-	const metadata = lines.slice(0, end < 0 ? lines.length : end);
+	const sections = noteSections(lines);
+	if (sections.metadata < 0 || sections.summary < sections.metadata) return null;
+	const metadata = lines.slice(sections.metadata + 1, sections.summary);
 	const field = (name: string): string | null => {
 		const line = metadata.find((entry) => entry.startsWith(`- ${name}: `));
 		return line === undefined ? null : line.slice(name.length + 4).trim();
 	};
 	const fingerprint = field("Fingerprint");
 	const date = field("Date");
-	if (fingerprint === null || fingerprint.length === 0 || date === null || !/^\d{4}-\d{2}-\d{2}$/u.test(date))
+	if (
+		fingerprint === null ||
+		!NOTE_FINGERPRINT.test(fingerprint) ||
+		date === null ||
+		!/^\d{4}-\d{2}-\d{2}$/u.test(date)
+	)
 		return null;
-	const title = (lines.find((line) => line.startsWith("# ")) ?? "# Fathom meeting").slice(2).trim();
+	const heading = lines.slice(0, sections.metadata).find((line) => line.startsWith("# "));
+	const title = oneLine((heading ?? "").slice(2), 300);
 	const actionItems: Array<FathomActionItem & { readonly line: number }> = [];
-	const start = lines.lastIndexOf("## Action Items");
-	for (let index = start < 0 ? lines.length : start + 1; index < lines.length; index += 1) {
-		if (/^#{1,6}\s/u.test(lines[index]!)) break;
+	for (let index = sections.actions < 0 ? lines.length : sections.actions + 1; index < lines.length; index += 1) {
 		// The import writes an item of at most 300 characters and an owner of at most 64.
 		if (lines[index]!.length > 1000) continue;
 		const item = parseActionItemLine(lines[index]!);
 		if (item !== null) actionItems.push({ ...item, line: index + 1 });
 	}
-	const share = /https:\/\/fathom\.video\/share\/[A-Za-z0-9_-]+/u.exec(content)?.[0] ?? null;
+	const summaryEnd = sections.actions < 0 ? lines.length : sections.actions;
+	const linked = lines
+		.slice(sections.summary + 1, summaryEnd)
+		.flatMap((line) => (line.length > 4000 ? [] : (SUMMARY_SHARE_LINK.exec(line)?.[1] ?? [])))[0];
 	const project = field("Project");
+	const recorder = oneLine(field("Recorded By") ?? "", 64);
 	return {
 		title: title.length > 0 ? title : "Fathom meeting",
 		date,
 		project: project === null || project.length === 0 ? null : project,
 		fingerprint,
-		shareUrl: httpsUrl(share),
+		shareUrl: fathomLink(field("Recording")) ?? fathomLink(linked ?? null),
+		recorder: recorder.length > 0 ? recorder : null,
 		actionItems,
 		nextSteps: noteNextSteps(content, date),
 	};

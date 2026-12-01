@@ -7,8 +7,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { JarvisLegacyConfig, resolveJarvisConfig } from "../src/jarvis/config-model.ts";
 import { runConfiguredFathomPoll } from "../src/jarvis/fathom/host.ts";
 import { JarvisPaths } from "../src/jarvis/paths.ts";
-import { renderMeetingNotePlan } from "../src/jarvis/tasks/capture.ts";
+import { meetingPendingPath, readMeetingPending, renderMeetingNotePlan } from "../src/jarvis/tasks/capture.ts";
+import { startTasksHttpServer, type TasksHttpServer } from "../src/jarvis/tasks/http.ts";
 import { TasksState, taskDayAfter } from "../src/jarvis/tasks/store.ts";
+import { defaultQueuePath, fetchTransport, readQueue, type TasksTransport } from "../src/jarvis/tasks/sync.ts";
 
 const roots: string[] = [];
 const fixture = (selection?: ReadonlyArray<string>, fathom: Record<string, unknown> = {}) => {
@@ -40,7 +42,9 @@ const fixture = (selection?: ReadonlyArray<string>, fathom: Record<string, unkno
 	});
 	return { config, paths, inboxRoot: join(root, "inbox"), stateRoot: join(root, "state") };
 };
-afterEach(() => {
+const servers: TasksHttpServer[] = [];
+afterEach(async () => {
+	for (const server of servers.splice(0)) await server.close();
 	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -201,6 +205,7 @@ describe("runConfiguredFathomPoll", () => {
 			readonly title?: string;
 			/** False: the poll takes the names from the configuration. */
 			readonly passOwnerNames?: boolean;
+			readonly recordedBy?: string;
 		} = {},
 	) => {
 		const setup = fixture(["research"], options.fathom);
@@ -209,12 +214,16 @@ describe("runConfiguredFathomPoll", () => {
 		const inboxRoot = join(privateRoot, "meeting-inbox", "fathom");
 		const tasksFile = join(setup.paths.targetDir, "tasks.json");
 		const recorded = new Date(Date.now() - 60 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/u, "Z");
-		const poll = (dryRun = false) =>
+		const poll = (dryRun = false, store: Record<string, unknown> = {}) =>
 			runConfiguredFathomPoll({
 				...setup,
 				inboxRoot,
 				sourceRoot: join(privateRoot, "flow", "meetings"),
-				followups: { tasksFile, ...(options.passOwnerNames === false ? {} : { ownerNames: ["Tunde Bello"] }) },
+				followups: {
+					tasksFile,
+					...(options.passOwnerNames === false ? {} : { ownerNames: ["Tunde Bello"] }),
+					...store,
+				},
 				dryRun,
 				readApiKey: async () => "synthetic",
 				fetch: async () =>
@@ -228,6 +237,9 @@ describe("runConfiguredFathomPoll", () => {
 									created_at: recorded,
 									share_url: "https://fathom.video/share/example-801",
 									default_summary: { markdown_formatted: NEXT_STEPS },
+									...(options.recordedBy === undefined
+										? {}
+										: { recorded_by: { name: options.recordedBy, email: "recorder@example.com" } }),
 									...(options.actionItems === undefined ? {} : { action_items: options.actionItems }),
 								},
 							],
@@ -404,5 +416,140 @@ describe("runConfiguredFathomPoll", () => {
 		});
 		expect(items.filter((item) => item.owner === "Tunde").map((item) => item.status)).toEqual(["todo", "todo"]);
 		expect(items.filter((item) => item.owner === "Kemi").map((item) => item.status)).toEqual(["waiting", "waiting"]);
+	});
+
+	const ACTIONS = [
+		{ description: "Order the tents", completed: false, assignee: { name: "Tunde Bello" } },
+		{ description: "Print the tickets", completed: false, assignee: { name: "Kemi Ade" } },
+	];
+	const ownStatuses = (tasksFile: string) =>
+		new TasksState(tasksFile)
+			.read()
+			.items.filter((item) => item.owner === "Tunde Bello" || item.owner === "Tunde")
+			.map((item) => item.status);
+
+	it("reads the user's own Fathom name as the user when only the login name is known, and says so", async () => {
+		const { poll, tasksFile } = pollSetup({ passOwnerNames: false, actionItems: ACTIONS });
+		const dry = await poll(true, { env: { USER: "tunde" } });
+		expect(dry.plan![0]!.ownerNamesSource).toBe("login");
+		const receipt = await poll(false, { env: { USER: "tunde" } });
+		expect(receipt.followups).toMatchObject({ created: 8, ownerNamesSources: ["login"] });
+		// "Tunde Bello" (the action item) and "Tunde" (Next Steps) are the user: `todo`, never `waiting` on himself.
+		expect(ownStatuses(tasksFile)).toEqual(["todo", "todo", "todo"]);
+		expect(new TasksState(tasksFile).read().items.find((item) => item.owner === "Kemi Ade")).toMatchObject({
+			status: "waiting",
+			waitingOn: "Kemi Ade",
+		});
+	});
+
+	it("adds the recorder of the meeting to the user's names and writes the name to the note", async () => {
+		const { poll, tasksFile } = pollSetup({ passOwnerNames: false, actionItems: ACTIONS, recordedBy: "Tunde Bello" });
+		// The login name is another word, so only the recorder can make these items the user's.
+		const receipt = await poll(false, { env: { USER: "office-mac" } });
+		expect(receipt.followups).toMatchObject({ created: 8, ownerNamesSources: ["names"] });
+		expect(receipt.importedNotes!.notes[0]!.recorder).toBe("Tunde Bello");
+		expect(ownStatuses(tasksFile)).toEqual(["todo", "todo", "todo"]);
+		const text = readFileSync(receipt.importedNotes!.paths[0]!, "utf8");
+		expect(text).toContain(
+			"- Recording: https://fathom.video/share/example-801\n- Recorded By: Tunde Bello\n\n## Executive Summary",
+		);
+		// Without the recorder and with that login name, nobody is the user and the output can say so.
+		const other = pollSetup({ passOwnerNames: false, actionItems: ACTIONS });
+		const second = await other.poll(false, { env: { USER: "office-mac" } });
+		expect(second.followups!.ownerNamesSources).toEqual(["login"]);
+		expect(ownStatuses(other.tasksFile)).toEqual(["waiting", "waiting", "waiting"]);
+	});
+
+	it("captures as before against an old task service, syncs later writes, and adds Next Steps after the upgrade", async () => {
+		const { poll, tasksFile, setup } = pollSetup({ actionItems: ACTIONS });
+		const remoteFile = join(setup.paths.targetDir, "remote.json");
+		const tokenFile = join(setup.paths.targetDir, "token");
+		const token = "test-token-not-a-secret-for-unit-tests";
+		writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
+		const server = await startTasksHttpServer({ file: remoteFile, token, host: "127.0.0.1", port: 0 });
+		servers.push(server);
+		const syncConfig = { endpoint: server.url, tokenFile };
+		const calls: string[] = [];
+		const old: TasksTransport = {
+			request: async (request) => {
+				calls.push(`${request.method} ${request.path}`);
+				if (request.path === "/v1/health")
+					return { status: 200, body: { ok: true, capabilities: ["edit", "promote"] } };
+				if (request.path === "/v1/followups/ingest")
+					for (const item of (request.body as { items: ReadonlyArray<Record<string, unknown>> }).items)
+						expect(Object.keys(item).sort()).toEqual([
+							"fingerprint",
+							"id",
+							"line",
+							"link",
+							"owner",
+							"project",
+							"title",
+						]);
+				return fetchTransport.request(request);
+			},
+		};
+		// The Mac is upgraded first. The service is the old one.
+		const dry = await poll(true, { syncConfig, transport: old });
+		expect(dry).toMatchObject({ serviceCapable: false, pendingNotes: 0 });
+		expect(dry.plan![0]).toMatchObject({ deferred: true });
+		expect(dry.plan![0]!.items.map((entry) => entry.item.title)).toEqual(["Order the tents", "Print the tickets"]);
+		expect(existsSync(tasksFile)).toBe(false);
+		expect(existsSync(meetingPendingPath(tasksFile))).toBe(false);
+		const first = await poll(false, { syncConfig, transport: old });
+		expect(first).toMatchObject({
+			serviceCapable: false,
+			pending: null,
+			pendingNotes: 1,
+			followups: { created: 2, queued: 1, deferred: 1 },
+			tasksSync: { state: "synced", replayed: 1, remaining: 0, rejected: 0 },
+		});
+		expect(first.tasksSync).not.toHaveProperty("heldBack");
+		expect(calls.filter((call) => call === "GET /v1/health")).toHaveLength(2);
+		expect(new TasksState(tasksFile).read().items.map((item) => [item.title, item.status, item.captureKind])).toEqual(
+			[
+				["Order the tents", "todo", null],
+				["Print the tickets", "todo", null],
+			],
+		);
+		expect(new TasksState(remoteFile).read().items).toHaveLength(2);
+		expect(readQueue(defaultQueuePath(tasksFile)).items).toEqual([]);
+		expect(readMeetingPending(tasksFile)).toEqual([
+			{ path: first.importedNotes!.paths[0]!, fingerprint: first.importedNotes!.notes[0]!.fingerprint },
+		]);
+		// A later pass against the old service has no new note. The note stays pending and nothing is held back.
+		const again = await poll(false, { syncConfig, transport: old });
+		expect(again).toMatchObject({
+			serviceCapable: false,
+			pending: null,
+			pendingNotes: 1,
+			followups: { notes: 0, created: 0 },
+		});
+		// The service is upgraded. The next pass captures the pending note from its file, once.
+		const upgraded = await poll(false, { syncConfig });
+		expect(upgraded).toMatchObject({
+			serviceCapable: true,
+			pendingNotes: 0,
+			pending: { captured: 1, remaining: 0, result: { created: 6, existing: 2, failed: 0 } },
+			tasksSync: { state: "synced", replayed: 1, remaining: 0 },
+		});
+		const local = new TasksState(tasksFile).read().items;
+		expect(local).toHaveLength(8);
+		// The action items of the first pass are the same two rows. The Next Steps items are new.
+		expect(local.slice(0, 2).map((item) => [item.title, item.status, item.captureKind])).toEqual([
+			["Order the tents", "todo", null],
+			["Print the tickets", "todo", null],
+		]);
+		expect(local.slice(2).every((item) => item.captureKind === "summary")).toBe(true);
+		expect(new Set(local.map((item) => item.id)).size).toBe(8);
+		expect(
+			new TasksState(remoteFile)
+				.read()
+				.items.map((item) => item.id)
+				.sort(),
+		).toEqual(local.map((item) => item.id).sort());
+		const last = await poll(false, { syncConfig });
+		expect(last).toMatchObject({ pending: null, pendingNotes: 0, followups: { created: 0 } });
+		expect(new TasksState(tasksFile).read().items).toHaveLength(8);
 	});
 });
