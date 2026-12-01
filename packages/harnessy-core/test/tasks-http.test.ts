@@ -3,11 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { startTasksHttpServer, type TasksHttpServer } from "../src/jarvis/tasks/http.ts";
 import { finishPriorityRun } from "../src/jarvis/tasks/priority-apply.ts";
 import { rankSnapshot } from "../src/jarvis/tasks/priority-shadow.ts";
-import { TasksState } from "../src/jarvis/tasks/store.ts";
+import { TaskRefused, TasksState } from "../src/jarvis/tasks/store.ts";
 
 const servers: TasksHttpServer[] = [];
 const token = "test-token-not-a-secret-for-unit-tests";
@@ -284,6 +284,56 @@ describe("health, edit and promote", () => {
 			expect(await response.json()).toMatchObject({ ok: false, error });
 		}
 		expect(readFileSync(file, "utf8")).toBe(before);
+	});
+});
+
+describe("error status and ingest result", () => {
+	it("answers 500 for a fault that is not a refusal, and 400 only for a known refusal", async () => {
+		const { server, file } = await start();
+		const item = new TasksState(file).add({ title: "Hosted item" });
+		const edit = vi.spyOn(TasksState.prototype, "edit").mockImplementationOnce(() => {
+			throw new Error("boom");
+		});
+		const post = (set: unknown) =>
+			request(server, "/v1/tasks/edit", { method: "POST", revision: 1, body: { id: item.id, set } });
+		const fault = await post({ owner: "Ada" });
+		expect(fault.status).toBe(500);
+		expect(await fault.json()).toEqual({ ok: false, error: "failed" });
+		edit.mockImplementationOnce(() => {
+			throw new TaskRefused("a_code_from_a_later_version");
+		});
+		expect((await post({ owner: "Ada" })).status).toBe(500);
+		edit.mockRestore();
+		expect((await post({ status: "done" })).status).toBe(400);
+		const delegated = await request(server, "/v1/tasks/outcome", {
+			method: "POST",
+			revision: 1,
+			body: { id: item.id, outcome: "delegated" },
+		});
+		expect(delegated.status).toBe(400);
+		expect(await delegated.json()).toMatchObject({ error: "owner_required" });
+		expect(new TasksState(file).read().revision).toBe(1);
+	});
+
+	it("reports tombstoned items in the ingest response", async () => {
+		const { server, file } = await start();
+		const markdown = "## Decisions and Actions for You\n\n1. **Settle the plan.**\n";
+		const ingest = async (date: string, revision: number) =>
+			(await (
+				await request(server, "/v1/tasks/ingest", { method: "POST", revision, body: { markdown, date } })
+			).json()) as {
+				created: number;
+				matched: number;
+				tombstoned: number;
+				revision: number;
+				items: Array<{ id: string }>;
+			};
+		const first = await ingest("2026-12-01", 0);
+		expect(first).toMatchObject({ created: 1, matched: 0, tombstoned: 0, revision: 1 });
+		new TasksState(file).applyOutcome(first.items[0]!.id, "dropped");
+		const second = await ingest("2026-12-02", 2);
+		expect(second).toMatchObject({ created: 0, matched: 1, tombstoned: 1, revision: 2 });
+		expect(second.items[0]!.id).toBe(first.items[0]!.id);
 	});
 });
 

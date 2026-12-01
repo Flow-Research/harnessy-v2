@@ -72,6 +72,8 @@ export interface IngestBriefResult {
 	readonly items: readonly StoredTask[];
 	readonly created: number;
 	readonly matched: number;
+	/** Items not created because the user dropped the same item a short time ago. Also counted in `matched`. */
+	readonly tombstoned: number;
 	readonly sidecar: TaskSidecar;
 	readonly sidecarPath: string;
 }
@@ -98,6 +100,7 @@ export const ingestBriefFile = (
 		items: result.items,
 		created: result.created,
 		matched: result.matched,
+		tombstoned: result.tombstoned,
 		sidecar: result.sidecar!,
 		sidecarPath,
 	};

@@ -20,6 +20,7 @@ import {
 	lagosCalendarDate,
 	parseTaskEdit,
 	type ResolveEntry,
+	TASK_PERMANENT_REFUSAL_CODES,
 	type TaskDueAuthority,
 	type TaskOutcome,
 	TaskRefused,
@@ -132,13 +133,21 @@ const send = (res: ServerResponse, status: number, body: unknown, revision?: num
 	res.end(json);
 };
 
+/** Requests that the client can correct. These and the permanent refusals answer 400. */
+const CLIENT_ERROR_CODES: ReadonlySet<string> = new Set([
+	"revision_required",
+	"invalid_revision",
+	"invalid_view",
+	"tasks_changed",
+]);
+
 const errorStatus = (code: string): number => {
 	if (code === "stale_revision") return 409;
-	if (code === "revision_required" || code === "invalid_revision" || code === "invalid_body") return 400;
 	if (code === "task_missing") return 404;
 	if (code === "tasks_busy") return 423;
-	if (code === "tasks_full" || code === "unwritable" || code === "unreadable") return 500;
-	return 400;
+	if (TASK_PERMANENT_REFUSAL_CODES.has(code) || CLIENT_ERROR_CODES.has(code)) return 400;
+	// `failed` (a fault that is not a refusal), a full or unwritable store and every unknown code are server errors.
+	return 500;
 };
 
 const textField = (row: Record<string, unknown>, key: string): string | null | undefined => {
@@ -340,7 +349,14 @@ const handle = async (
 		send(
 			res,
 			200,
-			{ ok: true, revision: store.revision, created: result.created, matched: result.matched, items: result.items },
+			{
+				ok: true,
+				revision: store.revision,
+				created: result.created,
+				matched: result.matched,
+				tombstoned: result.tombstoned,
+				items: result.items,
+			},
 			store.revision,
 		);
 		return;
