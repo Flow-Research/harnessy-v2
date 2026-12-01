@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
 
-import { dueFromPhrase, extractNextSteps, isOwnerName, NEXT_STEPS_MAX } from "../src/jarvis/fathom/next-steps.ts";
+import {
+	dueFromPhrase,
+	extractNextSteps,
+	isOwnerName,
+	NEXT_STEPS_LINE_MAX,
+	NEXT_STEPS_MAX,
+	NEXT_STEPS_SECTION_LINES_MAX,
+	NEXT_STEPS_SUMMARY_CHARS_MAX,
+	NEXT_STEPS_SUMMARY_LINES_MAX,
+} from "../src/jarvis/fathom/next-steps.ts";
+import { ownersCompatible, sameCommitment } from "../src/jarvis/tasks/meeting-followups.ts";
 
 // Every name and commitment here is invented. 2026-11-30 is a Monday.
 const MONDAY = "2026-11-30";
@@ -125,6 +135,28 @@ describe("extractNextSteps: owner forms", () => {
 		]);
 	});
 
+	it("keeps a sentence that ends with a colon, and an owner across a wrapped line", () => {
+		const summary = [
+			"### Next Steps",
+			"- Send these three files to the bank:",
+			"    - The audit report.",
+			"- Ngozi to prepare:",
+			"    - The slides.",
+			"- Send the two forms to the school office:",
+			"- **Femi:**",
+			"    - Review the report and",
+			"      send comments to the team.",
+			"    - Register the new address.",
+		].join("\n");
+		expect(rows(summary)).toEqual([
+			[null, "Send these three files to the bank"],
+			["Ngozi", "Ngozi to prepare"],
+			[null, "Send the two forms to the school office"],
+			["Femi", "Review the report and"],
+			["Femi", "Register the new address."],
+		]);
+	});
+
 	it("reads plain owner lines and ignores prose with no owner", () => {
 		const summary = [
 			"### Next Steps",
@@ -228,7 +260,13 @@ describe("extractNextSteps: sections", () => {
 			extractNextSteps("### Topics\n\n- **Ngozi:** Share the plan.\n\n### Decisions\n- Ship it.", MONDAY),
 		).toEqual([]);
 		expect(extractNextSteps("", MONDAY)).toEqual([]);
-		expect(extractNextSteps("### Next Steps & Timeline\n- Ngozi: Share the plan.", MONDAY)).toEqual([]);
+		// "Next steps" inside a longer title or a sentence opens no section.
+		expect(extractNextSteps("### Align on the next steps for the pilot\n- Ngozi: Share the plan.", MONDAY)).toEqual(
+			[],
+		);
+		expect(extractNextSteps("### Next steps were not agreed in this long call\n- Ngozi: Share it.", MONDAY)).toEqual(
+			[],
+		);
 		expect(extractNextSteps("- **Next Steps:** Ngozi will share the plan.", MONDAY)).toEqual([]);
 	});
 
@@ -275,6 +313,82 @@ describe("extractNextSteps: sections", () => {
 		];
 		expect(rows(bullet.join("\n"))).toEqual([["Femi", "Call the bank."]]);
 	});
+
+	it("reads other spellings of the title", () => {
+		for (const title of [
+			"### Next Steps & Timeline",
+			"## Next Step",
+			"## Next Steps and Owners",
+			"## 🚀 Next Steps",
+			"## Recommended Next Steps",
+			"## Action Items & Next Steps",
+			"**Next Steps**",
+		])
+			expect(rows(`${title}\n- Ngozi: Share the plan.`), title).toEqual([["Ngozi", "Share the plan."]]);
+	});
+
+	it("keeps an owner from a bold line with no colon, and bullets after text in a list", () => {
+		const bold = [
+			"**Next Steps**",
+			"**Ngozi Ade**",
+			"- Send the form.",
+			"**Femi:**",
+			"- Call the bank.",
+			"**Risks**",
+			"- No.",
+		];
+		expect(rows(bold.join("\n"))).toEqual([
+			["Ngozi Ade", "Send the form."],
+			["Femi", "Call the bank."],
+		]);
+		const list = ["- **Next Steps**", "  - Sade: Pay the deposit", "and send the receipt.", "  - Review the plan"];
+		expect(rows(list.join("\n"))).toEqual([
+			["Sade", "Pay the deposit"],
+			[null, "Review the plan"],
+		]);
+	});
+
+	it("keeps a short line that ends with a colon when no bullet is below it", () => {
+		const summary = [
+			"### Next Steps",
+			"- Renew domain:",
+			"- Send the contract:",
+			"- Timeline:",
+			"    - The audit starts after the fair.",
+			"- **Ngozi:**",
+			"    - Pricing:",
+			"- **Femi:**",
+			"- Open points:",
+		].join("\n");
+		expect(rows(summary)).toEqual([
+			[null, "Renew domain"],
+			[null, "Send the contract"],
+			[null, "The audit starts after the fair."],
+			["Ngozi", "Pricing"],
+			[null, "Open points"],
+		]);
+	});
+
+	it("removes a checkbox mark and keeps the item open", () => {
+		expect(rows("### Next Steps\n- [x] Ngozi: Send the form.\n- [ ] Call the bank.")).toEqual([
+			["Ngozi", "Send the form."],
+			[null, "Call the bank."],
+		]);
+	});
+
+	it("names no owner before 'to' or 'will' when the next word is not an action", () => {
+		const lines = [
+			"Access to staging is needed by the new team.",
+			"Unable to attend the review.",
+			"Migration to the new cluster.",
+			"Ready to ship the release.",
+			"NDA to be signed by the vendor.",
+			"Migration will finish in the evening.",
+		];
+		expect(rows(["### Next Steps", ...lines.map((line) => `- ${line}`)].join("\n"))).toEqual(
+			lines.map((line) => [null, line]),
+		);
+	});
 });
 
 describe("dueFromPhrase", () => {
@@ -311,6 +425,13 @@ describe("dueFromPhrase", () => {
 		expect(due("Report on Tuesday", "2026-12-06")).toBe("2026-12-08");
 		expect(due("Report by Friday", "2026-12-30")).toBe("2027-01-01");
 		expect(due("Report by Wed", "2026-11-26")).toBe("2026-12-02");
+		// A day that describes a thing is not a deadline. A short day name counts only after "by".
+		expect(due("Report on Tuesday meeting outcomes")).toBeNull();
+		expect(due("Work on sun protection")).toBeNull();
+		expect(due("Decide on Sat nav rollout")).toBeNull();
+		expect(due("Send the notes from today call")).toBeNull();
+		expect(due("Prepare for tomorrow meeting")).toBeNull();
+		expect(due("Meet on Friday afternoon")).toBe("2026-12-04");
 		// No lead word, or a vague one: no date.
 		expect(due("Call for Tuesday morning")).toBeNull();
 		expect(due("Report by next Friday")).toBeNull();
@@ -335,6 +456,9 @@ describe("dueFromPhrase", () => {
 		expect(due("Send it early next week")).toBeNull();
 		expect(due("Send it by the end of next week")).toBeNull();
 		expect(due("Prepare next week's agenda")).toBeNull();
+		expect(due("Send it by the end of the week after next")).toBeNull();
+		expect(due("Meet Tuesday next week")).toBeNull();
+		expect(due("Meet Tuesday, next week")).toBeNull();
 	});
 
 	it("reads a month and a day as the next such day on or after the meeting", () => {
@@ -358,6 +482,13 @@ describe("dueFromPhrase", () => {
 		expect(due("Scout events for December 2026 onward")).toBeNull();
 		expect(due("Travel Dec 3-5")).toBeNull();
 		expect(due("We may 5 times retry")).toBeNull();
+		// A month and a day inside a sentence, with no lead word and no end of clause, is a description.
+		expect(due("Reach May 1,000 users")).toBeNull();
+		expect(due("Hire Mar 3 engineers")).toBeNull();
+		expect(due("Share details for the Dec 20 conference with the team")).toBeNull();
+		expect(due("Send the Dec 20 conference details by Friday")).toBe("2026-12-04");
+		expect(due("Fix the hosting issue. (Due: Dec 3, 9 a.m.)")).toBe("2026-12-03");
+		expect(due("Review the copy on Monday, Dec 7, and send comments")).toBe("2026-12-07");
 	});
 
 	it("reads an ISO date and refuses a day that does not exist", () => {
@@ -390,5 +521,138 @@ describe("dueFromPhrase", () => {
 		// Without a meeting day only an ISO date counts.
 		expect(due("Send it by Friday", null)).toBeNull();
 		expect(due("Send it by Friday", "2026-13-45")).toBeNull();
+	});
+});
+
+describe("extractNextSteps: untrusted input", () => {
+	// The summary text comes from outside. Each case must end fast and must not throw.
+	const LIMIT_MS = 200;
+	const timed = <T>(run: () => T): T => {
+		const start = performance.now();
+		const result = run();
+		expect(performance.now() - start).toBeLessThan(LIMIT_MS);
+		return result;
+	};
+	const wrap = (line: string) =>
+		["### Next Steps", "- Ngozi: First real item.", line, "- Femi: Last real item."].join("\n");
+	const realItems = [
+		["Ngozi", "First real item."],
+		["Femi", "Last real item."],
+	];
+
+	it("skips a very long line of spaces and hashes, as a heading, a bullet or text", () => {
+		for (const line of [
+			`## ${" #".repeat(50_000)}`,
+			`##${" ".repeat(100_000)}x`,
+			`${"# ".repeat(50_000)}`,
+			`- ${" #".repeat(50_000)}`,
+			`${" ".repeat(100_000)}#`,
+			`- ${" ".repeat(100_000)}\u2028x`,
+		])
+			expect(timed(() => rows(wrap(line)))).toEqual(realItems);
+		// The same shapes at the longest length that is still read.
+		for (const line of [
+			`## ${" #".repeat(NEXT_STEPS_LINE_MAX / 2 - 2)}`,
+			`- ${" #".repeat(NEXT_STEPS_LINE_MAX / 2 - 2)}`,
+			`- ${" ".repeat(NEXT_STEPS_LINE_MAX - 4)}\u2028x`,
+			" ".repeat(NEXT_STEPS_LINE_MAX),
+		])
+			expect(() => timed(() => rows(wrap(line)))).not.toThrow();
+		// Closing hashes are cut from a heading, also many of them.
+		expect(rows(`## Next Steps ${"#".repeat(500)}   \n- Ngozi: First real item.`)).toEqual([realItems[0]]);
+	});
+
+	it("skips or reads fast a long line of brackets and stars", () => {
+		for (const unit of ["[(*", "](", "[", "**", "](https://x", " *a", "[a](", "(owner: "]) {
+			expect(timed(() => rows(wrap(`- ${unit.repeat(Math.ceil(100_000 / unit.length))}`)))).toEqual(realItems);
+			const read = timed(() => rows(wrap(`- ${unit.repeat(Math.floor((NEXT_STEPS_LINE_MAX - 2) / unit.length))}`)));
+			expect(read[0]).toEqual(realItems[0]);
+			expect(read.at(-1)).toEqual(realItems[1]);
+			expect(read.length).toBeLessThanOrEqual(3);
+			for (const [, text] of read) expect((text as string).length).toBeLessThanOrEqual(300);
+		}
+	});
+
+	it("reads fast a line of repeated owner words", () => {
+		for (const unit of [
+			"a and ",
+			"A and ",
+			"Ada & ",
+			"Ada Obi ",
+			"Ada to ",
+			"by on this by ",
+			"Dec 5 by Friday next week ",
+		]) {
+			expect(timed(() => rows(wrap(`- ${unit.repeat(Math.ceil(100_000 / unit.length))}`)))).toEqual(realItems);
+			const line = unit.repeat(Math.floor((NEXT_STEPS_LINE_MAX - 2) / unit.length));
+			const read = timed(() => extractNextSteps(wrap(`- ${line}`), MONDAY));
+			expect(read).toHaveLength(3);
+			expect(read[1]!.text.length).toBeLessThanOrEqual(300);
+			expect(read[1]!.owner === null || read[1]!.owner.length <= 64).toBe(true);
+		}
+		expect(timed(() => dueFromPhrase("by ".repeat(40_000), MONDAY))).toBeNull();
+		expect(timed(() => dueFromPhrase(`by${" ".repeat(100_000)}Friday`, MONDAY))).toBeNull();
+		expect(timed(() => isOwnerName("A and ".repeat(20_000)))).toBe(false);
+		const long = { text: "a and ".repeat(20_000), owner: `${"(".repeat(50_000)}Ada` };
+		expect(timed(() => sameCommitment(long, { text: "Send the list", owner: "Ada" }))).toBe(false);
+		// A first name and a text that starts with it can be one person. Only the time matters here.
+		expect(timed(() => ownersCompatible(long.owner, "Ada & ".repeat(20_000)))).toBe(true);
+		expect(timed(() => ownersCompatible(long.owner, "Sam & ".repeat(20_000)))).toBe(false);
+	});
+
+	it("reads deeply nested bullets and many group lines without a slow pass", () => {
+		const nested = [
+			"### Next Steps",
+			...Array.from({ length: 1500 }, (_, depth) => `${" ".repeat(depth)}- Ada${depth}:`),
+		];
+		// Sixteen group lines are open at most. The next one is read as a commitment, and deeper bullets are its detail.
+		expect(timed(() => rows(nested.join("\n")))).toEqual([[null, "Ada16"]]);
+		const names = [
+			"### Next Steps",
+			...Array.from({ length: 4000 }, (_, depth) => `${" ".repeat(depth % 1900)}- Ada:`),
+		];
+		expect(timed(() => rows(`${names.join("\n")}\n`))).toEqual([]);
+		const deep = [
+			"### Next Steps",
+			"- Ngozi:",
+			...Array.from({ length: 300 }, (_, depth) => `${"  ".repeat(depth + 1)}- Step at depth ${depth}`),
+		];
+		// The first bullet is the commitment. Each deeper bullet is detail of the one above it.
+		expect(timed(() => rows(deep.join("\n")))).toEqual([["Ngozi", "Step at depth 0"]]);
+	});
+
+	it("cuts a huge summary and still returns the items before the cut", () => {
+		const filler = Array.from(
+			{ length: 30_000 },
+			(_, index) => `Line ${index} of a long summary with some more words in it.`,
+		);
+		const late = ["### Next Steps", "- Femi: Too far down to be read."];
+		const early = ["### Next Steps", "- Ngozi: First real item.", "### Topics"];
+		const huge = [...early, ...filler, ...late].join("\n");
+		expect(huge.length).toBeGreaterThan(NEXT_STEPS_SUMMARY_CHARS_MAX * 5);
+		expect(timed(() => rows(huge))).toEqual([realItems[0]]);
+		// Many short lines: only the first 5,000 lines are read.
+		const short = [...early, ...Array.from({ length: NEXT_STEPS_SUMMARY_LINES_MAX }, () => "x"), ...late].join("\n");
+		expect(short.length).toBeLessThan(NEXT_STEPS_SUMMARY_CHARS_MAX);
+		expect(timed(() => rows(short))).toEqual([realItems[0]]);
+		// One section is read for 400 lines.
+		const section = [
+			"### Next Steps",
+			"- Ngozi: First real item.",
+			...Array.from({ length: NEXT_STEPS_SECTION_LINES_MAX }, () => "Some prose with no owner."),
+			"- Femi: Below the section limit.",
+			"### Next Steps",
+			"- Sade: A later section is read again.",
+		].join("\n");
+		expect(timed(() => rows(section))).toEqual([realItems[0], ["Sade", "A later section is read again."]]);
+		// A cut in the middle of a line, and a summary of one character repeated: no throw.
+		expect(() =>
+			timed(() => rows(`### Next Steps\n- Ngozi: First real item.\n${"- Femi: x".repeat(40_000)}`)),
+		).not.toThrow();
+		expect(timed(() => rows("#".repeat(1_000_000)))).toEqual([]);
+		expect(timed(() => rows("\n".repeat(1_000_000)))).toEqual([]);
+		expect(timed(() => rows(`### Next Steps\n${"- Ngozi: Send the same form.\n".repeat(50_000)}`))).toHaveLength(
+			NEXT_STEPS_MAX,
+		);
 	});
 });

@@ -15,7 +15,9 @@
  * - `A & B:` and `A and B:` stay one joined owner text.
  *
  * A bullet nested under a commitment is detail of that commitment and is not
- * an item of its own.
+ * an item of its own. A short line that ends with a colon and is not a name
+ * ("Timeline:") is a group line: it is not an item, and its nested bullets are
+ * items with no owner.
  */
 import { normaliseTaskText, plainText } from "../../read-model/followups.ts";
 import { TASK_DAY, TASK_OWNER_MAX, TASK_TITLE_MAX, taskDayAfter } from "../tasks/store.ts";
@@ -40,29 +42,98 @@ export interface NextStep {
 	readonly line: number;
 }
 
-const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/u;
-const BULLET = /^(\s*)(?:[-*+]|\d{1,3}[.)])\s+(.*)$/u;
-/** A bullet whose whole content is one link, with bold marks inside or outside the link. */
-const WHOLE_LINK = /^(\*{0,2})\[(.*)\]\((?:https?:\/\/|mailto:)[^\s)]*\)(\*{0,2})$/u;
-const BOLD_LINE = /^\s*(?:\*\*|__)[^*_].*(?:\*\*|__):?\s*$/u;
-const TRAILING_TIMESTAMP = /\s*(?:[([]\d{1,2}:\d{2}(?::\d{2})?[)\]]|[-–—@]\s*\d{1,2}:\d{2}(?::\d{2})?)\s*$/u;
-const ACTION_PREFIX = /^(?:action\s+items?|action|todo|to-do|task|next\s+steps?)(?::|\s+[–—-]\s)\s*/iu;
+/**
+ * Limits on the input. The summary comes from the meeting provider, so its
+ * text is not trusted: every pattern below runs on one bounded line, and a
+ * larger input is cut, never refused.
+ */
+export const NEXT_STEPS_LINE_MAX = 2000;
+export const NEXT_STEPS_SUMMARY_CHARS_MAX = 200_000;
+export const NEXT_STEPS_SUMMARY_LINES_MAX = 5000;
+export const NEXT_STEPS_SECTION_LINES_MAX = 400;
+/** Open group lines, at most. A deeper group line opens no new group. */
+const LABEL_DEPTH_MAX = 16;
 
-/** Plain text of one bullet or line: links, emphasis and control characters removed. */
-const plain = (value: string): string => {
-	const whole = WHOLE_LINK.exec(value.trim());
-	const unwrapped = whole === null ? value : `${whole[1]}${whole[2]}${whole[3]}`;
-	return plainText(unwrapped.replace(/[\p{Cc}\p{Cf}]+/gu, " "))
+/** `## Title` or `## Title ##`. One pass over the line; the closing hashes are cut with string operations. */
+const HEADING = /^[ \t]{0,3}(#{1,6})(?:[ \t]+([\s\S]*))?$/u;
+const headingOf = (raw: string): { readonly level: number; readonly title: string } | null => {
+	const found = HEADING.exec(raw);
+	if (found === null) return null;
+	let title = (found[2] ?? "").trimEnd();
+	let end = title.length;
+	while (end > 0 && title[end - 1] === "#") end -= 1;
+	title = title.slice(0, end).trim();
+	return { level: found[1]!.length, title };
+};
+
+/** A list item. The content group cannot fail once it starts, so the match is one pass. */
+const BULLET = /^([ \t]*)(?:[-*+]|\d{1,3}[.)])[ \t]+(\S[\s\S]*)?$/u;
+const bulletOf = (raw: string): { readonly indent: number; readonly content: string } | null => {
+	const found = BULLET.exec(raw);
+	return found === null ? null : { indent: found[1]!.replace(/\t/gu, "    ").length, content: found[2] ?? "" };
+};
+
+/** A line that is bold from start to end, with an optional colon after it. String operations only. */
+const isBoldLine = (raw: string): boolean => {
+	const line = raw.trim();
+	const body = line.endsWith(":") ? line.slice(0, -1) : line;
+	return (
+		body.length >= 5 &&
+		(body.startsWith("**") || body.startsWith("__")) &&
+		(body.endsWith("**") || body.endsWith("__")) &&
+		body[2] !== "*" &&
+		body[2] !== "_"
+	);
+};
+
+/** The link target and the bold marks after it: `(https://…)` or `(https://…)**`. Anchored, with a negated class. */
+const LINK_TAIL = /^\((?:https?:\/\/|mailto:)[^\s)]*\)(\*{0,2})$/u;
+
+/**
+ * A bullet whose whole content is one link, with bold marks inside or outside
+ * the link: the link text with those marks. Other text is returned as it is.
+ */
+const unwrapWholeLink = (value: string): string => {
+	const text = value.trim();
+	const stars = text.startsWith("**") ? 2 : text.startsWith("*") ? 1 : 0;
+	if (text[stars] !== "[") return value;
+	const close = text.lastIndexOf("](");
+	if (close <= stars) return value;
+	const tail = LINK_TAIL.exec(text.slice(close + 1));
+	return tail === null ? value : `${text.slice(0, stars)}${text.slice(stars + 1, close)}${tail[1]}`;
+};
+
+/** A time at the end of a trimmed, single-spaced text: " (12:34)", " [00:12:34]", " - 12:34", " @ 12:34". */
+const TRAILING_TIMESTAMP = / ?(?:[([]\d{1,2}:\d{2}(?::\d{2})?[)\]]|[-–—@] ?\d{1,2}:\d{2}(?::\d{2})?)$/u;
+/** On single-spaced text. */
+const ACTION_PREFIX = /^(?:action items?|action|todo|to-do|task|next steps?)(?::| [–—-] ) ?/iu;
+
+/** Plain text of one bullet or line: links, emphasis and control characters removed, single spaces. */
+const plain = (value: string): string =>
+	plainText(unwrapWholeLink(value).replace(/[\p{Cc}\p{Cf}]+/gu, " "))
 		.replace(/\*\*|__/gu, "")
 		.replace(/\s+/gu, " ")
 		.trim();
-};
 
 /** The text of a commitment: also without a trailing timestamp and an "ACTION ITEM:" prefix. */
 const clean = (value: string): string =>
-	plain(value).replace(TRAILING_TIMESTAMP, "").replace(ACTION_PREFIX, "").replace(/\s+/gu, " ").trim();
+	plain(value).replace(CHECKBOX, "").replace(TRAILING_TIMESTAMP, "").trimEnd().replace(ACTION_PREFIX, "").trim();
 
-const isNextStepsTitle = (value: string): boolean => /^next\s+steps\s*:?$/iu.test(plain(value));
+/** A checkbox at the start of a list item. The mark is not part of the text, and it closes nothing. */
+const CHECKBOX = /^\[[ xX]\] /u;
+const NEXT_STEPS_WORDS = /^next steps?\b|\bnext steps?$/iu;
+
+/**
+ * True for a short title that starts or ends with "Next Steps": "Next steps:",
+ * "Next Steps & Timeline", "Recommended next steps", a title with an emoji
+ * before it. A title of more than six words, or with text after a colon, is a
+ * sentence and not a title.
+ */
+const isNextStepsTitle = (value: string): boolean => {
+	const text = plain(value).replace(/^[^\p{L}\p{N}]+/u, "");
+	const title = (text.endsWith(":") ? text.slice(0, -1) : text).trim();
+	return title.length <= 80 && !title.includes(":") && title.split(" ").length <= 6 && NEXT_STEPS_WORDS.test(title);
+};
 
 /** First words that start a label, never a person's name. Lower case. */
 const LABEL_WORDS = new Set(
@@ -82,16 +153,29 @@ const LABEL_WORDS = new Set(
 /** Verbs that start an instruction ("Talk to the team"). They are not an owner before "to" or "will". */
 const INSTRUCTION_VERBS = new Set(
 	(
-		"add adhere agree aim apply arrange ask attend back be begin book bring build call check circle close come " +
+		"add adhere agree aim apply arrange ask attend back begin book bring build call check circle close come " +
 		"commit confirm connect contact continue coordinate create decide define deliver demo deploy design discuss " +
 		"do document draft email engage ensure escalate expect explore finalize finalise find finish fix forward " +
 		"get give go hand help hold hope implement introduce invite join keep learn link listen look loop make " +
 		"meet merge migrate move need notify offer organize organise plan point prepare present proceed propose " +
 		"provide publish push reach refer register remain remember reply report request research resolve respond " +
 		"return revert review revise run schedule seek send set share ship sign speak start stay stick submit " +
-		"subscribe switch sync talk test text try update upgrade upload use verify volunteer wait want wish work write"
+		"subscribe switch sync talk test text try update upgrade upload use verify volunteer wait want wish work write " +
+		"buy chair circulate collect compile complete follow handle host lead measure order own pay pick print wire"
 	).split(" "),
 );
+
+/** First words of a sentence about a thing or a state, not about a person: "Ready to ship", "Access to staging". */
+const THING_WORDS = new Set(
+	(
+		"unable able ready free happy likely expected required scheduled supposed set access migration deployment " +
+		"release launch integration payment contract budget pricing design development testing research support " +
+		"marketing engineering finance legal sales product work time plan plans"
+	).split(" "),
+);
+/** A thing word, or a word in capital letters only ("NDA", "GPU"). Used before "to" and "will" only. */
+const isThing = (word: string): boolean =>
+	THING_WORDS.has(word.toLowerCase()) || (word.length >= 3 && word === word.toUpperCase());
 
 /** Words that join two owners. The joined text stays one owner. */
 const JOINERS = new Set(["&", "and", "+", "/"]);
@@ -119,23 +203,28 @@ export const isOwnerName = (value: string, noVerbs = false): boolean => {
 		}
 		if (!NAME_WORD.test(word)) return false;
 		const lower = word.toLowerCase().replace(/[.'’]+$/u, "");
-		if (expectName && (LABEL_WORDS.has(lower) || (noVerbs && INSTRUCTION_VERBS.has(lower)))) return false;
+		if (expectName && (LABEL_WORDS.has(lower) || (noVerbs && (INSTRUCTION_VERBS.has(lower) || isThing(word)))))
+			return false;
 		expectName = false;
 	}
 	return !expectName;
 };
 
 const NAME = "\\p{Lu}[\\p{L}\\p{M}.'’-]*";
-const NAMES = `${NAME}(?:\\s+${NAME}){0,2}`;
+const NAMES = `${NAME}(?: ${NAME}){0,2}`;
 /** "Ada to send …", "Ada Obi will send …", "Ada & Sam to review …". The word after "to" is lower case. */
-const OWNER_VERB = new RegExp(
-	`^(${NAMES}(?:(?:\\s*[&+/]\\s*|\\s+and\\s+)${NAMES}){0,2})\\s+(?:to|will)\\s+\\p{Ll}`,
-	"u",
-);
+const OWNER_VERB = new RegExp(`^(${NAMES}(?:(?: ?[&+/] ?| and )${NAMES}){0,2}) (?:to|will) (\\p{Ll}+)`, "u");
 
+/**
+ * "Ada to send …", "Ada Obi will send …", "Ada & Sam to review …". The word
+ * after "to" or "will" must be a known action verb, so "Access to staging" and
+ * "Migration will finish" name no owner: a commitment with no owner is better
+ * than one that waits on a person who does not exist. The text is
+ * single-spaced. Only its start is read: an owner has at most 64 characters.
+ */
 const ownerByVerb = (text: string): string | null => {
-	const found = OWNER_VERB.exec(text);
-	return found !== null && isOwnerName(found[1]!, true) ? found[1]!.replace(/\s+/gu, " ") : null;
+	const found = OWNER_VERB.exec(text.slice(0, 256));
+	return found !== null && INSTRUCTION_VERBS.has(found[2]!) && isOwnerName(found[1]!, true) ? found[1]! : null;
 };
 
 const boundedOwner = (owner: string | null): string | null => (owner === null ? null : owner.slice(0, TASK_OWNER_MAX));
@@ -199,22 +288,34 @@ const WEEKDAYS: Readonly<Record<string, number>> = {
 const WEEKDAY = Object.keys(WEEKDAYS)
 	.sort((a, b) => b.length - a.length)
 	.join("|");
-const END_OF_DAY = "(?:(?:eod|cob|end\\s+of\\s+day)\\s+)?";
+const FULL_WEEKDAY = "sunday|monday|tuesday|wednesday|thursday|friday|saturday";
+/** A word after "today" or "on Tuesday" that makes the day a description, not a deadline: "on Tuesday meeting notes". */
+const NOT_AN_EVENT =
+	"(?! (?:call|meeting|session|sync|standup|stand-up|notes|agenda|demo|review|discussion|workshop|event|class|lecture)\\b)";
+const END_OF_DAY = "(?:(?:eod|cob|end of day) )?";
 
 const ISO_DATE = /\b(\d{4})-(\d{2})-(\d{2})\b/gu;
-const TOMORROW = new RegExp(`\\b(?:by\\s+)?${END_OF_DAY}tomorrow\\b(?!['’])`, "giu");
-const TODAY = new RegExp(`\\b(?:by\\s+)?${END_OF_DAY}today\\b(?!['’])`, "giu");
-const ON_WEEKDAY = new RegExp(`\\b(?:by|on|this)\\s+${END_OF_DAY}(${WEEKDAY})\\b(?!['’])`, "giu");
-const END_OF_WEEK = /\b(?:by\s+)?(?:the\s+)?(?:end[\s-]of[\s-](?:the[\s-]|this[\s-])?week|eow)\b/giu;
-const NEXT_WEEK = /\bnext\s+week\b(?!['’])/giu;
+const TOMORROW = new RegExp(`\\b(?:by )?${END_OF_DAY}tomorrow\\b(?!['’])${NOT_AN_EVENT}`, "giu");
+const TODAY = new RegExp(`\\b(?:by )?${END_OF_DAY}today\\b(?!['’])${NOT_AN_EVENT}`, "giu");
+/** "by Friday", also with a short day name ("by Fri"). */
+const BY_WEEKDAY = new RegExp(`\\bby ${END_OF_DAY}(${WEEKDAY})\\b(?!['’])`, "giu");
+/** "on Friday", "this Friday": the full day name only, and not before a word such as "meeting". */
+const ON_WEEKDAY = new RegExp(`\\b(?:on|this) ${END_OF_DAY}(${FULL_WEEKDAY})\\b(?!['’])${NOT_AN_EVENT}`, "giu");
+const END_OF_WEEK = /\b(?:by )?(?:the )?(?:end[\s-]of[\s-](?:the[\s-]|this[\s-])?week|eow)\b(?! after\b)/giu;
+const NEXT_WEEK = /\bnext week\b(?!['’])/giu;
 /** A word before "next week" that makes it vague: "early next week", "end of next week". */
-const VAGUE_LEAD = /(?:early|earlier|late|later|mid|middle\s+of|end\s+of|sometime|some\s+time|week\s+after)\s+$/iu;
+const VAGUE_LEAD = new RegExp(
+	`(?:early|earlier|late|later|mid|middle of|end of|sometime|some time|week after|${WEEKDAY}),? $`,
+	"iu",
+);
+/** Before "<month> <day>": a word or a mark that makes it a deadline ("by Dec 5", "(Dec 5)", "due: Dec 5", "Friday, Dec 5"). */
+const DATE_LEAD = /(?:\b(?:by|on|before|until|due|eod|cob)|[:,]) $|\($/iu;
 const MONTH_DAY = new RegExp(
-	`\\b(${MONTH})\\b\\.?\\s+(\\d{1,2})(?!\\d)(?:st|nd|rd|th)?(?![\\p{L}\\d%:])(?!\\s*[-–]\\s*\\d)(?:,?\\s+(\\d{4})\\b)?`,
+	`\\b(${MONTH})\\b\\.? (\\d{1,2})(?!\\d)(?:st|nd|rd|th)?(?![\\p{L}\\d%:])(?!,\\d)(?! ?[-–] ?\\d)(?:,? (\\d{4})\\b)?`,
 	"giu",
 );
 const DAY_MONTH = new RegExp(
-	`\\b(?:by|on|before|due|until)\\s+(?:the\\s+)?(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH})\\b\\.?(?:,?\\s+(\\d{4})\\b)?`,
+	`\\b(?:by|on|before|due|until) (?:the )?(\\d{1,2})(?:st|nd|rd|th)? (?:of )?(${MONTH})\\b\\.?(?:,? (\\d{4})\\b)?`,
 	"giu",
 );
 
@@ -230,8 +331,9 @@ const daysBetween = (from: string, to: string): number =>
 
 /**
  * The due day that an explicit date phrase in `text` names, relative to the
- * meeting day (a calendar day in Africa/Lagos, as the note's `Date:` field
- * gives it). Null when the text has no known phrase, when a phrase cannot be
+ * meeting day. The meeting day is the note's `Date:` field, which is the UTC
+ * day on which the recording started; for a meeting between midnight and
+ * 01:00 in Africa/Lagos it is the day before the Lagos day. Null when the text has no known phrase, when a phrase cannot be
  * resolved, or when two phrases name different days.
  *
  * Known phrases: an ISO date; "today"; "tomorrow"; "by", "on" or "this" with a
@@ -242,9 +344,12 @@ const daysBetween = (from: string, to: string): number =>
  * after the meeting, within about six months).
  */
 export const dueFromPhrase = (
-	text: string,
+	input: string,
 	meetingDate: string | null,
 ): { readonly due: string; readonly dueText: string } | null => {
+	// A commitment has at most 300 characters. A longer text from another caller is cut before any pattern runs.
+	// The date patterns expect single spaces, so they hold no repeated whitespace.
+	const text = input.slice(0, 1000).replace(/\s+/gu, " ");
 	const found: Array<{ readonly day: string; readonly phrase: string; readonly index: number }> = [];
 	let unresolved = false;
 	const today = meetingDate !== null && isRealDay(meetingDate) ? meetingDate : null;
@@ -275,14 +380,21 @@ export const dueFromPhrase = (
 		};
 		for (const match of text.matchAll(TOMORROW)) add(match, taskDayAfter(today, 1));
 		for (const match of text.matchAll(TODAY)) add(match, today);
-		for (const match of text.matchAll(ON_WEEKDAY))
-			add(match, taskDayAfter(today, (WEEKDAYS[match[1]!.toLowerCase()]! - weekday + 7) % 7 || 7));
+		for (const pattern of [BY_WEEKDAY, ON_WEEKDAY])
+			for (const match of text.matchAll(pattern))
+				add(match, taskDayAfter(today, (WEEKDAYS[match[1]!.toLowerCase()]! - weekday + 7) % 7 || 7));
 		// On a Saturday or Sunday the Friday of that week has passed, so the phrase is not resolved.
 		for (const match of text.matchAll(END_OF_WEEK))
 			add(match, weekday >= 1 && weekday <= 5 ? taskDayAfter(today, 5 - weekday) : null);
 		for (const match of text.matchAll(NEXT_WEEK))
 			add(match, VAGUE_LEAD.test(text.slice(0, match.index)) ? null : taskDayAfter(today, (8 - weekday) % 7 || 7));
-		for (const match of text.matchAll(MONTH_DAY)) monthDay(match, match[1]!, match[2]!, match[3]);
+		for (const match of text.matchAll(MONTH_DAY)) {
+			// "Dec 5" alone in a sentence can be a description ("the Dec 5 event"). It is a deadline only after
+			// a lead word or mark, or at the end of a clause.
+			const after = text[match.index + match[0].length];
+			const lead = DATE_LEAD.test(text.slice(Math.max(0, match.index - 12), match.index));
+			if (lead || after === undefined || ".,;:)!?".includes(after)) monthDay(match, match[1]!, match[2]!, match[3]);
+		}
 		for (const match of text.matchAll(DAY_MONTH)) monthDay(match, match[2]!, match[1]!, match[3]);
 	}
 	if (unresolved || found.length === 0 || new Set(found.map((entry) => entry.day)).size !== 1) return null;
@@ -295,27 +407,34 @@ type Section =
 	| { readonly kind: "bold" }
 	| { readonly kind: "bullet"; readonly indent: number };
 
-const indentOf = (space: string): number => space.replace(/\t/gu, "    ").length;
-
 /**
  * The commitments of every "Next Steps" section in `markdown`, in order. A
  * section starts at a heading of any level, at a bold line or at a bold bullet
  * that says "Next Steps". It ends at the next heading of the same or a higher
  * level.
+ *
+ * The input is bounded: the first 200,000 characters and 5,000 lines are read,
+ * a line with more than 2,000 characters is skipped, and one section is read
+ * for 400 lines. What is found before a limit is returned.
  */
 export const extractNextSteps = (markdown: string, meetingDate: string | null): ReadonlyArray<NextStep> => {
 	const steps: NextStep[] = [];
 	const seen = new Map<string, number>();
 	let section = null as Section | null;
-	/** Open group lines, outermost first. `indent` is -1 for a line that is not a bullet. */
-	let labels: Array<{ readonly indent: number; readonly owner: string | null }> = [];
+	/**
+	 * Open group lines, outermost first. `indent` is -1 for a line that is not a
+	 * bullet. `used` is true when a bullet came below the line.
+	 */
+	let labels: Array<{
+		readonly indent: number;
+		readonly owner: string | null;
+		readonly text: string;
+		readonly line: number;
+		used: boolean;
+	}> = [];
+	let sectionLines = 0;
 	/** The indent of the last commitment bullet. A deeper bullet is detail of it. */
 	let itemIndent: number | null = null;
-	const open = (next: Section): void => {
-		section = next;
-		labels = [];
-		itemIndent = null;
-	};
 	const push = (body: string, owner: string | null, line: number): void => {
 		const text = boundedText(body.replace(/:$/u, "").trim());
 		if (text.length < NEXT_STEP_TEXT_MIN || steps.length >= NEXT_STEPS_MAX) return;
@@ -333,74 +452,127 @@ export const extractNextSteps = (markdown: string, meetingDate: string | null): 
 			line,
 		});
 	};
+	/**
+	 * Close the group lines at `indent` or deeper. A group line that got no
+	 * bullet below it ("Renew the domain:") was a commitment, so it becomes
+	 * an item and is not lost.
+	 */
+	const closeLabels = (indent: number): void => {
+		const kept = labels.filter((entry) => entry.indent < indent);
+		for (const [position, entry] of labels.entries()) {
+			if (position < kept.length || entry.used) continue;
+			const owner =
+				labels
+					.slice(0, position)
+					.reverse()
+					.find((outer) => outer.owner !== null)?.owner ?? null;
+			// One word below an owner ("Pricing:") reads as a name, but it is that owner's commitment.
+			// A name with no owner above it and no bullet below it states nothing.
+			if (entry.owner === null || owner !== null) push(entry.text, owner, entry.line);
+		}
+		labels = kept;
+	};
+	const open = (next: Section | null): void => {
+		closeLabels(Number.NEGATIVE_INFINITY);
+		section = next;
+		itemIndent = null;
+		sectionLines = 0;
+	};
 	/** `Name: commitment`, or a line that names its owner with "to" or "will". */
 	const inline = (text: string): { readonly owner: string | null; readonly body: string } | null => {
-		const lead = /^([^:]{1,64}):\s+(\S.*)$/u.exec(text);
-		if (lead !== null && isOwnerName(lead[1]!.trim())) return { owner: lead[1]!.trim(), body: lead[2]! };
+		// The text is single-spaced, so "Name: body" has one space after the first colon.
+		const colon = text.indexOf(":");
+		const lead =
+			colon >= 1 && colon <= 64 && text[colon + 1] === " " && colon + 2 < text.length
+				? { name: text.slice(0, colon).trim(), body: text.slice(colon + 2) }
+				: null;
+		if (lead !== null && isOwnerName(lead.name)) return { owner: lead.name, body: lead.body };
 		// A label that is not a name ("Fri, 6 Nov: Ada to send …") stays in the text.
-		const owner = ownerByVerb(text) ?? (lead === null ? null : ownerByVerb(lead[2]!));
+		const owner = ownerByVerb(text) ?? (lead === null ? null : ownerByVerb(lead.body));
 		return owner === null ? null : { owner, body: text };
 	};
 	/** `Name:` alone. Null when the text is not a line of that form. */
-	const groupLine = (text: string): { readonly owner: string | null } | null => {
+	const groupLine = (text: string): { readonly owner: string | null; readonly stem: string } | null => {
 		if (!text.endsWith(":")) return null;
 		const stem = text.slice(0, -1).trim();
-		return { owner: isOwnerName(stem) ? stem : null };
+		return { owner: isOwnerName(stem) ? stem : null, stem };
 	};
-	for (const [index, raw] of markdown.split(/\r?\n/u).entries()) {
+	const lines = markdown.slice(0, NEXT_STEPS_SUMMARY_CHARS_MAX).split(/\r?\n/u, NEXT_STEPS_SUMMARY_LINES_MAX);
+	for (const [index, raw] of lines.entries()) {
+		if (steps.length >= NEXT_STEPS_MAX) break;
+		// A line this long is not a commitment. It is skipped before any pattern reads it.
+		if (raw.length > NEXT_STEPS_LINE_MAX) continue;
+		if (section !== null) {
+			sectionLines += 1;
+			if (sectionLines > NEXT_STEPS_SECTION_LINES_MAX) open(null);
+		}
 		const current: Section | null = section;
-		const heading = HEADING.exec(raw);
+		const heading = headingOf(raw);
 		if (heading !== null) {
-			const level = heading[1]!.length;
-			if (isNextStepsTitle(heading[2]!)) open({ kind: "heading", level });
-			else if (current !== null && (current.kind !== "heading" || level <= current.level)) section = null;
+			if (isNextStepsTitle(heading.title)) open({ kind: "heading", level: heading.level });
+			else if (current !== null && (current.kind !== "heading" || heading.level <= current.level)) open(null);
 			continue;
 		}
-		const bullet = BULLET.exec(raw);
+		const bullet = bulletOf(raw);
 		if (bullet === null) {
 			if (raw.trim().length === 0) continue;
-			if (BOLD_LINE.test(raw) && isNextStepsTitle(raw)) {
+			const bold = isBoldLine(raw);
+			if (bold && isNextStepsTitle(raw)) {
 				open({ kind: "bold" });
 				continue;
 			}
-			if (current === null || /^\s*(?:<!--|\||>|---|\*\*\*|```)/u.test(raw)) continue;
+			const start = raw.trimStart();
+			if (current === null || ["<!--", "|", ">", "---", "***", "```"].some((mark) => start.startsWith(mark)))
+				continue;
+			// Text between the bullets of a list continues a bullet. It is not an item and it ends nothing.
+			if (current.kind === "bullet" || (start.length < raw.length && !bold)) continue;
 			const text = clean(raw);
-			const group = groupLine(text);
-			// A section that a bold line or a bullet opened ends at other text that is not an owner line.
-			if (current.kind === "bullet" || (current.kind === "bold" && BOLD_LINE.test(raw) && group?.owner == null)) {
-				section = null;
+			// An owner line: "Ada:", "**Ada:**" or a bold "**Ada Obi**" with no colon.
+			const group = groupLine(text) ?? (bold && isOwnerName(text) ? { owner: text, stem: text } : null);
+			// A section that a bold line opened ends at the next bold line that is not an owner line.
+			if (current.kind === "bold" && bold && group?.owner == null) {
+				open(null);
 				continue;
 			}
+			closeLabels(Number.NEGATIVE_INFINITY);
 			itemIndent = null;
-			labels = group === null ? [] : [{ indent: -1, owner: group.owner }];
-			if (group !== null) continue;
+			if (group !== null) {
+				labels = [{ indent: -1, owner: group.owner, text: group.stem, line: index + 1, used: false }];
+				continue;
+			}
 			// Prose without a named owner is not a commitment.
 			const named = inline(text);
 			if (named !== null) push(named.body, named.owner, index + 1);
 			continue;
 		}
-		const indent = indentOf(bullet[1]!);
+		const indent = bullet.indent;
 		if (current === null || (current.kind === "bullet" && indent <= current.indent)) {
-			section = null;
-			if (isNextStepsTitle(bullet[2]!)) open({ kind: "bullet", indent });
+			open(isNextStepsTitle(bullet.content) ? { kind: "bullet", indent } : null);
 			continue;
 		}
-		labels = labels.filter((entry) => entry.indent < indent);
+		closeLabels(indent);
+		for (const entry of labels) entry.used = true;
 		if (itemIndent !== null && indent > itemIndent) continue;
 		itemIndent = null;
-		const text = clean(bullet[2]!);
+		const text = clean(bullet.content);
 		if (text.length === 0) continue;
 		const inherited = [...labels].reverse().find((entry) => entry.owner !== null)?.owner ?? null;
 		const group = groupLine(text);
-		// A group line: its nested bullets are the commitments. Under an owner, a line that ends with a colon
-		// and is not a name is a commitment with detail below it.
-		if (group !== null && (group.owner !== null || inherited === null)) {
-			labels.push({ indent, owner: group.owner });
+		// A group line ("Ada:", "Timeline:"): its nested bullets are the commitments. A line that ends with a
+		// colon and reads as a sentence, or that is below an owner, is a commitment with detail below it.
+		const sentence = text.split(" ").length > 4 || inline(text) !== null;
+		if (
+			group !== null &&
+			(group.owner !== null || (inherited === null && !sentence)) &&
+			labels.length < LABEL_DEPTH_MAX
+		) {
+			labels.push({ indent, owner: group.owner, text: group.stem, line: index + 1, used: false });
 			continue;
 		}
 		const named = inline(text);
 		push(named?.body ?? text, named?.owner ?? inherited, index + 1);
 		itemIndent = indent;
 	}
+	closeLabels(Number.NEGATIVE_INFINITY);
 	return steps;
 };
