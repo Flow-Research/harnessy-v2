@@ -10,7 +10,7 @@
  * - HOST (default: 0.0.0.0)
  * - TASKS_REMINDER_SLOTS, TASKS_NTFY_URL, TASKS_NTFY_TOPIC, TASKS_NTFY_TOKEN_FILE and
  *   TASKS_OWNER_NAMES: the phone push. It is off unless all five are set and valid.
- *   TASKS_PORTAL_URL is optional. See `reminder-service.ts`.
+ *   TASKS_PORTAL_URL and TASKS_NTFY_ALLOW_INTERNAL_HTTP are optional. See `reminder-service.ts`.
  */
 
 import { loadTasksAuthToken, startTasksHttpServer, TASKS_SERVICE_PORT } from "./http.ts";
@@ -48,4 +48,6 @@ if (reminders.enabled) {
 		log: (line) => console.log(line),
 	});
 	console.log("tasks-service reminders: on");
+	if (reminders.settings.internalHttp)
+		console.log("tasks-service reminders: plain http to an internal ntfy host is allowed");
 } else console.log(`tasks-service reminders: off (${reminders.reason})`);

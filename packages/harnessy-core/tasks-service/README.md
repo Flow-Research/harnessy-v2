@@ -92,12 +92,24 @@ file leaves them unset.
 | `TASKS_NTFY_TOKEN_FILE` | The path, in the container, of a file with the ntfy access token      |
 | `TASKS_OWNER_NAMES`     | The names that mean "me" in an owner field, with commas between them  |
 | `TASKS_PORTAL_URL`      | Optional. A portal URL that a phone can open                          |
+| `TASKS_NTFY_ALLOW_INTERNAL_HTTP` | Optional. Only `1` allows plain `http` to an internal ntfy host |
 
 - Put the ntfy token in a file with mode 0600 on the host, and mount it read
   only, as the bearer token of the service is mounted. Do not put the token in
   an environment variable or in this repository.
-- `TASKS_NTFY_URL` must be the `https` address of ntfy. An `http` address on
-  the Docker network is refused, so that the token never travels in clear text.
+- By default `TASKS_NTFY_URL` must be the `https` address of ntfy, so that
+  the token never travels in clear text.
+- To keep ntfy off the public internet, set `TASKS_NTFY_ALLOW_INTERNAL_HTTP=1`.
+  `TASKS_NTFY_URL` can then be plain `http` to a Docker service name with no
+  dot (for example `http://ntfy:80`), or to a private address (10.x, 172.16 to
+  172.31, 192.168.x, or IPv6 `fc..`/`fd..`). The token then travels without
+  encryption inside that network. `http` to a public host stays refused. The
+  service logs `tasks-service reminders: plain http to an internal ntfy host
+  is allowed` at start.
+- A push that ntfy refused (a 4xx answer, or no connection) is tried again one
+  minute later, at most 10 times. Then the slot is recorded as `failed`. A
+  push that may have arrived (a timeout, a 5xx answer) is recorded as
+  `unconfirmed` and is never sent again.
 - Without `TASKS_OWNER_NAMES` the service sends nothing.
 - At start the service logs `tasks-service reminders: on` or
   `tasks-service reminders: off (<reason>)`. A log line has no task text, no

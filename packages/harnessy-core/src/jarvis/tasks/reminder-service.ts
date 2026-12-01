@@ -11,6 +11,8 @@
  * - TASKS_REMINDER_SLOTS: three increasing Lagos times, for example `08:00,13:00,18:30`
  *   (morning, midday, evening).
  * - TASKS_NTFY_URL: the base URL of the ntfy service (`https:`, or `http:` only to this machine).
+ * - TASKS_NTFY_ALLOW_INTERNAL_HTTP (optional): only `1` also allows `http:` to a Docker service name
+ *   (one label, no dot) or to a private address, so that ntfy can stay off the public internet.
  * - TASKS_NTFY_TOPIC: the topic name (1 to 64 letters, digits, `-` or `_`).
  * - TASKS_NTFY_TOKEN_FILE: a file with the ntfy access token. The value is never logged.
  * - TASKS_OWNER_NAMES: comma-separated names that mean "me" in an owner field.
@@ -30,6 +32,7 @@ import {
 	type ReminderSender,
 	type ReminderSlot,
 	readReminderState,
+	reminderEntryIsFinal,
 	reminderKey,
 	reminderTiming,
 	sendDigest,
@@ -50,6 +53,8 @@ export interface ServiceReminderSettings {
 	readonly tokenFile: string;
 	readonly ownerNames: ReadonlyArray<string>;
 	readonly portalUrl?: string;
+	/** True when the topic URL is plain `http` to an internal host, allowed by `TASKS_NTFY_ALLOW_INTERNAL_HTTP=1`. */
+	readonly internalHttp: boolean;
 }
 
 /** `reason` is fixed text with variable names only. It never repeats a value. */
@@ -69,6 +74,49 @@ const slotMinutesOf = (value: string): Readonly<Record<ReminderSlot, number>> | 
 	return morning < midday && midday < evening ? { morning, midday, evening } : undefined;
 };
 
+/** A Docker service name (one label, no dot), a loopback address or a private IPv4 or IPv6 address. */
+const isInternalHost = (hostname: string): boolean => {
+	if (["localhost", "127.0.0.1", "[::1]"].includes(hostname)) return true;
+	if (/^\[f[cd][0-9a-f]{2}:/iu.test(hostname)) return true;
+	const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(hostname);
+	if (v4 !== null) {
+		const [a, b] = [Number(v4[1]), Number(v4[2])];
+		return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+	}
+	return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/iu.test(hostname);
+};
+
+/**
+ * The URL of an ntfy topic for task text, or why it is refused. The base URL
+ * must be `https`, or `http` to this machine, with no user name or password.
+ * With `allowInternalHttp`, `http` to a Docker service name or a private
+ * address is accepted too. `internalHttp` is true for such a URL.
+ */
+export const ntfyTopicTarget = (input: {
+	readonly url: string;
+	readonly topic: string;
+	readonly allowInternalHttp?: boolean;
+}):
+	| { readonly ok: true; readonly topicUrl: string; readonly internalHttp: boolean }
+	| { readonly ok: false; readonly fault: "url" | "topic" } => {
+	const standard = allowedPushUrl(input.url);
+	const parsed = URL.canParse(input.url) ? new URL(input.url) : undefined;
+	const internal =
+		!standard &&
+		input.allowInternalHttp === true &&
+		parsed !== undefined &&
+		parsed.protocol === "http:" &&
+		parsed.username === "" &&
+		parsed.password === "" &&
+		isInternalHost(parsed.hostname);
+	if (parsed === undefined || (!standard && !internal)) return { ok: false, fault: "url" };
+	if (!/^[A-Za-z0-9_-]{1,64}$/u.test(input.topic)) return { ok: false, fault: "topic" };
+	parsed.pathname = `${parsed.pathname.replace(/\/+$/u, "")}/${input.topic}`;
+	parsed.search = "";
+	parsed.hash = "";
+	return { ok: true, topicUrl: parsed.href, internalHttp: internal };
+};
+
 /** Read the reminder settings of the service. The state file is next to the store. */
 export const readServiceReminderSetup = (
 	env: Readonly<Record<string, string | undefined>>,
@@ -83,28 +131,33 @@ export const readServiceReminderSetup = (
 			enabled: false,
 			reason: "TASKS_REMINDER_SLOTS must be three increasing times, for example 08:00,13:00,18:30",
 		};
-	if (!allowedPushUrl(value("TASKS_NTFY_URL")))
+	const target = ntfyTopicTarget({
+		url: value("TASKS_NTFY_URL"),
+		topic: value("TASKS_NTFY_TOPIC"),
+		allowInternalHttp: value("TASKS_NTFY_ALLOW_INTERNAL_HTTP") === "1",
+	});
+	if (!target.ok)
 		return {
 			enabled: false,
-			reason: "TASKS_NTFY_URL must use https, or http only to localhost, with no user name or password",
+			reason:
+				target.fault === "url"
+					? "TASKS_NTFY_URL must use https, or http only to localhost, with no user name or password (http to an internal host needs TASKS_NTFY_ALLOW_INTERNAL_HTTP=1)"
+					: "TASKS_NTFY_TOPIC must be 1 to 64 letters, digits, - or _",
 		};
-	if (!/^[A-Za-z0-9_-]{1,64}$/u.test(value("TASKS_NTFY_TOPIC")))
-		return { enabled: false, reason: "TASKS_NTFY_TOPIC must be 1 to 64 letters, digits, - or _" };
 	const ownerNames = resolveOwnerNames({ explicit: value("TASKS_OWNER_NAMES"), env: {} }).names;
 	if (ownerNames.length === 0)
 		return { enabled: false, reason: "TASKS_OWNER_NAMES is not set: the server cannot guess the owner" };
-	const base = new URL(value("TASKS_NTFY_URL"));
-	base.pathname = `${base.pathname.replace(/\/+$/u, "")}/${value("TASKS_NTFY_TOPIC")}`;
 	return {
 		enabled: true,
 		settings: {
 			tasksFile,
 			stateFile: join(dirname(tasksFile), REMINDERS_STATE_NAME),
 			slotMinutes,
-			topicUrl: base.href,
+			topicUrl: target.topicUrl,
 			tokenFile: value("TASKS_NTFY_TOKEN_FILE"),
 			ownerNames,
 			...(value("TASKS_PORTAL_URL") === "" ? {} : { portalUrl: value("TASKS_PORTAL_URL") }),
+			internalHttp: target.internalHttp,
 		},
 	};
 };
@@ -115,12 +168,20 @@ export const readServiceReminderSetup = (
  * restart. The priority is `default`.
  */
 export const ntfyReminderSender =
-	(deps: { readonly topicUrl: string; readonly tokenFile: string; readonly fetch: Fetch }): ReminderSender =>
+	(deps: {
+		readonly topicUrl: string;
+		readonly tokenFile: string;
+		readonly fetch: Fetch;
+		/** The home directory, which becomes `~` in the text. The server has none to hide. */
+		readonly home?: string;
+	}): ReminderSender =>
 	async (message) => {
 		const token = Result.getOrUndefined(Result.try(() => readFileSync(deps.tokenFile, "utf8").trim()));
-		if (token === undefined || !allowedToken(token)) return { ok: false, code: "ntfy_token_unusable" };
+		// Nothing was sent, so a later run can try again when the file is repaired.
+		if (token === undefined || !allowedToken(token))
+			return { ok: false, code: "ntfy_token_unusable", delivery: "none" };
 		return sendTaskContentNtfy(
-			{ fetch: deps.fetch, url: deps.topicUrl, token, home: "" },
+			{ fetch: deps.fetch, url: deps.topicUrl, token, home: deps.home ?? "" },
 			{ event: REMINDER_EVENT, title: message.title, body: message.body, url: message.url },
 		);
 	};
@@ -144,7 +205,9 @@ export interface ReminderTimer {
 export const startReminderTimer = (deps: ReminderTimerDeps): ReminderTimer => {
 	const { settings } = deps;
 	let running = false;
-	/** The last failure code of each key, so a fault that repeats each minute is logged once. */
+	/** True while runs fail, so that a fault that repeats each minute is logged when it starts and when it ends. */
+	let failing = false;
+	/** The last failure code of each key, so a failure that repeats is logged once. */
 	const failures = new Map<string, string>();
 	const say = (line: string) => Result.try(() => deps.log(`tasks-service reminder ${line}`));
 
@@ -155,9 +218,9 @@ export const startReminderTimer = (deps: ReminderTimerDeps): ReminderTimer => {
 			if (reminderTiming(slot, at, { slotMinutes: settings.slotMinutes, lateAfterMinutes: 0 }) === "not_due")
 				continue;
 			const key = reminderKey(day, slot, "push");
-			// Most runs find the key. They must not read the store for that.
+			// Most runs find the outcome of the key. They must not read the store for that.
 			const state = Result.getOrUndefined(Result.try(() => readReminderState(settings.stateFile)));
-			if (state?.entries[key] !== undefined) continue;
+			if (reminderEntryIsFinal(state?.entries[key])) continue;
 			const focus = buildFocus(new TasksState(settings.tasksFile).read(), at, {
 				ownerNames: settings.ownerNames,
 				ownerNamesSource: "env",
@@ -177,14 +240,22 @@ export const startReminderTimer = (deps: ReminderTimerDeps): ReminderTimer => {
 			});
 			for (const result of sent.channels) {
 				if (result.status === "failed") {
-					if (failures.get(key) !== result.code) say(`${key}: failed (${result.code})`);
+					const note = result.final === true ? ", gave up" : "";
+					const count = result.attempts === undefined ? "" : `, attempt ${result.attempts}`;
+					if (failures.get(key) !== result.code || result.final === true)
+						say(`${key}: failed (${result.code}${count}${note})`);
 					failures.set(key, result.code);
 					continue;
 				}
 				failures.delete(key);
-				if (result.status === "sent")
-					say(`${key}: sent${result.late ? " (late)" : ""}${result.recorded ? "" : ", state not written"}`);
-				else if (result.reason !== "already_sent") say(`${key}: skipped (${result.reason})`);
+				const unwritten = "recorded" in result && !result.recorded ? ", state not written" : "";
+				if (result.status === "sent") say(`${key}: sent${result.late ? " (late)" : ""}${unwritten}`);
+				else if (result.status === "unconfirmed")
+					say(`${key}: unconfirmed (${result.code}), not sent again${unwritten}`);
+				else if (
+					!["already_sent", "already_skipped", "gave_up", "retry_wait", "in_progress"].includes(result.reason)
+				)
+					say(`${key}: skipped (${result.reason})`);
 			}
 		}
 	};
@@ -192,11 +263,15 @@ export const startReminderTimer = (deps: ReminderTimerDeps): ReminderTimer => {
 	const tick = async (): Promise<void> => {
 		if (running) return;
 		running = true;
-		await Promise.resolve()
+		const ok = await Promise.resolve()
 			.then(run)
-			.catch(() => {
-				say("run failed");
-			});
+			.then(
+				() => true,
+				() => false,
+			);
+		// One line when the fault starts and one when it ends, not one each minute.
+		if (ok === failing) say(ok ? "run recovered" : "run failed");
+		failing = !ok;
 		running = false;
 	};
 	const timer = setInterval(() => void tick(), deps.intervalMs ?? REMINDER_TIMER_INTERVAL_MS);

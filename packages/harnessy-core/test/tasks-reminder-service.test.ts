@@ -94,6 +94,7 @@ describe("service reminder settings", () => {
 				tokenFile: join(root, "ntfy.token"),
 				ownerNames: ["Julian Duru", "Julian"],
 				portalUrl: "https://portal.example.com/#/tasks",
+				internalHttp: false,
 			},
 		});
 		expect(enabled(service({ TASKS_NTFY_URL: "https://example.com/ntfy/" }).setup).topicUrl).toBe(
@@ -127,6 +128,10 @@ describe("service reminder settings", () => {
 		for (const url of ["http://ntfy.example.com", "https://user:pw@ntfy.example.com", "ntfy"])
 			expect(reason({ TASKS_NTFY_URL: url })).toMatch(/^TASKS_NTFY_URL must use https/u);
 		expect(reason({ TASKS_NTFY_URL: "http://127.0.0.1:2586" })).toBe("on");
+		// A Docker service name over plain http is refused unless the owner allows it.
+		expect(reason({ TASKS_NTFY_URL: "http://ntfy:80" })).toMatch(/TASKS_NTFY_ALLOW_INTERNAL_HTTP=1/u);
+		for (const flag of ["0", "true", "yes", ""])
+			expect(reason({ TASKS_NTFY_URL: "http://ntfy:80", TASKS_NTFY_ALLOW_INTERNAL_HTTP: flag })).not.toBe("on");
 		for (const topic of ["a/b", "tasks topic", "x".repeat(65), "t?x=1"])
 			expect(reason({ TASKS_NTFY_TOPIC: topic })).toMatch(/^TASKS_NTFY_TOPIC must be/u);
 		// The server cannot guess who the owner is.
@@ -137,6 +142,53 @@ describe("service reminder settings", () => {
 		expect(
 			JSON.stringify(service({ TASKS_NTFY_URL: "https://user:hunter2secret@ntfy.example.com" }).setup),
 		).not.toContain("hunter2secret");
+	});
+});
+
+describe("internal http to ntfy", () => {
+	const setupOf = (url: string, allow = "1") =>
+		service({ TASKS_NTFY_URL: url, TASKS_NTFY_ALLOW_INTERNAL_HTTP: allow }).setup;
+
+	it("is allowed only with TASKS_NTFY_ALLOW_INTERNAL_HTTP=1, to a service name, a loopback or a private address", () => {
+		for (const [url, topicUrl] of [
+			["http://ntfy:80", "http://ntfy/tasks-9f2c"],
+			["http://ntfy-server:2586/", "http://ntfy-server:2586/tasks-9f2c"],
+			["http://10.0.3.7:8080", "http://10.0.3.7:8080/tasks-9f2c"],
+			["http://172.18.0.5", "http://172.18.0.5/tasks-9f2c"],
+			["http://192.168.1.20/ntfy", "http://192.168.1.20/ntfy/tasks-9f2c"],
+			["http://[fd12:3456::1]:80", "http://[fd12:3456::1]/tasks-9f2c"],
+		]) {
+			const setup = setupOf(url!);
+			expect([url, setup.enabled && setup.settings.topicUrl, setup.enabled && setup.settings.internalHttp]).toEqual([
+				url,
+				topicUrl,
+				true,
+			]);
+		}
+		// https and loopback http need no flag, and are not marked as internal http.
+		expect(enabled(setupOf("https://ntfy.example.com")).internalHttp).toBe(false);
+		expect(enabled(setupOf("http://localhost:2586")).internalHttp).toBe(false);
+	});
+
+	it("still refuses a public host, a name with a dot, a public address and credentials", () => {
+		for (const url of [
+			"http://ntfy.example.com",
+			"http://ntfy.internal",
+			"http://8.8.8.8",
+			"http://172.32.0.1",
+			"http://193.168.1.1",
+			"http://user:pw@ntfy:80",
+			"ftp://ntfy",
+			"http://[2001:db8::1]",
+		])
+			expect([url, setupOf(url).enabled]).toEqual([url, false]);
+	});
+
+	it("logs one line at start when the mode is on", () => {
+		const source = readFileSync(new URL("../src/jarvis/tasks/service-main.ts", import.meta.url), "utf8");
+		expect(source).toMatch(
+			/if \(reminders\.settings\.internalHttp\)\s+console\.log\("tasks-service reminders: plain http to an internal ntfy host is allowed"\)/u,
+		);
 	});
 });
 
@@ -216,48 +268,131 @@ describe("service reminder timer", () => {
 		expect(restarted.sent).toEqual([]);
 	});
 
-	it("survives a sender that throws or fails, tries again on the next minute, and logs a repeated fault once", async () => {
+	it("sends exactly one push when the push arrives and the answer is lost, from 07:59 to 13:00", async () => {
 		const { setup } = service();
 		const settings = enabled(setup);
-		let mode: "throw" | "fail" | "ok" = "throw";
-		const sent: ReminderMessage[] = [];
+		const delivered: ReminderMessage[] = [];
+		// ntfy takes the message, and then the answer never comes back.
 		const h = clocked(settings, async (message) => {
-			if (mode === "throw") throw new Error("ntfy exploded: Pay the cloud invoice");
-			if (mode === "fail") return { ok: false, code: "ntfy_http_503" };
-			sent.push(message);
-			return { ok: true };
+			delivered.push(message);
+			return { ok: false, code: "ntfy_timed_out", delivery: "unknown" };
+		});
+		for (let minute = 7 * 60 + 59; minute < 13 * 60; minute += 1)
+			await h.tickAt(`${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`);
+		expect(delivered).toHaveLength(1);
+		expect(readReminderState(settings.stateFile).entries).toEqual({
+			"2026-12-01:morning:push": {
+				sentAt: "2026-12-01T07:00:00.000Z",
+				sent: "unconfirmed",
+				snapshotId: expect.stringMatching(/^[a-f0-9]{64}$/u),
+				lastError: "ntfy_timed_out",
+			},
+		});
+		expect(h.logs).toEqual([
+			"tasks-service reminder 2026-12-01:morning:push: unconfirmed (ntfy_timed_out), not sent again",
+		]);
+		// At 13:00 the midday slot is its own key and has its own single send.
+		await h.tickAt("13:00");
+		await h.tickAt("13:01");
+		expect(delivered).toHaveLength(2);
+	});
+
+	it("survives a sender that throws, and does not send that slot again", async () => {
+		const { setup } = service();
+		const settings = enabled(setup);
+		let calls = 0;
+		const h = clocked(settings, async () => {
+			calls += 1;
+			throw new Error("ntfy exploded: Pay the cloud invoice");
 		});
 		await expect(h.tickAt("08:00")).resolves.toBeUndefined();
 		await h.tickAt("08:01");
-		mode = "fail";
 		await h.tickAt("08:02");
-		await h.tickAt("08:03");
-		expect(sent).toEqual([]);
-		expect(readReminderState(settings.stateFile).entries).toEqual({});
-		mode = "ok";
-		await h.tickAt("08:04");
-		expect(sent).toHaveLength(1);
+		expect(calls).toBe(1);
 		expect(h.logs).toEqual([
-			"tasks-service reminder 2026-12-01:morning:push: failed (sender_failed)",
-			"tasks-service reminder 2026-12-01:morning:push: failed (ntfy_http_503)",
-			"tasks-service reminder 2026-12-01:morning:push: sent",
+			"tasks-service reminder 2026-12-01:morning:push: unconfirmed (sender_failed), not sent again",
 		]);
-		// No log line has task text.
-		expect(h.logs.join("\n")).not.toMatch(/invoice|board|exploded/u);
+		expect(h.logs.join("\n")).not.toMatch(/invoice|exploded/u);
 	});
 
-	it("survives a store that cannot be read and a log that throws", async () => {
+	it("tries a refused push again each minute, logs a repeated failure once, and records a later success", async () => {
+		const { setup } = service();
+		const settings = enabled(setup);
+		let code: string | undefined = "ntfy_http_401";
+		const sent: ReminderMessage[] = [];
+		let calls = 0;
+		const h = clocked(settings, async (message) => {
+			calls += 1;
+			if (code !== undefined) return { ok: false, code, delivery: "none" };
+			sent.push(message);
+			return { ok: true };
+		});
+		await h.tickAt("08:00");
+		await h.tickAt("08:01");
+		code = "ntfy_not_connected";
+		await h.tickAt("08:02");
+		await h.tickAt("08:03");
+		expect(calls).toBe(4);
+		expect(readReminderState(settings.stateFile).entries["2026-12-01:morning:push"]).toMatchObject({
+			attempts: 4,
+			lastError: "ntfy_not_connected",
+		});
+		code = undefined;
+		await h.tickAt("08:04");
+		await h.tickAt("08:05");
+		expect(sent).toHaveLength(1);
+		expect(calls).toBe(5);
+		expect(readReminderState(settings.stateFile).entries["2026-12-01:morning:push"]).toEqual({
+			sentAt: "2026-12-01T07:04:00.000Z",
+			snapshotId: expect.stringMatching(/^[a-f0-9]{64}$/u),
+		});
+		expect(h.logs).toEqual([
+			"tasks-service reminder 2026-12-01:morning:push: failed (ntfy_http_401, attempt 1)",
+			"tasks-service reminder 2026-12-01:morning:push: failed (ntfy_not_connected, attempt 3)",
+			"tasks-service reminder 2026-12-01:morning:push: sent",
+		]);
+	});
+
+	it("stops after 10 refused attempts and records the slot as failed", async () => {
+		const { setup } = service();
+		const settings = enabled(setup);
+		let calls = 0;
+		const h = clocked(settings, async () => {
+			calls += 1;
+			return { ok: false, code: "ntfy_http_403", delivery: "none" };
+		});
+		for (let minute = 0; minute < 40; minute += 1) await h.tickAt(`08:${String(minute).padStart(2, "0")}`);
+		expect(calls).toBe(10);
+		expect(readReminderState(settings.stateFile).entries["2026-12-01:morning:push"]).toMatchObject({
+			skipped: "failed",
+			attempts: 10,
+			lastError: "ntfy_http_403",
+		});
+		expect(h.logs).toEqual([
+			"tasks-service reminder 2026-12-01:morning:push: failed (ntfy_http_403, attempt 1)",
+			"tasks-service reminder 2026-12-01:morning:push: failed (ntfy_http_403, attempt 10, gave up)",
+		]);
+	});
+
+	it("survives a store that cannot be read, and logs the fault when it starts and when it ends", async () => {
 		const { setup, tasksFile } = service();
 		const settings = enabled(setup);
 		const h = clocked(settings);
 		writeFileSync(tasksFile, "{ not a store");
-		await expect(h.tickAt("08:00")).resolves.toBeUndefined();
+		for (const time of ["08:00", "08:01", "08:02", "08:03"]) await expect(h.tickAt(time)).resolves.toBeUndefined();
 		expect(h.sent).toEqual([]);
+		// One line for four failed runs.
 		expect(h.logs).toEqual(["tasks-service reminder run failed"]);
-		// The store is repaired. The next minute sends.
+		// The store is repaired. The next minute sends, and one line says that the fault is over.
 		writeFileSync(tasksFile, JSON.stringify(storeOf(items)));
-		await h.tickAt("08:01");
+		await h.tickAt("08:04");
+		await h.tickAt("08:05");
 		expect(h.sent).toHaveLength(1);
+		expect(h.logs).toEqual([
+			"tasks-service reminder run failed",
+			"tasks-service reminder 2026-12-01:morning:push: sent",
+			"tasks-service reminder run recovered",
+		]);
 
 		const loud = startReminderTimer({
 			settings: enabled(service().setup),
@@ -358,10 +493,10 @@ describe("service ntfy sender", () => {
 		const push = ntfyReminderSender({ topicUrl: settings.topicUrl, tokenFile: settings.tokenFile, fetch });
 		for (const content of ["", "short", "two words in a token\n"]) {
 			writeFileSync(join(root, "ntfy.token"), content);
-			expect(await push(message)).toEqual({ ok: false, code: "ntfy_token_unusable" });
+			expect(await push(message)).toEqual({ ok: false, code: "ntfy_token_unusable", delivery: "none" });
 		}
 		const missing = ntfyReminderSender({ topicUrl: settings.topicUrl, tokenFile: join(root, "none"), fetch });
-		expect(await missing(message)).toEqual({ ok: false, code: "ntfy_token_unusable" });
+		expect(await missing(message)).toEqual({ ok: false, code: "ntfy_token_unusable", delivery: "none" });
 		expect(posted).toEqual([]);
 	});
 });
