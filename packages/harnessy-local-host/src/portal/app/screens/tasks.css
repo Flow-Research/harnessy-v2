@@ -89,6 +89,348 @@
 	white-space: nowrap;
 	border: 0;
 }
+/* The header row: the sync state and, on the Focus tab, the four counts. */
+.task-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--space-3) var(--space-6);
+}
+.task-head .stats {
+	gap: var(--space-4);
+}
+
+/* The title, the header row and the add form are one block: they sit closer than two page sections. */
+.task-screen > .task-head,
+.task-screen > .task-header-actions {
+	margin-top: calc(-1 * var(--space-3));
+}
+.task-header-actions {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: var(--space-2);
+}
+.task-header-actions:empty {
+	display: none;
+}
+
+/* Focus tab */
+.focus,
+.focus-groups {
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-4);
+	min-width: 0;
+}
+.focus-groups {
+	gap: var(--space-6);
+}
+.focus-layout.split > .detail {
+	position: sticky;
+	top: var(--space-4);
+	max-height: calc(100vh - var(--space-6));
+	overflow: auto;
+}
+.focus-group {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: var(--space-2);
+	min-width: 0;
+}
+.focus-group > ul {
+	align-self: stretch;
+}
+.focus-group-title {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: var(--space-2);
+	margin: 0;
+	font: 500 16px/22px var(--font-title);
+}
+.focus-group-toggle {
+	display: inline-flex;
+	align-items: center;
+	gap: var(--space-2);
+	min-height: var(--control-h-sm);
+	padding: 0;
+	border: 0;
+	background: transparent;
+	color: var(--text);
+	font: inherit;
+	cursor: pointer;
+}
+.focus-group-note {
+	font: 400 13px/18px var(--font-ui);
+	color: var(--text-2);
+}
+.focus-empty,
+.focus-calm {
+	margin: 0;
+	color: var(--text-2);
+}
+.focus-rows {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	background: var(--panel);
+	border: 1px solid var(--hairline);
+	border-radius: var(--radius-panel);
+}
+.focus-row {
+	position: relative;
+	display: flex;
+	align-items: flex-start;
+	gap: var(--space-3);
+	min-width: 0;
+	padding: var(--space-2) var(--space-3);
+	border-bottom: 1px solid var(--hairline);
+}
+.focus-rows > .focus-row:last-child {
+	border-bottom: 0;
+}
+.focus-rows > .focus-row:first-child {
+	border-start-start-radius: var(--radius-panel);
+	border-start-end-radius: var(--radius-panel);
+}
+.focus-rows > .focus-row:last-child {
+	border-end-start-radius: var(--radius-panel);
+	border-end-end-radius: var(--radius-panel);
+}
+/* The keyboard cursor: the same ring as a focused control, with a raised fill. */
+.focus-row.focus-cursor {
+	background: var(--raised);
+	outline: 2px solid var(--focus);
+	outline-offset: -2px;
+}
+.stack-card.focus-row {
+	flex-direction: row;
+	border-bottom: 1px solid var(--hairline);
+}
+.focus-check {
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: var(--control-h-sm);
+	height: var(--control-h-sm);
+	padding: 0;
+	border: 0;
+	background: transparent;
+	cursor: pointer;
+}
+.focus-check::before {
+	content: "";
+	width: 18px;
+	height: 18px;
+	border: 1px solid var(--muted);
+	border-radius: 4px;
+}
+.focus-check:hover::before,
+.focus-check:focus-visible::before {
+	border-color: var(--text);
+}
+.focus-body {
+	flex: 1 1 auto;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-1);
+	padding-block: var(--space-1);
+}
+.focus-title-line,
+.focus-meta {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--space-1) var(--space-2);
+	min-width: 0;
+}
+/* A title takes two lines at most. The detail shows all of it. */
+.focus-title {
+	display: -webkit-box;
+	-webkit-box-orient: vertical;
+	-webkit-line-clamp: 2;
+	line-clamp: 2;
+	overflow: hidden;
+	min-width: 0;
+	font-weight: 500;
+}
+.focus-meta {
+	font-size: 13px;
+	line-height: 18px;
+}
+.focus-reason {
+	color: var(--text-2);
+	margin-inline-end: var(--space-1);
+}
+.focus-age {
+	color: var(--muted);
+	font-variant-numeric: tabular-nums;
+}
+.focus-chip {
+	display: inline-flex;
+	align-items: center;
+	padding: 1px var(--space-2);
+	border: 1px solid var(--hairline);
+	border-radius: var(--radius-pill);
+	background: transparent;
+	color: var(--text-2);
+	font: 400 12px/16px var(--font-ui);
+}
+.focus-chip-idle {
+	color: var(--muted);
+}
+.focus-chip-ok {
+	border-color: var(--ok);
+	color: var(--ok-text);
+}
+.focus-chip-danger {
+	border-color: var(--danger);
+	color: var(--danger-text);
+}
+/* A date that a capture set. The word says so; the dashed line only marks it. */
+.focus-chip-unconfirmed {
+	border-style: dashed;
+	border-color: var(--attention);
+	color: var(--attention-text);
+}
+button.focus-chip {
+	cursor: pointer;
+}
+button.focus-chip:hover {
+	border-style: solid;
+}
+a.focus-source {
+	text-decoration: underline;
+}
+.focus-source {
+	white-space: normal;
+}
+.focus-actions {
+	position: relative;
+	flex: none;
+	display: flex;
+	align-items: center;
+	gap: var(--space-1);
+}
+.focus-menu {
+	position: absolute;
+	top: 100%;
+	inset-inline-end: 0;
+	z-index: var(--z-bar);
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-2);
+	min-width: 13rem;
+	padding: var(--space-3);
+	background: var(--raised);
+	border: 1px solid var(--hairline);
+	border-radius: var(--radius-panel);
+}
+.focus-menu .button-block {
+	justify-content: space-between;
+}
+.focus-menu-form {
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-2);
+}
+.focus-notice {
+	position: sticky;
+	top: var(--space-2);
+	z-index: var(--z-bar);
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--space-2) var(--space-3);
+	padding: var(--space-2) var(--space-3);
+	background: var(--raised);
+	border: 1px solid var(--hairline);
+	border-inline-start: 2px solid var(--ok);
+	border-radius: var(--radius-control);
+}
+.focus-foot {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--space-3);
+}
+.focus-help {
+	padding: var(--space-3) var(--space-4);
+	background: var(--panel);
+	border: 1px solid var(--hairline);
+	border-radius: var(--radius-panel);
+}
+.focus-help-row {
+	display: contents;
+}
+.focus-pane {
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-3);
+	min-width: 0;
+}
+.focus-pane:focus {
+	outline: none;
+}
+.focus-pane-head {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: var(--space-3);
+}
+.focus-pane-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--space-2);
+}
+/* In the sheet each action is one full-width button. */
+.sheet .focus-pane-actions {
+	flex-direction: column;
+}
+.sheet .focus-pane-actions .button {
+	width: 100%;
+}
+@media (max-width: 760px) {
+	/* The tabs stay on one line and scroll sideways. */
+	.task-screen .tabs {
+		flex-wrap: nowrap;
+		overflow-x: auto;
+		scrollbar-width: thin;
+	}
+	.task-screen .tab {
+		flex: none;
+		white-space: nowrap;
+	}
+	/* The sync state and the counts stay in view while the groups scroll. */
+	.task-head-pinned {
+		position: sticky;
+		top: 0;
+		z-index: var(--z-bar);
+		padding-block: var(--space-2);
+		background: var(--bg);
+		border-bottom: 1px solid var(--hairline);
+	}
+	.task-head-pinned .stat-value {
+		font-size: 20px;
+		line-height: 24px;
+	}
+	.focus-notice {
+		top: var(--space-2);
+	}
+	.focus-check {
+		width: 44px;
+		height: 44px;
+	}
+	.focus-group-toggle {
+		min-height: 44px;
+	}
+}
 @media (pointer: coarse) {
 	.task-check,
 	.task-check-static,
@@ -100,7 +442,13 @@
 	.task-add .input,
 	.task-actions .button,
 	.task-actions .input,
-	.task-reorder .button {
+	.task-reorder .button,
+	.focus-check,
+	.focus-group-toggle,
+	.focus-actions .button,
+	.focus-menu .button,
+	.focus-menu .input,
+	button.focus-chip {
 		min-height: 44px;
 		min-width: 44px;
 	}

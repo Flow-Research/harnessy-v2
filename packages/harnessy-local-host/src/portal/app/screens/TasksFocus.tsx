@@ -1,0 +1,1027 @@
+/**
+ * The Focus tab of the Tasks page: the stored tasks that need attention, in the
+ * groups and the order that `buildFocus` in Core returns. This file never sorts
+ * or filters a group; it only shows or hides rows that are already ranked.
+ *
+ * Each action goes through the task actions that the page already has
+ * (`complete`, `outcome`, `edit`) and the page reads the list again after a
+ * write, so a row always shows what the store holds. A refused write shows its
+ * error and changes nothing.
+ */
+import { ChevronDown, ChevronRight, MoreHorizontal } from "lucide-react";
+import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
+
+import { DetailPane } from "../components/DetailPane.tsx";
+import { StatusDot } from "../components/primitives.tsx";
+import type { Focus, FocusRow, Task } from "../lib/api-types.ts";
+import { dayLabel, plural, visibleTitle } from "../lib/format.ts";
+import { isTyping, useScreenKeys } from "../lib/keys.tsx";
+import { useWideLayout } from "../lib/media.ts";
+import { routeHref } from "../lib/router.ts";
+import { dayAfter, dueChoices, nextMonday } from "../lib/task-days.ts";
+
+export type FocusGroupId = keyof Focus["groups"];
+type Body = Record<string, unknown>;
+type MenuKind = "snooze" | "date" | "delegate" | "more";
+
+/** The keys of the Focus tab. They are off while a field has the focus. */
+export const FOCUS_KEYS = {
+	down: "j",
+	up: "k",
+	open: "Enter",
+	done: "x",
+	snooze: "s",
+	snoozeTomorrow: "t",
+	snoozeMonday: "m",
+	date: "d",
+	delegate: "a",
+	chased: "c",
+	drop: "#",
+	edit: "e",
+	add: "n",
+	help: "?",
+} as const;
+
+/** How long the Undo control of a done or dropped row stays. */
+export const FOCUS_UNDO_MS = 6_000;
+/** How many rows the "Needs a date or an owner" group shows before "Show all". */
+export const FOCUS_NEEDS_SHOWN = 10;
+/** How long a pin lasts. */
+export const FOCUS_PIN_DAYS = 7;
+
+interface Section {
+	readonly id: FocusGroupId;
+	readonly title: string;
+	readonly note?: string;
+	/** The text of the empty group. A group with no text is hidden when it is empty. */
+	readonly empty?: string;
+	/** Closed until the user opens it. */
+	readonly closed?: boolean;
+}
+
+/** The groups in the order of the page. */
+export const FOCUS_SECTIONS: ReadonlyArray<Section> = [
+	{ id: "overdue", title: "Overdue", empty: "Nothing overdue." },
+	{ id: "dueToday", title: "Due today", empty: "Nothing due today." },
+	{ id: "chase", title: "Chase", note: "Others are late", empty: "Nobody is late." },
+	{ id: "nextUp", title: "Next up", empty: "No open tasks of yours." },
+	{ id: "needsAttention", title: "Needs a date or an owner", empty: "Every item has a date and an owner." },
+	{ id: "new", title: "New since yesterday" },
+	{ id: "waiting", title: "Waiting on others", closed: true },
+	{ id: "later", title: "Later", closed: true },
+];
+
+/** The groups that ask for action now. When all are empty the page shows one calm line in their place. */
+const URGENT: ReadonlyArray<FocusGroupId> = ["overdue", "dueToday", "chase"];
+
+/**
+ * The importance rules of the priority engine. I1 protects a documented operating, funding or
+ * research objective. I2 is a material financial, contractual or asset decision. I3 fulfils or
+ * tracks a named external deliverable. I4 gates an agreed milestone or a named delivery sequence.
+ */
+export const FOCUS_IMPORTANCE: ReadonlyArray<{
+	readonly value: "I1" | "I2" | "I3" | "I4";
+	readonly label: string;
+	readonly hint: string;
+}> = [
+	{
+		value: "I1",
+		label: "Objective (I1)",
+		hint: "Protects a documented operating, funding or research objective.",
+	},
+	{
+		value: "I2",
+		label: "Money or contract (I2)",
+		hint: "A material financial, contractual or asset decision.",
+	},
+	{
+		value: "I3",
+		label: "External deliverable (I3)",
+		hint: "Fulfils or tracks a named external deliverable.",
+	},
+	{ value: "I4", label: "Milestone (I4)", hint: "Gates an agreed milestone or a named delivery sequence." },
+];
+
+/** The owner as a row shows it: "me", the other person's name, or "unknown". */
+export const focusOwnerText = (row: FocusRow): string =>
+	row.ownerClass === "self" ? "me" : row.ownerClass === "unknown" ? "unknown" : (row.counterparty ?? "someone else");
+
+const HELP: ReadonlyArray<readonly [string, string]> = [
+	[`${FOCUS_KEYS.down} / ${FOCUS_KEYS.up} or the arrow keys`, "Move to the next or the previous row"],
+	[FOCUS_KEYS.open, "Open the detail"],
+	[FOCUS_KEYS.done, "Mark done"],
+	[
+		`${FOCUS_KEYS.snooze} then ${FOCUS_KEYS.snoozeTomorrow} or ${FOCUS_KEYS.snoozeMonday}`,
+		"Snooze until tomorrow or Monday",
+	],
+	[FOCUS_KEYS.date, "Set a date"],
+	[FOCUS_KEYS.delegate, "Delegate"],
+	[FOCUS_KEYS.chased, "Chased (rows under Chase)"],
+	[FOCUS_KEYS.drop, "Drop"],
+	[FOCUS_KEYS.edit, "Edit"],
+	[FOCUS_KEYS.add, "Add a task"],
+	[FOCUS_KEYS.help, "Show or hide this list"],
+];
+
+/** What a row can do. Each one sends existing task actions and then the page reads the list again. */
+interface RowHandlers {
+	readonly done: (row: FocusRow) => void;
+	readonly drop: (row: FocusRow) => void;
+	readonly snooze: (row: FocusRow, until: string) => void;
+	readonly setDate: (row: FocusRow, due: string | null) => void;
+	readonly confirmDate: (row: FocusRow) => void;
+	readonly delegate: (row: FocusRow, owner: string) => void;
+	readonly chased: (row: FocusRow) => void;
+	readonly edit: (row: FocusRow, set: Body) => void;
+	readonly openDetail: (row: FocusRow, edit: boolean) => void;
+	readonly menu: (row: FocusRow, kind: MenuKind | null, returnFocus?: boolean) => void;
+}
+
+const chaseText = (row: FocusRow): string | undefined =>
+	row.chaseCount === 0
+		? undefined
+		: `chased ${row.chaseCount === 1 ? "once" : `${row.chaseCount} times`}${row.chasedAt === null ? "" : `, last ${dayLabel(row.chasedAt)}`}`;
+
+/** The due date of a row. A late date says "late"; a captured date says "unconfirmed" and one click confirms it. */
+const DueChip = ({ row, busy, onConfirm }: { row: FocusRow; busy: boolean; onConfirm: (() => void) | undefined }) => {
+	if (row.due === null) return <span className="focus-chip focus-chip-idle">no date</span>;
+	if (!row.dueValid) return <span className="focus-chip focus-chip-danger">date not valid</span>;
+	const day = dayLabel(row.due);
+	if (!row.dateConfirmed)
+		return onConfirm === undefined ? (
+			<span className="focus-chip focus-chip-unconfirmed">{day} unconfirmed</span>
+		) : (
+			<button
+				type="button"
+				className="focus-chip focus-chip-unconfirmed"
+				aria-label={`${day} unconfirmed. Confirm this date for ${visibleTitle(row.title)}`}
+				title="Confirm this date"
+				disabled={busy}
+				onClick={onConfirm}
+			>
+				{day} unconfirmed
+			</button>
+		);
+	return row.daysLate > 0 ? (
+		<span className="focus-chip focus-chip-danger">{day}, late</span>
+	) : (
+		<span className="focus-chip">{day}</span>
+	);
+};
+
+const SourceChip = ({ row }: { row: FocusRow }) =>
+	row.link !== null && /^https?:\/\//iu.test(row.link) ? (
+		<a
+			className="source-chip focus-source"
+			href={row.link}
+			target="_blank"
+			rel="noopener noreferrer"
+			aria-label={`Open the source of ${visibleTitle(row.title)}: ${row.source.displayRef}`}
+		>
+			{row.source.displayRef}
+		</a>
+	) : (
+		<span className="source-chip focus-source">{row.source.displayRef}</span>
+	);
+
+/** The small menu of a row: snooze days, due dates, the delegate field or the other actions. */
+const RowMenu = ({
+	kind,
+	row,
+	day,
+	busy,
+	on,
+}: {
+	kind: MenuKind;
+	row: FocusRow;
+	day: string;
+	busy: boolean;
+	on: RowHandlers;
+}) => {
+	const ref = useRef<HTMLDivElement>(null);
+	const handlers = useRef(on);
+	handlers.current = on;
+	const [owner, setOwner] = useState("");
+	const [date, setDate] = useState("");
+	// The menu takes the focus when it opens, or when its content changes to another kind.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: `kind` is the reason to move the focus again
+	useEffect(() => {
+		ref.current?.querySelector<HTMLElement>("input, button:not([disabled])")?.focus();
+	}, [kind]);
+	useEffect(() => {
+		const outside = (event: PointerEvent) => {
+			if (!(event.target instanceof Element)) return;
+			// The opener closes the menu with its own click.
+			if (ref.current?.contains(event.target) === true || event.target.closest("[data-focus-opener]") !== null)
+				return;
+			handlers.current.menu(row, null);
+		};
+		document.addEventListener("pointerdown", outside);
+		return () => document.removeEventListener("pointerdown", outside);
+	}, [row]);
+	const title = visibleTitle(row.title);
+	const delegate = (event: FormEvent) => {
+		event.preventDefault();
+		if (owner.trim() !== "") on.delegate(row, owner.trim());
+	};
+	return (
+		// biome-ignore lint/a11y/useSemanticElements: a small group of controls beside a row, not a form field set
+		<div
+			ref={ref}
+			className="focus-menu"
+			role="group"
+			aria-label={
+				kind === "snooze"
+					? `Snooze ${title}`
+					: kind === "date"
+						? `Set a date for ${title}`
+						: kind === "delegate"
+							? `Delegate ${title}`
+							: `More actions for ${title}`
+			}
+			onKeyDown={(event) => {
+				if (event.key === "Escape") {
+					event.preventDefault();
+					event.stopPropagation();
+					on.menu(row, null, true);
+				} else if (
+					(event.key === "ArrowDown" || event.key === "ArrowUp") &&
+					!(event.target instanceof HTMLInputElement)
+				) {
+					event.preventDefault();
+					event.stopPropagation();
+					const items = [...ref.current!.querySelectorAll<HTMLElement>("button:not([disabled]), input")];
+					const at = items.indexOf(event.target as HTMLElement);
+					items[(at + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
+				}
+			}}
+		>
+			{kind === "snooze" ? (
+				<>
+					<p className="label">Snooze until</p>
+					<button
+						type="button"
+						className="button button-sm button-block"
+						disabled={busy}
+						onClick={() => on.snooze(row, dayAfter(day, 1))}
+					>
+						Tomorrow <kbd>{FOCUS_KEYS.snoozeTomorrow}</kbd>
+					</button>
+					<button
+						type="button"
+						className="button button-sm button-block"
+						disabled={busy}
+						onClick={() => on.snooze(row, nextMonday(day))}
+					>
+						Monday <kbd>{FOCUS_KEYS.snoozeMonday}</kbd>
+					</button>
+				</>
+			) : kind === "date" ? (
+				<>
+					<p className="label">Due date</p>
+					{dueChoices(day).map((choice) => (
+						<button
+							key={choice.label}
+							type="button"
+							className="button button-sm button-block"
+							disabled={busy || (row.due === choice.day && row.dateConfirmed)}
+							onClick={() => on.setDate(row, choice.day)}
+						>
+							{choice.label}
+						</button>
+					))}
+					<label className="task-field">
+						<span className="label">Another date</span>
+						<input className="input" type="date" value={date} onChange={(event) => setDate(event.target.value)} />
+					</label>
+					<button
+						type="button"
+						className="button button-sm button-block"
+						disabled={busy || !/^\d{4}-\d{2}-\d{2}$/u.test(date)}
+						onClick={() => on.setDate(row, date)}
+					>
+						Set date
+					</button>
+					<button
+						type="button"
+						className="button button-sm button-block"
+						disabled={busy || row.due === null}
+						onClick={() => on.setDate(row, null)}
+					>
+						Clear
+					</button>
+				</>
+			) : kind === "delegate" ? (
+				<form className="focus-menu-form" onSubmit={delegate}>
+					<label className="task-field">
+						<span className="label">Delegate to</span>
+						<input
+							className="input"
+							value={owner}
+							onChange={(event) => setOwner(event.target.value)}
+							maxLength={64}
+						/>
+					</label>
+					<button type="submit" className="button button-sm button-block" disabled={busy || owner.trim() === ""}>
+						Delegate
+					</button>
+				</form>
+			) : (
+				<>
+					<button type="button" className="button button-sm button-block" onClick={() => on.menu(row, "delegate")}>
+						Delegate…
+					</button>
+					<button
+						type="button"
+						className="button button-sm button-block"
+						disabled={busy}
+						onClick={() => on.drop(row)}
+					>
+						Drop
+					</button>
+					<button type="button" className="button button-sm button-block" onClick={() => on.openDetail(row, true)}>
+						Edit
+					</button>
+				</>
+			)}
+		</div>
+	);
+};
+
+const FocusItem = ({
+	row,
+	group,
+	day,
+	phone,
+	writable,
+	busy,
+	cursor,
+	menu,
+	on,
+}: {
+	row: FocusRow;
+	group: FocusGroupId;
+	day: string;
+	phone: boolean;
+	writable: boolean;
+	busy: boolean;
+	cursor: boolean;
+	menu: MenuKind | null;
+	on: RowHandlers;
+}) => {
+	const title = visibleTitle(row.title);
+	const chase = chaseText(row);
+	const opener = (kind: MenuKind) => ({
+		"aria-haspopup": true as const,
+		"aria-expanded": menu === kind,
+		"data-focus-opener": `${kind}:${row.id}`,
+		onClick: () => on.menu(row, menu === kind ? null : kind),
+	});
+	return (
+		<li
+			className={`${phone ? "stack-card focus-row" : "focus-row"}${cursor ? " focus-cursor" : ""}`}
+			data-focus-row={row.id}
+			data-focus-current={cursor ? "true" : undefined}
+		>
+			{writable ? (
+				<button
+					type="button"
+					className="focus-check"
+					aria-label={`Mark ${title} done`}
+					disabled={busy}
+					onClick={() => on.done(row)}
+				/>
+			) : null}
+			<div className="focus-body">
+				<div className="focus-title-line">
+					<button type="button" className="link-button focus-title" onClick={() => on.openDetail(row, false)}>
+						{title}
+					</button>
+					{row.isNew ? <span className="focus-chip focus-chip-ok">new</span> : null}
+					{row.pinned ? <span className="focus-chip">pinned</span> : null}
+				</div>
+				<div className="focus-meta">
+					<span className="focus-reason">{row.reason}</span>
+					<span className="focus-chip" title="Owner">
+						{focusOwnerText(row)}
+					</span>
+					<DueChip row={row} busy={busy} onConfirm={writable ? () => on.confirmDate(row) : undefined} />
+					<span className="focus-age" title={`Created ${plural(row.ageDays, "day")} ago`}>
+						{row.ageDays}d
+					</span>
+					{chase === undefined ? null : <span className="focus-chip">{chase}</span>}
+					<SourceChip row={row} />
+				</div>
+			</div>
+			{writable && !phone ? (
+				<div className="focus-actions">
+					<button
+						type="button"
+						className="button button-sm button-quiet"
+						aria-label={`Snooze ${title}`}
+						{...opener("snooze")}
+					>
+						Snooze
+					</button>
+					<button
+						type="button"
+						className="button button-sm button-quiet"
+						aria-label={`Set a date for ${title}`}
+						{...opener("date")}
+					>
+						Date
+					</button>
+					{group === "chase" ? (
+						<button
+							type="button"
+							className="button button-sm button-quiet"
+							aria-label={`Mark ${title} chased`}
+							disabled={busy}
+							onClick={() => on.chased(row)}
+						>
+							Chased
+						</button>
+					) : null}
+					<button
+						type="button"
+						className="icon-button"
+						aria-label={`More actions for ${title}`}
+						{...opener("more")}
+					>
+						<MoreHorizontal size={16} strokeWidth={1.5} aria-hidden="true" />
+					</button>
+					{menu === null ? null : <RowMenu kind={menu} row={row} day={day} busy={busy} on={on} />}
+				</div>
+			) : null}
+		</li>
+	);
+};
+
+/** The detail of one row: every action as a button, the edit form, the pin and the importance. */
+const FocusDetail = ({
+	row,
+	group,
+	task,
+	day,
+	wide,
+	writable,
+	busy,
+	error,
+	on,
+	onClose,
+	editForm,
+}: {
+	row: FocusRow;
+	group: FocusGroupId;
+	task: Task | undefined;
+	day: string;
+	wide: boolean;
+	writable: boolean;
+	busy: boolean;
+	error: string | undefined;
+	on: RowHandlers;
+	onClose: () => void;
+	editForm: (task: Task) => ReactNode;
+}) => {
+	const [owner, setOwner] = useState("");
+	const chase = chaseText(row);
+	const importance = task?.importance ?? null;
+	const head = (
+		<>
+			<div className="focus-pane-head">
+				<h2 className="detail-title">{visibleTitle(row.title)}</h2>
+				{/* The sheet has its own close button. */}
+				{wide ? (
+					<button type="button" className="button button-sm button-quiet" onClick={onClose}>
+						Close
+					</button>
+				) : null}
+			</div>
+			<p className="text-2">{row.reason}</p>
+			<div className="focus-meta">
+				<span className="focus-chip" title="Owner">
+					{focusOwnerText(row)}
+				</span>
+				<DueChip row={row} busy={busy} onConfirm={writable ? () => on.confirmDate(row) : undefined} />
+				<span className="focus-age">{row.ageDays}d</span>
+				{row.isNew ? <span className="focus-chip focus-chip-ok">new</span> : null}
+				{row.pinned ? <span className="focus-chip">pinned</span> : null}
+				{chase === undefined ? null : <span className="focus-chip">{chase}</span>}
+				<SourceChip row={row} />
+			</div>
+		</>
+	);
+	if (!writable) return head;
+	return (
+		<>
+			{head}
+			{error === undefined ? null : (
+				<p className="form-error" role="alert">
+					{error}
+				</p>
+			)}
+			<div className="focus-pane-actions">
+				<button type="button" className="button button-primary" disabled={busy} onClick={() => on.done(row)}>
+					Done
+				</button>
+				<button type="button" className="button" disabled={busy} onClick={() => on.snooze(row, dayAfter(day, 1))}>
+					Snooze until tomorrow
+				</button>
+				<button type="button" className="button" disabled={busy} onClick={() => on.snooze(row, nextMonday(day))}>
+					Snooze until Monday
+				</button>
+				{group === "chase" ? (
+					<button type="button" className="button" disabled={busy} onClick={() => on.chased(row)}>
+						Chased
+					</button>
+				) : null}
+				{row.due !== null && row.dueValid && !row.dateConfirmed ? (
+					<button type="button" className="button" disabled={busy} onClick={() => on.confirmDate(row)}>
+						Confirm the date
+					</button>
+				) : null}
+				<button type="button" className="button button-danger" disabled={busy} onClick={() => on.drop(row)}>
+					Drop
+				</button>
+			</div>
+			{task === undefined ? null : editForm(task)}
+			<form
+				className="task-action-row"
+				onSubmit={(event) => {
+					event.preventDefault();
+					if (owner.trim() !== "") on.delegate(row, owner.trim());
+				}}
+			>
+				<label className="task-field">
+					<span className="label">Delegate to</span>
+					<input
+						className="input"
+						value={owner}
+						onChange={(event) => setOwner(event.target.value)}
+						maxLength={64}
+					/>
+				</label>
+				<button type="submit" className="button button-sm" disabled={busy || owner.trim() === ""}>
+					Delegate
+				</button>
+			</form>
+			<div className="task-action-row">
+				{row.pinned ? (
+					<button
+						type="button"
+						className="button button-sm"
+						disabled={busy}
+						onClick={() => on.edit(row, { manualPriority: null, pinExpiresAt: null })}
+					>
+						Unpin
+					</button>
+				) : (
+					<button
+						type="button"
+						className="button button-sm"
+						disabled={busy}
+						onClick={() =>
+							on.edit(row, {
+								manualPriority: 1,
+								pinExpiresAt: new Date(Date.now() + FOCUS_PIN_DAYS * 86_400_000).toISOString(),
+							})
+						}
+					>
+						Pin to top
+					</button>
+				)}
+				<span className="fine-print">
+					{row.pinned
+						? row.pinExpiresAt === null
+							? "Pinned."
+							: `Pinned until ${dayLabel(row.pinExpiresAt.slice(0, 10))}.`
+						: `A pin lasts ${FOCUS_PIN_DAYS} days.`}
+				</span>
+			</div>
+			<label className="field">
+				Importance
+				<span className="select">
+					<select
+						value={importance ?? ""}
+						disabled={busy}
+						onChange={(event) =>
+							on.edit(row, { importance: event.target.value === "" ? null : event.target.value })
+						}
+					>
+						<option value="">None</option>
+						{FOCUS_IMPORTANCE.map((entry) => (
+							<option key={entry.value} value={entry.value}>
+								{entry.label}
+							</option>
+						))}
+					</select>
+				</span>
+				<span className="field-hint">
+					{FOCUS_IMPORTANCE.find((entry) => entry.value === importance)?.hint ??
+						"No importance rule is recorded for this item."}
+				</span>
+			</label>
+		</>
+	);
+};
+
+interface Notice {
+	readonly text: string;
+	readonly undo?: ReadonlyArray<Body>;
+}
+
+export const FocusView = ({
+	focus,
+	tasks,
+	writable,
+	busy,
+	error,
+	phone,
+	act,
+	onAdd,
+	editForm,
+}: {
+	focus: Focus;
+	/** The merged list, for the store fields that a focus row does not carry. */
+	tasks: ReadonlyArray<Task>;
+	/** False for a page that can only read. */
+	writable: boolean;
+	busy: boolean;
+	error: string | undefined;
+	phone: boolean;
+	/** Send the changes in order. Resolves to true when all were saved. The page reads the list again. */
+	act: (bodies: ReadonlyArray<Body>) => Promise<boolean>;
+	onAdd: () => void;
+	editForm: (task: Task) => ReactNode;
+}) => {
+	const wide = useWideLayout();
+	const [cursor, setCursor] = useState<string | undefined>(undefined);
+	const [menu, setMenu] = useState<{ readonly id: string; readonly kind: MenuKind } | null>(null);
+	const [detail, setDetail] = useState<{ readonly id: string; readonly edit: boolean } | null>(null);
+	const [showAll, setShowAll] = useState(false);
+	const [toggled, setToggled] = useState<Readonly<Partial<Record<FocusGroupId, boolean>>>>({});
+	const [notice, setNotice] = useState<Notice | null>(null);
+	const [help, setHelp] = useState(false);
+	const pane = useRef<HTMLDivElement>(null);
+	const lastIndex = useRef(0);
+
+	const calm = URGENT.every((id) => focus.groups[id].length === 0);
+	const sections = FOCUS_SECTIONS.filter(
+		(section) => !(calm && URGENT.includes(section.id)) && !(section.id === "new" && focus.groups.new.length === 0),
+	).map((section) => {
+		const all = focus.groups[section.id];
+		// Only the two closed groups collapse on a wide page; on a phone every group does.
+		const collapsible = section.closed === true || phone;
+		const open = collapsible ? (toggled[section.id] ?? section.closed !== true) : true;
+		const limited = section.id === "needsAttention" && !showAll && all.length > FOCUS_NEEDS_SHOWN;
+		return { ...section, all, collapsible, open, limited, rows: limited ? all.slice(0, FOCUS_NEEDS_SHOWN) : all };
+	});
+	/** The rows that the cursor can reach: the shown rows of the open groups, in page order. */
+	const reachable = sections.flatMap((section) =>
+		section.open ? section.rows.map((row) => ({ row, group: section.id })) : [],
+	);
+	const placed = FOCUS_SECTIONS.flatMap((section) =>
+		focus.groups[section.id].map((row) => ({ row, group: section.id })),
+	);
+	const found = cursor === undefined ? -1 : reachable.findIndex((entry) => entry.row.id === cursor);
+	if (found >= 0) lastIndex.current = found;
+	// A row that left the page hands the cursor to the row that took its place.
+	const current =
+		cursor === undefined
+			? undefined
+			: reachable[found >= 0 ? found : Math.min(lastIndex.current, reachable.length - 1)];
+	const detailEntry = detail === null ? undefined : placed.find((entry) => entry.row.id === detail.id);
+
+	useEffect(() => {
+		if (notice === null) return undefined;
+		const timer = setTimeout(() => setNotice(null), FOCUS_UNDO_MS);
+		return () => clearTimeout(timer);
+	}, [notice]);
+	// A row that is done, dropped or snoozed is in no group, so its detail closes.
+	useEffect(() => {
+		if (detail !== null && detailEntry === undefined) setDetail(null);
+	}, [detail, detailEntry]);
+	const currentId = current?.row.id;
+	useEffect(() => {
+		if (currentId !== undefined)
+			document.querySelector<HTMLElement>(`[data-focus-row="${currentId}"]`)?.scrollIntoView?.({ block: "nearest" });
+	}, [currentId]);
+	const detailId = detailEntry?.row.id;
+	const detailEdit = detail?.edit === true;
+	useEffect(() => {
+		if (detailId === undefined) return;
+		// Edit starts in the first field. Otherwise the side pane takes the focus; the sheet takes its own.
+		if (detailEdit) pane.current?.querySelector<HTMLElement>("input")?.focus();
+		else if (wide) pane.current?.focus();
+	}, [detailId, detailEdit, wide]);
+
+	const send = async (row: FocusRow, bodies: ReadonlyArray<Body>, after?: Notice): Promise<void> => {
+		setCursor(row.id);
+		setMenu(null);
+		setNotice(null);
+		if ((await act(bodies)) && after !== undefined) setNotice(after);
+	};
+	/**
+	 * Reopen a row that was closed by mistake. The outcome `carried` is the store's way to reopen an
+	 * item: it sets the status `todo`. A row that was `doing` or `waiting` then gets its status back.
+	 */
+	const reopen = (row: FocusRow): ReadonlyArray<Body> => [
+		{ action: "outcome", id: row.id, outcome: "carried" },
+		...(row.status === "todo" ? [] : [{ action: "edit", id: row.id, set: { status: row.status } }]),
+	];
+	const closeDetail = () => {
+		const id = detail?.id;
+		setDetail(null);
+		if (wide && id !== undefined)
+			document.querySelector<HTMLElement>(`[data-focus-row="${id}"] .focus-title`)?.focus();
+	};
+	const on: RowHandlers = {
+		done: (row) =>
+			void send(row, [{ action: "complete", id: row.id }], {
+				text: `Done: ${visibleTitle(row.title)}`,
+				undo: reopen(row),
+			}),
+		drop: (row) =>
+			void send(row, [{ action: "outcome", id: row.id, outcome: "dropped" }], {
+				text: `Dropped: ${visibleTitle(row.title)}`,
+				undo: reopen(row),
+			}),
+		snooze: (row, until) =>
+			void send(row, [{ action: "edit", id: row.id, set: { snoozedUntil: until } }], {
+				text: `Snoozed until ${dayLabel(until)}: ${visibleTitle(row.title)}`,
+				undo: [{ action: "edit", id: row.id, set: { snoozedUntil: null } }],
+			}),
+		setDate: (row, due) =>
+			void send(row, [
+				{ action: "edit", id: row.id, set: due === null ? { due: null } : { due, dueAuthority: "human" } },
+			]),
+		confirmDate: (row) =>
+			void send(row, [{ action: "edit", id: row.id, set: { due: row.due, dueAuthority: "human" } }]),
+		delegate: (row, owner) => void send(row, [{ action: "outcome", id: row.id, outcome: "delegated", owner }]),
+		chased: (row) => {
+			const until = dayAfter(focus.day, 2);
+			void send(row, [{ action: "edit", id: row.id, set: { chased: focus.day, snoozedUntil: until } }], {
+				text: `Chased ${row.chaseCount === 0 ? "once" : `${row.chaseCount + 1} times`}, hidden until ${dayLabel(until)}: ${visibleTitle(row.title)}`,
+			});
+		},
+		edit: (row, set) => void send(row, [{ action: "edit", id: row.id, set }]),
+		openDetail: (row, edit) => {
+			setCursor(row.id);
+			setMenu(null);
+			setDetail({ id: row.id, edit });
+		},
+		menu: (row, kind, returnFocus = false) => {
+			if (kind !== null) setCursor(row.id);
+			const open = menu;
+			setMenu(kind === null ? null : { id: row.id, kind });
+			if (returnFocus && open !== null)
+				document.querySelector<HTMLElement>(`[data-focus-opener="${open.kind}:${open.id}"]`)?.focus();
+		},
+	};
+
+	useScreenKeys((event) => {
+		if (event.metaKey || event.ctrlKey || event.altKey || isTyping(event.target)) return;
+		const target = event.target instanceof Element ? event.target : null;
+		// The snooze menu has the focus while it is open, so its two day keys are read first.
+		if (
+			menu?.kind === "snooze" &&
+			(event.key === FOCUS_KEYS.snoozeTomorrow || event.key === FOCUS_KEYS.snoozeMonday)
+		) {
+			const entry = placed.find((candidate) => candidate.row.id === menu.id);
+			if (entry === undefined) return;
+			event.preventDefault();
+			on.snooze(entry.row, event.key === FOCUS_KEYS.snoozeTomorrow ? dayAfter(focus.day, 1) : nextMonday(focus.day));
+			return;
+		}
+		// A menu, the detail and a dialog keep their own keys.
+		if (menu !== null || target?.closest(".focus-menu, .detail, [role='dialog'], form") != null) return;
+		// Enter and Space on a control press that control.
+		if ((event.key === "Enter" || event.key === " ") && target?.closest("a, button, summary") != null) return;
+		if (event.key === FOCUS_KEYS.help) {
+			event.preventDefault();
+			setHelp((shown) => !shown);
+			return;
+		}
+		if (event.key === FOCUS_KEYS.add) {
+			if (!writable) return;
+			event.preventDefault();
+			onAdd();
+			return;
+		}
+		const step =
+			event.key === FOCUS_KEYS.down || event.key === "ArrowDown"
+				? 1
+				: event.key === FOCUS_KEYS.up || event.key === "ArrowUp"
+					? -1
+					: 0;
+		if (step !== 0) {
+			if (reachable.length === 0) return;
+			event.preventDefault();
+			// The first move shows the cursor on the first row.
+			const at = current === undefined ? 0 : reachable.indexOf(current) + step;
+			setCursor(reachable[Math.max(0, Math.min(reachable.length - 1, at))]!.row.id);
+			return;
+		}
+		// Every other key acts on the row under the cursor, so it needs a cursor that is shown.
+		if (current === undefined) return;
+		const { row, group } = current;
+		const run =
+			event.key === FOCUS_KEYS.open
+				? () => on.openDetail(row, false)
+				: event.key === FOCUS_KEYS.edit && writable
+					? () => on.openDetail(row, true)
+					: !writable || busy
+						? undefined
+						: event.key === FOCUS_KEYS.done
+							? () => on.done(row)
+							: event.key === FOCUS_KEYS.drop
+								? () => on.drop(row)
+								: event.key === FOCUS_KEYS.chased && group === "chase"
+									? () => on.chased(row)
+									: event.key === FOCUS_KEYS.snooze ||
+											event.key === FOCUS_KEYS.date ||
+											event.key === FOCUS_KEYS.delegate
+										? // A phone row has no menus; its actions are in the detail.
+											phone
+											? () => on.openDetail(row, false)
+											: () =>
+													on.menu(
+														row,
+														event.key === FOCUS_KEYS.snooze
+															? "snooze"
+															: event.key === FOCUS_KEYS.date
+																? "date"
+																: "delegate",
+													)
+										: undefined;
+		if (run === undefined) return;
+		event.preventDefault();
+		run();
+	});
+
+	return (
+		<div className="focus">
+			{focus.warnings.includes("owner_names_not_configured") ? (
+				<p className="banner banner-attention">
+					Owner names are not set, so items may be sorted under the wrong person. Add <code>ownerNames</code> to
+					the tasks sync configuration.
+				</p>
+			) : null}
+			{notice === null ? null : (
+				<output className="focus-notice">
+					<span>{notice.text}</span>
+					{notice.undo === undefined ? null : (
+						<button
+							type="button"
+							className="button button-sm"
+							disabled={busy}
+							onClick={() => {
+								const undo = notice.undo!;
+								setNotice(null);
+								void act(undo);
+							}}
+						>
+							Undo
+						</button>
+					)}
+				</output>
+			)}
+			{error !== undefined && detailEntry === undefined ? (
+				<p className="form-error" role="alert">
+					{error}
+				</p>
+			) : null}
+			<div className={detailEntry === undefined ? "focus-layout" : "focus-layout split"}>
+				<div className="focus-groups">
+					{calm ? (
+						<p className="focus-calm">
+							<StatusDot tone="ok" label="Nothing needs you right now." />
+						</p>
+					) : null}
+					{sections.map((section) => (
+						<section key={section.id} className="focus-group" aria-labelledby={`focus-group-${section.id}`}>
+							<h2 className="focus-group-title" id={`focus-group-${section.id}`}>
+								{section.collapsible ? (
+									<button
+										type="button"
+										className="focus-group-toggle"
+										aria-expanded={section.open}
+										onClick={() => setToggled({ ...toggled, [section.id]: !section.open })}
+									>
+										{section.open ? (
+											<ChevronDown size={16} strokeWidth={1.5} aria-hidden="true" />
+										) : (
+											<ChevronRight size={16} strokeWidth={1.5} aria-hidden="true" />
+										)}
+										{section.title}
+										<span className="tab-count">{section.all.length}</span>
+									</button>
+								) : (
+									<>
+										{section.title}
+										<span className="tab-count">{section.all.length}</span>
+									</>
+								)}
+								{section.note === undefined ? null : <span className="focus-group-note">{section.note}</span>}
+							</h2>
+							{!section.open ? null : section.all.length === 0 ? (
+								<p className="focus-empty">{section.empty ?? "Nothing here."}</p>
+							) : (
+								<>
+									<ul className={phone ? "stack-cards" : "focus-rows"} aria-label={section.title}>
+										{section.rows.map((row) => (
+											<FocusItem
+												key={row.id}
+												row={row}
+												group={section.id}
+												day={focus.day}
+												phone={phone}
+												writable={writable}
+												busy={busy}
+												cursor={current?.row.id === row.id}
+												menu={menu?.id === row.id ? menu.kind : null}
+												on={on}
+											/>
+										))}
+									</ul>
+									{section.limited ? (
+										<button type="button" className="button button-sm" onClick={() => setShowAll(true)}>
+											Show all {section.all.length}
+										</button>
+									) : null}
+								</>
+							)}
+						</section>
+					))}
+					{focus.otherSources > 0 ? (
+						<p className="fine-print">
+							<a href={routeHref("tasks", "mine", "other")}>
+								{plural(focus.otherSources, "item")} in other sources
+							</a>
+						</p>
+					) : null}
+					<div className="focus-foot">
+						<button
+							type="button"
+							className="button button-sm button-quiet"
+							aria-expanded={help}
+							onClick={() => setHelp(!help)}
+						>
+							Keyboard shortcuts <kbd>{FOCUS_KEYS.help}</kbd>
+						</button>
+						{focus.counts.snoozed > 0 ? (
+							<span className="fine-print">{plural(focus.counts.snoozed, "snoozed item")} not shown.</span>
+						) : null}
+					</div>
+					{help ? (
+						<section className="focus-help" aria-label="Keyboard shortcuts">
+							<dl className="facts">
+								{HELP.map(([keys, text]) => (
+									<div key={keys} className="focus-help-row">
+										<dt>
+											<kbd>{keys}</kbd>
+										</dt>
+										<dd>{text}</dd>
+									</div>
+								))}
+							</dl>
+						</section>
+					) : null}
+				</div>
+				{detailEntry === undefined ? null : (
+					<DetailPane label="Task detail" open onClose={closeDetail}>
+						{/* biome-ignore lint/a11y/noStaticElementInteractions: Escape closes the side pane; its Close button is the other path */}
+						<div
+							ref={pane}
+							className="focus-pane"
+							tabIndex={-1}
+							onKeyDown={(event) => {
+								// The sheet closes itself on Escape.
+								if (event.key === "Escape" && wide) {
+									event.preventDefault();
+									closeDetail();
+								}
+							}}
+						>
+							<FocusDetail
+								// A new row starts with empty fields.
+								key={detailEntry.row.id}
+								row={detailEntry.row}
+								group={detailEntry.group}
+								task={tasks.find((task) => task.id === detailEntry.row.id)}
+								day={focus.day}
+								wide={wide}
+								writable={writable}
+								busy={busy}
+								error={error}
+								on={on}
+								onClose={closeDetail}
+								editForm={editForm}
+							/>
+						</div>
+					</DetailPane>
+				)}
+			</div>
+		</div>
+	);
+};

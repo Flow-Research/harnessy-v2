@@ -411,7 +411,7 @@ it("shows the tile state when the tasks read fails", async () => {
 		}),
 		taskAction: async (): Promise<ApiResult> => ({ kind: "ok", body: {} }),
 	} as unknown as SessionClient;
-	await render([], client);
+	await render(["mine"], client);
 	await waitFor(() => expect(container.querySelector(".task-toolbar")).not.toBeNull());
 	expect(container.querySelector("table")).toBeNull();
 });
