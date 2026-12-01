@@ -29,12 +29,16 @@ import {
 	followupsForView,
 	ingestBriefFile,
 	lagosCalendarDate,
+	parseTaskEdit,
 	type ResolveEntry,
 	resolveSyncConfig,
+	snoozeDay,
 	syncTasks,
+	type TaskEdit,
 	type TaskOutcome,
 	TaskRefused,
 	TasksState,
+	taskDayAfter,
 	validateCloseoutNote,
 } from "../jarvis/tasks/index.ts";
 import { defaultQueuePath, lastSuccessfulSync, readQueue, type TasksSyncConfig } from "../jarvis/tasks/sync.ts";
@@ -104,7 +108,9 @@ const print = (value: unknown) => Console.log(JSON.stringify(value, null, 2));
 
 const fail = (error: unknown): Effect.Effect<never> => {
 	const code = error instanceof TaskRefused ? error.code : error instanceof Error ? error.message : "failed";
-	return print({ ok: false, error: code }).pipe(
+	// A refusal that explains itself (for example `service_too_old`) also prints its message.
+	const message = error instanceof TaskRefused && error.message !== code ? { message: error.message } : {};
+	return print({ ok: false, error: code, ...message }).pipe(
 		Effect.flatMap(() => Effect.die(error instanceof Error ? error : new Error(code))),
 	);
 };
@@ -335,6 +341,186 @@ export const jarvisTasksOutcomeCommand = Command.make(
 				applied.mode === "queued" ? applied.result : new TasksState(file).read().items.find((row) => row.id === id);
 			return { item, mode: applied.mode, revision: applied.revision };
 		}),
+);
+
+const idOption = Options.String("id").pipe(Options.withDescription("Store UUID of the task or follow-up."));
+
+/** Send one edit to the hosted store first. When the store is not reachable, apply it to the cache and queue it. */
+const editTask = async (file: string, config: TasksSyncConfig | undefined, id: string, set: TaskEdit) => {
+	const applied = await applyMutation({
+		tasksFile: file,
+		config,
+		mutation: { op: "edit", id, set },
+		applyLocal: (state) => state.edit(id, set),
+	});
+	const item =
+		applied.mode === "queued" ? applied.result : new TasksState(file).read().items.find((row) => row.id === id);
+	return { item, mode: applied.mode, revision: applied.revision };
+};
+
+export const jarvisTasksEditCommand = Command.make(
+	"edit",
+	{
+		...shared,
+		id: idOption,
+		title: Options.String("title").pipe(Options.optional, Options.withDescription("New title.")),
+		owner: Options.String("owner").pipe(
+			Options.optional,
+			Options.withDescription('New owner name. An empty value ("") removes the owner.'),
+		),
+		due: Options.String("due").pipe(Options.optional, Options.withDescription("New due date (YYYY-MM-DD).")),
+		clearDue: Options.Boolean("clear-due").pipe(
+			Options.withDefault(false),
+			Options.withDescription("Remove the due date."),
+		),
+		authority: Options.String("authority").pipe(
+			Options.optional,
+			Options.withDescription(
+				"Who set the due date: human (confirmed, the default with --due) or candidate (captured, not confirmed).",
+			),
+		),
+		project: Options.String("project").pipe(
+			Options.optional,
+			Options.withDescription('New project name. An empty value ("") removes it.'),
+		),
+		link: Options.String("link").pipe(
+			Options.optional,
+			Options.withDescription('New http(s) link. An empty value ("") removes it.'),
+		),
+		waitingOn: Options.String("waiting-on").pipe(
+			Options.optional,
+			Options.withDescription('What or whom the item waits on. An empty value ("") removes it.'),
+		),
+		status: Options.String("status").pipe(
+			Options.optional,
+			Options.withDescription("New open status: todo, doing or waiting. Use outcome to close an item."),
+		),
+		importance: Options.String("importance").pipe(
+			Options.optional,
+			Options.withDescription("Importance: I1, I2, I3, I4, or none to remove it."),
+		),
+	},
+	({
+		homeRoot,
+		stateDir,
+		tasksFile,
+		id,
+		title,
+		owner,
+		due,
+		clearDue,
+		authority,
+		project,
+		link,
+		waitingOn,
+		status,
+		importance,
+		endpoint,
+		tokenFile,
+		syncConfig,
+	}) =>
+		runAsync(async () => {
+			if (clearDue && Option.isSome(due)) throw new TaskRefused("invalid_due");
+			const level = Option.getOrUndefined(importance)?.trim();
+			// The store validates each value. Here the flags only become the edit.
+			const set = {
+				...(Option.isSome(title) ? { title: title.value } : {}),
+				...(Option.isSome(owner) ? { owner: owner.value } : {}),
+				...(Option.isSome(due) ? { due: due.value } : clearDue ? { due: null } : {}),
+				...(Option.isSome(authority) ? { dueAuthority: authority.value.trim().toLowerCase() } : {}),
+				...(Option.isSome(project) ? { project: project.value } : {}),
+				...(Option.isSome(link) ? { link: link.value } : {}),
+				...(Option.isSome(waitingOn) ? { waitingOn: waitingOn.value } : {}),
+				...(Option.isSome(status) ? { status: status.value.trim().toLowerCase() } : {}),
+				...(level === undefined ? {} : { importance: level.toLowerCase() === "none" ? null : level.toUpperCase() }),
+			};
+			if (Object.keys(set).length === 0) throw new TaskRefused("nothing_to_edit");
+			return editTask(
+				resolveFile(homeRoot, stateDir, tasksFile),
+				configFrom(endpoint, tokenFile, syncConfig),
+				id,
+				parseTaskEdit(set),
+			);
+		}),
+);
+
+export const jarvisTasksSnoozeCommand = Command.make(
+	"snooze",
+	{
+		...shared,
+		id: idOption,
+		until: Options.String("until").pipe(
+			Options.optional,
+			Options.withDescription(
+				"Day the snooze ends: YYYY-MM-DD, tomorrow, or monday (the next Monday). Days are in Africa/Lagos.",
+			),
+		),
+		clear: Options.Boolean("clear").pipe(Options.withDefault(false), Options.withDescription("Remove the snooze.")),
+	},
+	({ homeRoot, stateDir, tasksFile, id, until, clear, endpoint, tokenFile, syncConfig }) =>
+		runAsync(async () => {
+			if (clear === Option.isSome(until)) throw new TaskRefused("invalid_snooze");
+			const snoozedUntil = Option.isSome(until) ? snoozeDay(until.value, lagosCalendarDate(new Date())) : null;
+			return editTask(resolveFile(homeRoot, stateDir, tasksFile), configFrom(endpoint, tokenFile, syncConfig), id, {
+				snoozedUntil,
+			});
+		}),
+);
+
+export const jarvisTasksChasedCommand = Command.make(
+	"chased",
+	{
+		...shared,
+		id: idOption,
+		snoozeDays: Options.Int("snooze-days").pipe(
+			Options.withDefault(2),
+			Options.withDescription("Snooze the item for this many days after the chase (0 to 365). 0 does not snooze."),
+		),
+	},
+	({ homeRoot, stateDir, tasksFile, id, snoozeDays, endpoint, tokenFile, syncConfig }) =>
+		runAsync(async () => {
+			if (!Number.isInteger(snoozeDays) || snoozeDays < 0 || snoozeDays > 365)
+				throw new TaskRefused("invalid_snooze");
+			const today = lagosCalendarDate(new Date());
+			return editTask(resolveFile(homeRoot, stateDir, tasksFile), configFrom(endpoint, tokenFile, syncConfig), id, {
+				chased: today,
+				...(snoozeDays === 0 ? {} : { snoozedUntil: taskDayAfter(today, snoozeDays) }),
+			});
+		}),
+);
+
+export const jarvisTasksPinCommand = Command.make(
+	"pin",
+	{
+		...shared,
+		id: idOption,
+		priority: Options.Int("priority").pipe(
+			Options.withDescription("Pinned rank; lower numbers come first (0–10000)."),
+		),
+		days: Options.Int("days").pipe(
+			Options.withDefault(7),
+			Options.withDescription("How many days the pin lasts (1 to 365)."),
+		),
+	},
+	({ homeRoot, stateDir, tasksFile, id, priority, days, endpoint, tokenFile, syncConfig }) =>
+		runAsync(async () => {
+			if (!Number.isInteger(days) || days < 1 || days > 365) throw new TaskRefused("invalid_pin");
+			return editTask(resolveFile(homeRoot, stateDir, tasksFile), configFrom(endpoint, tokenFile, syncConfig), id, {
+				manualPriority: priority,
+				pinExpiresAt: new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString(),
+			});
+		}),
+);
+
+export const jarvisTasksUnpinCommand = Command.make(
+	"unpin",
+	{ ...shared, id: idOption },
+	({ homeRoot, stateDir, tasksFile, id, endpoint, tokenFile, syncConfig }) =>
+		runAsync(async () =>
+			editTask(resolveFile(homeRoot, stateDir, tasksFile), configFrom(endpoint, tokenFile, syncConfig), id, {
+				manualPriority: null,
+			}),
+		),
 );
 
 const readCloseoutInput = (
@@ -637,12 +823,17 @@ export const jarvisTasksSyncCommand = Command.make(
 
 export const jarvisTasksCommand = Command.make("tasks").pipe(
 	Command.withDescription(
-		"List, ingest, add and close out local portal tasks (JSON in/out), and sync them with a hosted primary. Never writes source Markdown.",
+		"List, ingest, add, edit, snooze, pin and close out local portal tasks (JSON in/out), and sync them with a hosted primary. Never writes source Markdown.",
 	),
 	Command.withSubcommands([
 		jarvisTasksListCommand,
 		jarvisTasksIngestCommand,
 		jarvisTasksAddCommand,
+		jarvisTasksEditCommand,
+		jarvisTasksSnoozeCommand,
+		jarvisTasksChasedCommand,
+		jarvisTasksPinCommand,
+		jarvisTasksUnpinCommand,
 		jarvisTasksOutcomeCommand,
 		jarvisTasksCloseoutCommand,
 		jarvisFollowupCommand,
