@@ -77,6 +77,7 @@ const SYNCED: TaskSync = {
 	lastSyncedAt: "2026-11-27T07:58:00.000Z",
 	pending: 0,
 	rejected: 0,
+	heldBack: null,
 	lastError: null,
 	revision: 4,
 };
@@ -157,6 +158,21 @@ it("puts the sync state into one dot and a few words", () => {
 		label: "Not syncing (local only)",
 	});
 	expect(syncStatus({ ...SYNCED, lastSyncedAt: null }, NOW)).toEqual({ tone: "idle", label: "Not synced yet" });
+	// Changes that wait for a newer task service are counted apart from changes that a sync sends.
+	const heldBack = { count: 2, missing: ["edit"] };
+	expect(syncStatus({ ...SYNCED, pending: 2, heldBack }, NOW)).toEqual({
+		tone: "attention",
+		label: "2 changes wait for a service update",
+	});
+	expect(syncStatus({ ...SYNCED, pending: 1, heldBack: { ...heldBack, count: 1 } }, NOW).label).toBe(
+		"1 change waits for a service update",
+	);
+	expect(syncStatus({ ...SYNCED, pending: 5, heldBack }, NOW).label).toBe(
+		"2 changes wait for a service update. 3 waiting to sync",
+	);
+	expect(
+		syncStatus({ ...SYNCED, lastError: { code: "missing_token", at: "2026-11-27T07:59:00.000Z" } }, NOW).label,
+	).toBe("Sync failed: token missing");
 	const failed = { code: "unreachable", at: "2026-11-27T07:59:00.000Z" };
 	expect(syncStatus({ ...SYNCED, pending: 2, lastError: failed }, NOW)).toEqual({
 		tone: "danger",
@@ -211,11 +227,16 @@ it("shows the sync chip, runs a sync and then shows the new state", async () => 
 	await render(client);
 	await waitFor(() => expect(chip()).toContain("3 waiting to sync"));
 	expect(chip()).toContain("2 rejected");
+	// The rejected count says how to read the entries, before and after a sync.
+	const hint = () => container.querySelector(".task-sync code")?.textContent;
+	expect(hint()).toBe("harnessy jarvis tasks rejected list");
 	expect(container.querySelector(".task-sync .status-attention")).not.toBeNull();
 	await click(button("Sync now"));
 	await waitFor(() => expect(calls).toEqual([{ action: "sync" }]));
 	await waitFor(() => expect(chip()).toMatch(/Synced \d+ s ago/u));
 	expect(chip()).not.toContain("waiting to sync");
+	expect(chip()).toContain("2 rejected");
+	expect(hint()).toBe("harnessy jarvis tasks rejected list");
 });
 
 it("shows a failed sync beside the chip and keeps the state", async () => {

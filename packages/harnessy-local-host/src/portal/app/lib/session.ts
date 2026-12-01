@@ -318,6 +318,8 @@ export class SessionClient {
 						unreadable: "The task store could not be read. The Markdown sources were not changed.",
 						unwritable: "The task store could not be saved. The Markdown sources were not changed.",
 						invalid_edit: "Change at least one field before saving.",
+						invalid_pin: "A pin needs a priority and an end time in the future.",
+						invalid_chased: "A chase cannot be recorded for a day after today.",
 						invalid_due_authority: "A due date is needed before it can be confirmed.",
 						task_closed: "A done or dropped item accepts a new title or link only.",
 						service_too_old:
@@ -327,7 +329,7 @@ export class SessionClient {
 						sync_unconfigured: "Task sync is not set up on this computer.",
 						sync_conflict: "The hosted tasks changed during the save. Sync, then try again.",
 						sync_failed: "The task service reported an error. Nothing was changed; try again.",
-						missing_token: "The sync token file is empty. Nothing was changed.",
+						missing_token: "The sync token file is missing or empty. Nothing was changed.",
 						invalid_sync_config: "The task sync settings are not valid. Nothing was changed.",
 						invalid_queue: "The file of queued changes cannot be read. Nothing was changed.",
 						invalid_rejected: "The file of refused changes cannot be read. Nothing was changed.",

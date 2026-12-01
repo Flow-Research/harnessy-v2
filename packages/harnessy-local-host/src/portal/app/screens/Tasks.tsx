@@ -73,7 +73,7 @@ const SYNC_REASON: Readonly<Record<string, string>> = {
 	sync_unreachable: "the task service did not answer",
 	service_too_old: "the task service is too old",
 	sync_unauthorized: "the task service refused the token",
-	missing_token: "the sync token file is empty",
+	missing_token: "token missing",
 	invalid_sync_config: "the sync settings are not valid",
 	invalid_queue: "the queue file cannot be read",
 	invalid_rejected: "the rejected file cannot be read",
@@ -85,10 +85,17 @@ const SYNC_REASON: Readonly<Record<string, string>> = {
 /** The sync state as one dot and a few words. */
 export const syncStatus = (sync: TaskSync, now: number): { readonly tone: Tone; readonly label: string } => {
 	if (!sync.configured) return { tone: "idle", label: "Not syncing (local only)" };
-	const waiting = sync.pending > 0 ? `${sync.pending} waiting to sync` : undefined;
+	// Changes that wait for a newer task service are not sent by a sync, so they are counted apart.
+	const held = sync.heldBack?.count ?? 0;
+	const sendable = Math.max(0, sync.pending - held);
+	const waiting = sendable > 0 ? `${sendable} waiting to sync` : undefined;
 	if (sync.lastError !== null) {
 		const reason = SYNC_REASON[sync.lastError.code] ?? "the task service reported an error";
 		return { tone: "danger", label: `Sync failed: ${reason}${waiting === undefined ? "" : `. ${waiting}`}` };
+	}
+	if (held > 0) {
+		const text = held === 1 ? "1 change waits for a service update" : `${held} changes wait for a service update`;
+		return { tone: "attention", label: waiting === undefined ? text : `${text}. ${waiting}` };
 	}
 	if (waiting !== undefined) return { tone: "attention", label: waiting };
 	if (sync.lastSyncedAt === null) return { tone: "idle", label: "Not synced yet" };
@@ -110,7 +117,14 @@ const SyncChip = ({
 	return (
 		<div className="task-sync">
 			<StatusDot tone={status.tone} label={status.label} />
-			{sync.rejected > 0 ? <StatusDot tone="danger" label={`${sync.rejected} rejected`} /> : null}
+			{sync.rejected > 0 ? (
+				<>
+					<StatusDot tone="danger" label={`${sync.rejected} rejected`} />
+					<span className="fine-print">
+						To see them, run <code>harnessy jarvis tasks rejected list</code>
+					</span>
+				</>
+			) : null}
 			{sync.configured && onSync !== undefined ? (
 				<button type="button" className="button button-sm" disabled={busy} onClick={onSync}>
 					Sync now
