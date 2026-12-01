@@ -302,15 +302,24 @@ Jarvis configuration of `--target`.
 Next Steps follow-ups and the newer fields need the service capability
 `meeting-next-steps`. The poll and `capture-note --apply` read
 `GET /v1/health` before capture. If the service does not list the capability,
-they capture the action items as the earlier release did, add the note to
-`meeting-capture-pending.json` (next to `tasks.json`, mode `0600`, paths and
-fingerprints only) and print the number of pending notes. A later poll
-captures the pending notes when the service lists the capability. No change
-waits in the queue for this reason, so other task changes continue to sync.
-`fathom.next_steps: false` turns Next Steps capture off.
+or gives no answer that can be used, they capture the action items as the
+earlier release did and add the note to `meeting-capture-pending.json` (next
+to `tasks.json`, mode `0600`). A later poll captures the pending notes when
+the service lists the capability. No change waits in the queue for this
+reason, so other task changes continue to sync. `fathom.next_steps: false`
+turns Next Steps capture off.
+
+The pending file has two lists. `items` holds the notes that wait, each with
+`path`, `fingerprint`, `firstSeenAt`, `attempts` and `lastFailedDay`. `stuck`
+holds the notes whose file is gone or changed after passes on 3 different
+days or after 7 days; they are kept, and `capture-note --apply` on the note
+removes its entry. The file holds no meeting text. The capture result lists a
+note that could not be added in `failures` (`pending_full`,
+`pending_unwritable`, `fingerprint_not_standard`).
 
 The poll keeps the last capabilities of the service in
-`tasks.json.service-capabilities.json`, for a pass with no connection.
+`tasks.json.service-capabilities.json`. This file is a record only; a pass
+does not use it to decide.
 
 ## Close-out (for the 18:30 routine)
 

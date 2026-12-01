@@ -98,8 +98,15 @@
   `HARNESSY_TASKS_OWNER_NAMES`, plus the recorder of the meeting. With only
   the login name, an owner whose first word is that name is the user, and the
   poll says so one time.
-- New meeting notes have two more optional metadata lines, `- Recording:` and
-  `- Recorded By:`.
+- New meeting notes have two more metadata lines, `- Recording:` (the link, or
+  `none`) and `- Recorded By:` (only when the recorder is the user). The
+  title, the participant names and the fingerprint are written as one line
+  each. An action item with no owner whose text ends with "(owner: …)" gets
+  the mark ` (owner: )`, so the note reads back as the same items.
+- The recorder of a meeting counts as the user only when the recorder's email
+  is the account email or is in the new `fathom.owner_emails`. With no email
+  configured the poll says once that it reads the recorder as the user.
+  `fathom.known_names` lists names that are always read as an owner.
 - Next Steps follow-ups and the item fields `captureKind`, `status`,
   `waitingOn`, `due` and `dueAuthority` need the tasks service capability
   `meeting-next-steps`. Install order stays Mac first, then the service:

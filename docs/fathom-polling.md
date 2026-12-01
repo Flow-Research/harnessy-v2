@@ -158,8 +158,21 @@ The poll does not read these forms:
 - The second line of a commitment that is written on two lines.
 
 The poll refuses an owner text that is a label or a possessive: "Budget",
-"Project Timeline", "Ada's team". The commitments below such a line have no
-owner. A follow-up with no owner has the status `todo` and its `owner` stays
+"Project Timeline", "Open Items", "Ada's team". It also refuses the name of a
+day or a month that is alone ("Friday", "May") and initials that are alone
+("T. B. D."). The name of a day or a month with a second name is an owner
+("Sunday Adeyemi", "May Okafor"). The commitments below a refused line have no
+owner.
+
+If the poll refuses a real name, add it to `fathom.known_names`. The poll
+reads each name in this list as an owner:
+
+```yaml
+fathom:
+  known_names: ["May", "Ops Desk"]
+```
+
+ A follow-up with no owner has the status `todo` and its `owner` stays
 empty, so a page can show it as "owner not known" and not as yours. The poll
 cannot tell all words from names. If an owner is wrong, change it with
 `harnessy jarvis tasks edit --id UUID --owner NAME`.
@@ -192,10 +205,29 @@ fathom:
   owner_names: ["Ada Obi"]
 ```
 
-The poll adds the recorder of the meeting to these names. The recorder is the
-person whose Fathom account recorded the meeting (`recorded_by.name`), and
-that account is yours. The poll writes the name to the note as a
-`- Recorded By:` metadata line.
+The poll can add the recorder of the meeting to these names. The recorder is
+the person whose Fathom account recorded the meeting (`recorded_by`). On a
+team plan, the poll also gets the meetings that a colleague recorded, so the
+poll does a check of the email of the recorder:
+
+- If the email of the recorder is the `email` of the polled account
+  (`fathom.accounts.<label>.email`) or is in `fathom.owner_emails`, the
+  recorder is you. The poll writes the name to the note as a `- Recorded By:`
+  metadata line.
+- If one or more of your emails are configured and the email of the recorder
+  is not one of them, the recorder is a different person. The name is not
+  used and is not written to the note.
+- If no email is configured, the poll cannot do the check. It reads the
+  recorder as you and prints one line in each pass that says so.
+
+```yaml
+fathom:
+  owner_names: ["Ada Obi"]
+  owner_emails: ["ada@example.org"]
+```
+
+On a team plan, set `fathom.owner_names` and one of the two email settings.
+Without them, the poll can read a colleague as you.
 
 With one or more names, an owner is you only in these two cases:
 
@@ -230,7 +262,7 @@ and 01:00 in Africa/Lagos, that is the day before the Lagos day.
 | "today", "by EOD today" | The day of the meeting |
 | "tomorrow", "by tomorrow" | The day after the meeting |
 | "by Friday", "by Fri", "on Friday", "this Friday" | The next Friday after the meeting. A short day name counts only after "by". |
-| The same at a meeting on a Friday | 7 days later. With "EOD", "COB", "end of day" or "today" in the text ("by EOD Friday"), the day of the meeting. |
+| The same at a meeting on a Friday | 7 days later. With "EOD", "COB" or "end of day" before or after the day name ("by EOD Friday", "by Friday EOD"), or with "today" in the text, the day of the meeting. |
 | "next week" | The Monday after the meeting |
 | "next week (Thursday)", "Thursday next week" | The Thursday of the week after the meeting |
 | "by Wed 9 Dec", "on Wednesday, Dec 9" | 9 December, if that day is a Wednesday. If the day of the week does not agree, there is no date. |
@@ -245,10 +277,12 @@ next week". A day that describes a thing gives no date: "the Dec 20
 conference", "on Tuesday meeting notes". If a text has two phrases that give
 different days, there is no date. The poll does not guess.
 
-There is also no date when the text says that the day is not the deadline: a
-negation before the phrase in the same clause ("do not send on Friday", "not
-before Dec 5"), or "after", "until after" or "no earlier than" directly before
-it ("after Dec 5").
+There is also no date in these cases:
+
+- A negation, or the word "after", is before the phrase in the same clause:
+  "do not send on Friday", "not before Dec 5", "after the review on Friday".
+  A clause ends at a comma, a semicolon or a full stop.
+- The word "or" joins the phrase to a second day: "by Friday or Monday".
 
 A date from the text is not confirmed. The follow-up stores it with
 `dueAuthority: "candidate"`. The date does not count as a deadline until you
@@ -265,11 +299,11 @@ thing, the poll keeps only the action item. Two texts say the same thing when:
 
 - they are equal after the poll ignores upper case, punctuation, spaces, an
   owner name at the start and a "to" at the start, or
-- the action item contains the Next Steps text as full words, the Next Steps
-  text has 20 characters or more, and the contained words end where a clause
-  of the action item ends. "Send the list to Bola" is not contained in "Send
-  the list to Bola's lawyer". A negation in the four words before the
-  contained words ("do not send ...") also keeps the two apart.
+- the action item starts with the Next Steps text (after the owner name and a
+  "to" or "will"), the Next Steps text has 20 characters or more, and its
+  words end where a clause of the action item ends. "Send the list to Bola"
+  is not the same as "Send the list to Bola's lawyer", "Do not send the list
+  to Bola" or "Ask Sam whether to send the list to Bola".
 
 A Next Steps text that contains the action item and has more words is kept,
 because the added words can be a second commitment ("... and book the call").
@@ -351,9 +385,9 @@ The command does not trust the file. It refuses a file that:
 - has no `Date:` line, or no `Fingerprint:` line of the form
   `fathom:<digits>:<ISO time>`, in that section (`note_without_fingerprint`).
 
-The link of the follow-ups comes from the `- Recording:` metadata line. A note
-from before that line gets the first summary link that is exactly a Fathom
-share address. The title line is never read for a link. The action items are
+The link of the follow-ups comes from the `- Recording:` metadata line
+(`none` means no link). A note from before that line gets the first summary
+link that is exactly a Fathom share address. The title line is never read for a link. The action items are
 read only from the `## Action Items` section at the end of the note.
 
 ### Turn Next Steps capture off
@@ -383,25 +417,52 @@ An older service does not store these fields. The poll handles the time
 between the two steps:
 
 1. Before capture, the poll reads `GET /v1/health` one time. It does this only
-   when there is a note to capture. If the service gives no answer, the poll
-   uses the last answer, which it keeps in `tasks.json.service-capabilities.json`.
-   If there is no last answer, the poll acts as for an older service.
+   when there is a note to capture. If the service gives no answer that the
+   poll can use (no connection, a proxy page, no JSON), the poll acts as for
+   an older service in this pass. It does not use an earlier answer. The last
+   answer is kept in `tasks.json.service-capabilities.json` only as a record.
 2. If the service does not list the capability, the poll captures as the
    release before this one did: open action items only, each with the status
    `todo` and no newer field. Thus, the queue holds nothing that the service
    cannot take, and all other task changes continue to sync.
 3. The poll adds the note to `meeting-capture-pending.json`, which is next to
-   `tasks.json` and has mode `0600`. The file holds the path and the
-   fingerprint of each note, and no meeting text. The poll prints the number
-   of pending notes.
+   `tasks.json` and has mode `0600`. For each note the file holds the path,
+   the fingerprint, the time of the first pass and the number of failed
+   passes. It holds no meeting text. The poll prints the number of pending
+   notes.
 4. When a later poll finds that the service lists the capability, it first
    captures the pending notes from their files, as `capture-note --apply`
    does, and removes each note from the list after its capture. The action
    items from step 2 keep their rows, because the identities are the same.
    The Next Steps follow-ups are added.
 
-No manual step is necessary. A pending note stays in the list if its file is
-gone or changed; the poll output shows the number that stay.
+No manual step is necessary for a note whose file is in its place.
+
+A pending note cannot be captured if its file is gone or holds a different
+fingerprint. Such a note becomes "stuck" when passes on 3 different days
+failed, or when the note is 7 days in the list. The poll then moves the entry
+to the `stuck` list in the same file and prints its path one time. A stuck
+entry is not deleted, and it does not start a health read. The poll output
+and the `--json` receipt (`stuckNotes`) show the number of stuck entries. The
+`stuck` list keeps the newest 200 entries and counts the others in
+`stuckDropped`. To capture a stuck note, run `capture-note --apply` on its
+file; that removes the entry.
+
+The poll reports each problem with the pending list. It does not drop a note
+silently:
+
+| Code in `followups.failures` | Meaning | What the poll did |
+| --- | --- | --- |
+| `pending_full` | The list has 500 notes. | It stored the action items and did not add the note. No older entry was removed. |
+| `pending_unwritable` | The list file cannot be written. | It stored the action items and did not add the note. |
+| `fingerprint_not_standard` | The fingerprint of the note is not `fathom:<digits>:<ISO time>`, so the note file cannot be read again. | It stored the action items and did not add the note. |
+
+For these notes the Next Steps are not captured by a later poll. The poll
+does not read a note that is written again. Run `capture-note --apply` on the
+note after the service is deployed (not possible for the third code). If the
+list file is damaged, the poll moves it to
+`meeting-capture-pending.json.damaged-<number>`, starts a new list and prints
+the path of the moved file.
 
 If a batch with the newer fields is in the queue and the service does not
 list the capability (for example after a service rollback), the sync does not
