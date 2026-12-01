@@ -83,12 +83,30 @@ const NOT_CONNECTED: ReadonlySet<string> = new Set([
 	"EAI_AGAIN",
 	"EHOSTUNREACH",
 	"ENETUNREACH",
+	// undici gives up before a socket is connected.
+	"UND_ERR_CONNECT_TIMEOUT",
 ]);
 
-const errorCode = (error: unknown): string | undefined => {
+/**
+ * Error codes of a TLS certificate that was refused. The handshake failed, so
+ * no request was written. Other TLS errors can come in the middle of a
+ * request and are not here.
+ */
+const CERTIFICATE_REFUSED =
+	/^(?:CERT_[A-Z_]+|UNABLE_TO_VERIFY[A-Z_]*|UNABLE_TO_GET_ISSUER_CERT[A-Z_]*|ERR_TLS_CERT_ALTNAME_INVALID|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN)$/u;
+
+/**
+ * Why a request certainly did not reach the service, or undefined when it may
+ * have. `ETIMEDOUT` counts only for the `connect` call: a timeout on a
+ * connection that was made can come after the request was written.
+ */
+const neverSent = (error: unknown): "not connected" | "certificate refused" | undefined => {
 	// Node fetch wraps the connection error in a TypeError with a cause.
 	const cause = error instanceof Error && error.cause instanceof Error ? error.cause : error;
-	return cause instanceof Error && "code" in cause && typeof cause.code === "string" ? cause.code : undefined;
+	if (!(cause instanceof Error) || !("code" in cause) || typeof cause.code !== "string") return undefined;
+	if (CERTIFICATE_REFUSED.test(cause.code)) return "certificate refused";
+	if (NOT_CONNECTED.has(cause.code)) return "not connected";
+	return cause.code === "ETIMEDOUT" && "syscall" in cause && cause.syscall === "connect" ? "not connected" : undefined;
 };
 
 /**
@@ -96,8 +114,8 @@ const errorCode = (error: unknown): string | undefined => {
  * one a later attempt can pass: a network error, a timeout, HTTP 429 or a 5xx.
  *
  * `delivery` says what a failure means for the message. `none`: the service
- * certainly did not take it (a 4xx answer, or a connection that was never
- * made). `unknown`: the service may have taken it (a timeout, a network error
+ * certainly did not take it (a 4xx answer, a connection that was never made,
+ * a connect timeout, or a TLS certificate that was refused). `unknown`: the service may have taken it (a timeout, a network error
  * after the request was sent, a 5xx, a redirect or another answer).
  */
 export const postOnce = (
@@ -106,7 +124,14 @@ export const postOnce = (
 	headers: Readonly<Record<string, string>>,
 	body: string,
 	timeoutMs: number,
-): Promise<SendResult & { readonly retry: boolean; readonly delivery: "none" | "unknown" }> =>
+): Promise<
+	SendResult & {
+		readonly retry: boolean;
+		readonly delivery: "none" | "unknown";
+		/** Set when the request certainly was not written: why. */
+		readonly before?: "not connected" | "certificate refused";
+	}
+> =>
 	Promise.resolve()
 		.then(() =>
 			fetch(url, { method: "POST", headers, body, signal: AbortSignal.timeout(timeoutMs), redirect: "error" }),
@@ -120,12 +145,13 @@ export const postOnce = (
 			}),
 			(error: unknown) => {
 				const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+				const before = timedOut ? undefined : neverSent(error);
 				return {
 					ok: false,
 					detail: timedOut ? "timed out" : "network error",
 					retry: true,
-					delivery:
-						!timedOut && NOT_CONNECTED.has(errorCode(error) ?? "") ? ("none" as const) : ("unknown" as const),
+					delivery: before === undefined ? ("unknown" as const) : ("none" as const),
+					...(before === undefined ? {} : { before }),
 				};
 			},
 		);

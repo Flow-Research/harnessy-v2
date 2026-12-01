@@ -1336,6 +1336,41 @@ describe("task content", () => {
 		// No connection was made, so no request was written.
 		for (const code of ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH"])
 			expect(await outcome(caused(code))).toEqual({ ok: false, code: "ntfy_not_connected", delivery: "none" });
+		// A connect timeout: no socket was connected.
+		expect(await outcome(caused("UND_ERR_CONNECT_TIMEOUT"))).toEqual({
+			ok: false,
+			code: "ntfy_not_connected",
+			delivery: "none",
+		});
+		const connectTimeout = Object.assign(new TypeError("fetch failed"), {
+			cause: Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT", syscall: "connect" }),
+		});
+		expect(await outcome(connectTimeout)).toEqual({ ok: false, code: "ntfy_not_connected", delivery: "none" });
+		// A certificate that is refused: the TLS handshake failed before any request.
+		for (const code of [
+			"CERT_HAS_EXPIRED",
+			"CERT_NOT_YET_VALID",
+			"CERT_UNTRUSTED",
+			"UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+			"UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+			"ERR_TLS_CERT_ALTNAME_INVALID",
+			"DEPTH_ZERO_SELF_SIGNED_CERT",
+			"SELF_SIGNED_CERT_IN_CHAIN",
+		])
+			expect(await outcome(caused(code))).toEqual({
+				ok: false,
+				code: "ntfy_certificate_refused",
+				delivery: "none",
+			});
+		// A timeout on a connection that was made can come after the request was written.
+		for (const syscall of ["read", "write", undefined]) {
+			const error = Object.assign(new TypeError("fetch failed"), {
+				cause: Object.assign(new Error("ETIMEDOUT"), { code: "ETIMEDOUT", ...(syscall ? { syscall } : {}) }),
+			});
+			expect(await outcome(error)).toEqual({ ok: false, code: "ntfy_network_error", delivery: "unknown" });
+		}
+		for (const code of ["ERR_SSL_WRONG_VERSION_NUMBER", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"])
+			expect(await outcome(caused(code))).toEqual({ ok: false, code: "ntfy_network_error", delivery: "unknown" });
 		// The request may have arrived.
 		for (const status of [500, 502, 503, 504, 301, 302, 100])
 			expect(await outcome(status)).toEqual({ ok: false, code: `ntfy_http_${status}`, delivery: "unknown" });

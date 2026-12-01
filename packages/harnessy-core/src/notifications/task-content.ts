@@ -172,9 +172,6 @@ export const sendTaskContentNtfy = async (
 		deps.timeoutMs ?? TASK_CONTENT_TIMEOUT_MS,
 	);
 	if (result.ok) return { ok: true };
-	const code =
-		result.detail === "network error" && result.delivery === "none"
-			? "ntfy_not_connected"
-			: `ntfy_${result.detail.toLowerCase().replaceAll(" ", "_")}`;
+	const code = `ntfy_${(result.before ?? result.detail).toLowerCase().replaceAll(" ", "_")}`;
 	return { ok: false, code, delivery: result.delivery };
 };
