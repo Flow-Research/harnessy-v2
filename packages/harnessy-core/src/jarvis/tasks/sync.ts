@@ -481,13 +481,13 @@ export const applyQueuedLocally = <A>(state: TasksState, action: () => A): A =>
  * queued changes only makes no copy. If the copy cannot be written, the cache
  * is not replaced.
  */
-const copyUnqueuedChanges = (state: TasksState, snapshot: TasksStore): void => {
-	if (!existsSync(state.file)) return;
+const copyUnqueuedChanges = (state: TasksState, snapshot: TasksStore): string | undefined => {
+	if (!existsSync(state.file)) return undefined;
 	const current = state.read();
-	if (current.items.length === 0 || cacheMatchesRecord(state.file)) return;
+	if (current.items.length === 0 || cacheMatchesRecord(state.file)) return undefined;
 	const incoming = parseTasksStore(JSON.parse(JSON.stringify(snapshot)));
 	// An invalid snapshot is refused by the install, so the cache stays.
-	if (incoming === undefined || JSON.stringify(incoming) === JSON.stringify(current)) return;
+	if (incoming === undefined || JSON.stringify(incoming) === JSON.stringify(current)) return undefined;
 	const stamp = utcStamp();
 	const prefix = `${state.file}.pre-sync-`;
 	const copy = (target: string) =>
@@ -496,14 +496,39 @@ const copyUnqueuedChanges = (state: TasksState, snapshot: TasksStore): void => {
 			chmodSync(target, 0o600);
 		});
 	// Two copies in the same millisecond get different names.
-	if (Result.isFailure(copy(`${prefix}${stamp}`)) && Result.isFailure(copy(`${prefix}${stamp}-${randomUUID()}`)))
-		throw new TaskRefused("pre_sync_copy_failed");
+	let target = `${prefix}${stamp}`;
+	if (Result.isFailure(copy(target))) {
+		target = `${prefix}${stamp}-${randomUUID()}`;
+		if (Result.isFailure(copy(target))) throw new TaskRefused("pre_sync_copy_failed");
+	}
 	const name = basename(prefix);
 	const copies = readdirSync(dirname(state.file))
 		.filter((entry) => entry.startsWith(name))
 		.sort()
 		.reverse();
 	for (const old of copies.slice(PRE_SYNC_COPIES_MAX)) Result.try(() => unlinkSync(join(dirname(state.file), old)));
+	return target;
+};
+
+/** A safety copy counts as recent, and is named in list warnings, for this long. */
+export const SAFETY_COPY_WARNING_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** The paths of the safety copies made in the last 7 days, newest first. The time is the UTC time in the name. */
+export const recentSafetyCopies = (tasksFile: string, now: Date = new Date()): string[] => {
+	const prefix = `${basename(tasksFile)}.pre-sync-`;
+	const names = Result.getOrUndefined(Result.try(() => readdirSync(dirname(tasksFile)))) ?? [];
+	return names
+		.filter((name) => {
+			const stamp = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{3})Z/u.exec(name.slice(prefix.length));
+			if (!name.startsWith(prefix) || stamp === null) return false;
+			const made = Date.parse(
+				`${stamp[1]}-${stamp[2]}-${stamp[3]}T${stamp[4]}:${stamp[5]}:${stamp[6]}.${stamp[7]}Z`,
+			);
+			return now.getTime() - made <= SAFETY_COPY_WARNING_MS;
+		})
+		.sort()
+		.reverse()
+		.map((name) => join(dirname(tasksFile), name));
 };
 
 const commitReplay = (
@@ -514,10 +539,16 @@ const commitReplay = (
 	replayed: ReadonlyArray<QueuedMutation>,
 	rejected: ReadonlyArray<RejectedMutation> = [],
 	aliases: IdAliases = new Map(),
-): { readonly quarantined?: string } =>
+	/** A mutation that was sent directly, not from the queue. It removes no queue entry. */
+	direct?: QueuedMutation,
+): { readonly quarantined?: string; readonly safetyCopy?: string } =>
 	state.runExclusive(() => {
-		const succeededKeys = new Set(replayed.map(mutationKey));
-		const doneKeys = new Set([...succeededKeys, ...rejected.map((entry) => mutationKey(entry.mutation))]);
+		const succeededKeys = new Set([...replayed, ...(direct === undefined ? [] : [direct])].map(mutationKey));
+		// Each replayed or rejected mutation removes exactly one queue entry: the first one that is equal to it.
+		// A later, equal entry is a separate action of the user and stays.
+		const done = new Map<string, number>();
+		for (const mutation of [...replayed, ...rejected.map((entry) => entry.mutation)])
+			done.set(mutationKey(mutation), (done.get(mutationKey(mutation)) ?? 0) + 1);
 		const pending = readQueue(queuePath).items;
 		const localRevision = state.read().revision;
 		// A concurrent online edit can commit locally while the older GET response is in flight.
@@ -525,12 +556,17 @@ const commitReplay = (
 		// A mutation that stays in the queue keeps the id mapping of this replay: it is written with the
 		// id of the service, so a later replay (after a stop, or of a held-back mutation) finds its item.
 		const remaining = pending
-			.filter((item) => !doneKeys.has(mutationKey(item)))
+			.filter((item) => {
+				const left = done.get(mutationKey(item)) ?? 0;
+				if (left === 0) return true;
+				done.set(mutationKey(item), left - 1);
+				return false;
+			})
 			.map((item) => withAliases(item, aliases));
 		const rejectedPath = defaultRejectedPath(state.file);
 		let known: ReadonlyArray<RejectedMutation> = [];
 		let quarantined: string | undefined;
-		if ((rejected.length > 0 || replayed.length > 0) && existsSync(rejectedPath)) {
+		if ((rejected.length > 0 || succeededKeys.size > 0) && existsSync(rejectedPath)) {
 			const read = Result.try(() => readRejected(rejectedPath).items);
 			if (Result.isSuccess(read)) known = read.success;
 			else {
@@ -543,7 +579,7 @@ const commitReplay = (
 		const kept = known.filter((entry) => !succeededKeys.has(mutationKey(entry.mutation)));
 		const keptKeys = new Set(kept.map((entry) => mutationKey(entry.mutation)));
 		const fresh = rejected.filter((entry) => !keptKeys.has(mutationKey(entry.mutation)));
-		copyUnqueuedChanges(state, snapshot);
+		const safetyCopy = copyUnqueuedChanges(state, snapshot);
 		state.installSnapshot(snapshot);
 		// A queued change that no longer applies to the new snapshot (for example its item was closed on the
 		// service) is skipped here and stays in the queue: the service decides about it at the next replay.
@@ -556,7 +592,35 @@ const commitReplay = (
 		// Diagnostic metadata must never turn a committed sync into a failed mutation.
 		if (remaining.length === 0)
 			Result.try(() => atomicWrite(`${state.file}.last-sync.json`, new Date().toISOString()));
-		return quarantined === undefined ? {} : { quarantined };
+		return {
+			...(quarantined === undefined ? {} : { quarantined }),
+			...(safetyCopy === undefined ? {} : { safetyCopy }),
+		};
+	});
+
+/**
+ * Move the first queued mutation to the rejected file with code
+ * `moved_by_user`. For a mutation that the service refuses again and again with
+ * a failure that is not permanent, so that it blocks the queue.
+ */
+export const rejectFirstQueued = (
+	tasksFile: string,
+	queuePath: string = defaultQueuePath(tasksFile),
+): { readonly moved: number; readonly remaining: number; readonly entry?: RejectedMutation } =>
+	new TasksState(tasksFile).runExclusive(() => {
+		const [first, ...rest] = readQueue(queuePath).items;
+		if (first === undefined) return { moved: 0, remaining: 0 };
+		const rejectedPath = defaultRejectedPath(tasksFile);
+		const entry: RejectedMutation = {
+			mutation: first,
+			code: "moved_by_user",
+			message: `The queued "${first.op}" change was moved out of the sync queue by the user. It was not saved on the service.`,
+			at: new Date().toISOString(),
+		};
+		// The record is written before the mutation leaves the queue.
+		writeRejected(rejectedPath, [...readRejected(rejectedPath).items, entry]);
+		writeQueue(queuePath, { version: 1, items: rest });
+		return { moved: 1, remaining: rest.length, entry };
 	});
 
 /**
@@ -577,8 +641,8 @@ export const createFetchTransport = (timeoutMs: number = TASKS_REQUEST_TIMEOUT_M
 		const response = await fetch(`${endpoint}${path}`, init);
 		const text = await response.text();
 		const parsed = text.trim() === "" ? {} : Result.getOrUndefined(Result.try((): unknown => JSON.parse(text)));
-		// A proxy error page is not JSON. It must not look like a refusal from the service.
-		const unparsed = !isRecord(parsed);
+		// A proxy error page is not JSON, or is empty. It must not look like a refusal from the service.
+		const unparsed = !isRecord(parsed) || (text.trim() === "" && (response.status < 200 || response.status > 299));
 		const record = isRecord(parsed) ? parsed : { ok: false, error: "invalid_body" };
 		const created = Array.isArray(record.created) || typeof record.created === "number" ? record.created : undefined;
 		return {
@@ -651,8 +715,10 @@ const splitHeldBack = (
 };
 
 // An answer that is not from the task service (a proxy error page) means "not reachable", never a refusal.
-const unreachable = (response: { readonly body: TasksRemoteResult }): void => {
-	if (response.body.unparsed === true) throw new Error("tasks_service_unreachable");
+// The task service always sends an error code with a failure, so a 5xx answer with no code is from a proxy too.
+const unreachable = (response: { readonly status: number; readonly body: TasksRemoteResult }): void => {
+	if (response.body.unparsed === true || (response.status >= 500 && response.body.error === undefined))
+		throw new Error("tasks_service_unreachable");
 };
 
 const getStore = async (
@@ -811,18 +877,28 @@ const withAliases = (mutation: QueuedMutation, aliases: IdAliases): QueuedMutati
 const storedId = (value: unknown): string | undefined =>
 	isRecord(value) && typeof value.id === "string" && TASK_ID.test(value.id) ? value.id : undefined;
 
-/** Record the aliases that the answer to one replayed mutation shows. */
-const learnAliases = (mutation: QueuedMutation, body: TasksRemoteResult, aliases: Map<string, string>): void => {
+/**
+ * Record the aliases that the answer to one replayed mutation shows. A minted
+ * id that the service already held before the replay names that item of the
+ * service, so it never gets an alias to another item.
+ */
+const learnAliases = (
+	mutation: QueuedMutation,
+	body: TasksRemoteResult,
+	aliases: Map<string, string>,
+	heldBefore: ReadonlySet<string>,
+): void => {
 	if (mutation.op === "promote") {
 		const id = storedId(body.item);
-		if (id !== undefined && id !== mutation.candidate.id) aliases.set(mutation.candidate.id, id);
+		if (id !== undefined && id !== mutation.candidate.id && !heldBefore.has(mutation.candidate.id))
+			aliases.set(mutation.candidate.id, id);
 		return;
 	}
 	if (mutation.op !== "ingest" || !Array.isArray(body.items)) return;
 	for (const allocation of mutation.allocations ?? []) {
 		const stored = body.items.find((item) => isRecord(item) && item.fingerprint === allocation.fingerprint);
 		const id = storedId(stored);
-		if (id !== undefined && id !== allocation.id) aliases.set(allocation.id, id);
+		if (id !== undefined && id !== allocation.id && !heldBefore.has(allocation.id)) aliases.set(allocation.id, id);
 	}
 };
 
@@ -837,17 +913,18 @@ const replayQueue = async (
 	config: TasksSyncConfig,
 	token: string,
 	mutations: ReadonlyArray<QueuedMutation>,
-	startRevision: number,
+	start: { readonly revision: number; readonly items: TasksStore["items"] },
 ): Promise<{
 	readonly revision: number;
 	readonly replayed: QueuedMutation[];
 	readonly rejected: RejectedMutation[];
 	readonly aliases: IdAliases;
 }> => {
-	let revision = startRevision;
+	let revision = start.revision;
 	const replayed: QueuedMutation[] = [];
 	const rejected: RejectedMutation[] = [];
 	const aliases = new Map<string, string>();
+	const heldBefore = new Set(start.items.flatMap((item) => storedId(item) ?? []));
 	for (const mutation of mutations) {
 		// `mutation` stays as it is in the queue file; the service gets it with the ids that it knows.
 		const sent = withAliases(mutation, aliases);
@@ -857,7 +934,7 @@ const replayQueue = async (
 		);
 		if ("revision" in outcome) {
 			revision = outcome.revision;
-			learnAliases(sent, outcome.body, aliases);
+			learnAliases(sent, outcome.body, aliases, heldBefore);
 			replayed.push(mutation);
 			continue;
 		}
@@ -891,6 +968,8 @@ export const syncTasks = async (input: {
 	readonly heldBack?: TasksHeldBack;
 	/** Present when a damaged rejected file was moved to this path and a new file was started. */
 	readonly rejectedQuarantined?: string;
+	/** Present when the cache held changes that were never queued: the path of the copy made before the install. */
+	readonly safetyCopy?: string;
 }> => {
 	const transport = input.transport ?? fetchTransport;
 	const token = input.token ?? readSyncToken(input.config.tokenFile);
@@ -900,7 +979,7 @@ export const syncTasks = async (input: {
 	const missing = await missingCapabilities(transport, input.config, token, queue.items);
 	const { sendable, heldBack } = splitHeldBack(queue.items, missing);
 	const remote = await getStore(transport, input.config, token);
-	const replay = await replayQueue(transport, input.config, token, sendable, remote.revision);
+	const replay = await replayQueue(transport, input.config, token, sendable, remote);
 	const revisionBeforePull = state.read().revision;
 	const latest = await getStore(transport, input.config, token);
 	const committed = commitReplay(
@@ -922,6 +1001,7 @@ export const syncTasks = async (input: {
 		rejected: replay.rejected.length,
 		...(heldBack === undefined ? {} : { heldBack }),
 		...(committed.quarantined === undefined ? {} : { rejectedQuarantined: committed.quarantined }),
+		...(committed.safetyCopy === undefined ? {} : { safetyCopy: committed.safetyCopy }),
 	};
 };
 
@@ -942,6 +1022,10 @@ export const applyMutation = async (input: {
 	readonly rejected: number;
 	/** Present when this mutation was queued behind mutations that wait for a newer service. */
 	readonly heldBack?: TasksHeldBack;
+	/** Present when a damaged rejected file was moved to this path and a new file was started. */
+	readonly rejectedQuarantined?: string;
+	/** Present when the cache held changes that were never queued: the path of the copy made before the install. */
+	readonly safetyCopy?: string;
 }> => {
 	const state = new TasksState(input.tasksFile);
 	if (input.config === undefined) {
@@ -967,7 +1051,7 @@ export const applyMutation = async (input: {
 				if (heldBack !== undefined) return { heldBack };
 				const remote = await getStore(transport, input.config!, token);
 				// Replay any queued work first so this mutation lands on a consistent primary.
-				const replay = await replayQueue(transport, input.config!, token, queue.items, remote.revision);
+				const replay = await replayQueue(transport, input.config!, token, queue.items, remote);
 				const applied = await replayOne(
 					transport,
 					input.config!,
@@ -977,16 +1061,22 @@ export const applyMutation = async (input: {
 				);
 				const revisionBeforePull = state.read().revision;
 				const latest = await getStore(transport, input.config!, token);
-				commitReplay(
+				const committed = commitReplay(
 					state,
 					queuePath,
 					{ version: 1, revision: latest.revision, items: latest.items },
 					revisionBeforePull,
-					[...replay.replayed, input.mutation],
+					replay.replayed,
 					replay.rejected,
 					replay.aliases,
+					input.mutation,
 				);
-				return { revision: applied.revision, result: applied.body, rejected: replay.rejected.length };
+				return {
+					revision: applied.revision,
+					result: applied.body,
+					rejected: replay.rejected.length,
+					committed,
+				};
 			},
 			catch: (error) => error,
 		}).pipe(Effect.result),
@@ -997,6 +1087,12 @@ export const applyMutation = async (input: {
 			revision: attempted.success.revision,
 			result: attempted.success.result,
 			rejected: attempted.success.rejected,
+			...(attempted.success.committed.quarantined === undefined
+				? {}
+				: { rejectedQuarantined: attempted.success.committed.quarantined }),
+			...(attempted.success.committed.safetyCopy === undefined
+				? {}
+				: { safetyCopy: attempted.success.committed.safetyCopy }),
 		};
 	if (Result.isFailure(attempted) && attempted.failure instanceof TaskRefused) throw attempted.failure;
 	// Not reachable, or held back: apply to the cache and queue, in one locked step.

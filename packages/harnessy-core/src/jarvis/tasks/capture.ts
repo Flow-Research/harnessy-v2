@@ -148,6 +148,8 @@ export type TasksFlushResult =
 			readonly rejected: number;
 			/** Present when queued changes wait for a newer service. */
 			readonly heldBack?: TasksHeldBack;
+			/** Present when the cache held changes that were never queued: the path of the copy made before the sync replaced it. */
+			readonly safetyCopy?: string;
 	  }
 	| { readonly state: "failed"; readonly code: string; readonly remaining: number };
 
@@ -177,6 +179,7 @@ export const flushTasksQueue = async (
 			remaining: synced.success.remaining,
 			rejected: synced.success.rejected,
 			...(synced.success.heldBack === undefined ? {} : { heldBack: synced.success.heldBack }),
+			...(synced.success.safetyCopy === undefined ? {} : { safetyCopy: synced.success.safetyCopy }),
 		};
 	const code = synced.failure instanceof TaskRefused ? synced.failure.code : "sync_unreachable";
 	return { state: "failed", code, remaining: readQueue(queuePath).items.length };
