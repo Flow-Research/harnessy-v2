@@ -2,12 +2,15 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NodeServices } from "@effect/platform-node";
+import { Layer } from "effect";
 import { Command } from "effect/cli";
 import * as Effect from "effect/Effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { jarvisTasksCommand } from "../src/cli/jarvis-tasks.ts";
+import { JarvisConfigReader } from "../src/jarvis/config.ts";
 import { importRecentFathomNotes, parseFathomNote } from "../src/jarvis/fathom/import-notes.ts";
+import { JarvisPathResolver, JarvisRuntimeRoots } from "../src/jarvis/paths.ts";
 import {
 	captureMeetingFollowups,
 	defaultQueuePath,
@@ -536,6 +539,9 @@ describe("harnessy jarvis tasks capture-note", () => {
 		vi.stubEnv("HARNESSY_TASKS_ENDPOINT", "");
 		vi.stubEnv("HARNESSY_TASKS_TOKEN_FILE", "");
 		vi.stubEnv("HARNESSY_TASKS_FILE", "");
+		vi.stubEnv("HARNESSY_TASKS_OWNER_NAMES", "");
+		vi.stubEnv("FLOW_USER", "");
+		vi.stubEnv("USER", "tunde");
 	});
 	afterEach(() => {
 		vi.unstubAllEnvs();
@@ -543,7 +549,7 @@ describe("harnessy jarvis tasks capture-note", () => {
 	});
 
 	// Invented people and commitments. The note is written by the real import, as the poll writes it.
-	const importNote = (root: string) => {
+	const importNote = (root: string, recorder?: string) => {
 		const inboxRoot = join(root, "inbox");
 		mkdirSync(join(inboxRoot, "research", "pending"), { recursive: true });
 		const link = (text: string) => `[${text}](https://fathom.video/share/example-901?tab=summary&timestamp=5.0)`;
@@ -561,6 +567,7 @@ describe("harnessy jarvis tasks capture-note", () => {
 					recording_start_time: "2026-11-30T10:00:00Z",
 					created_at: "2026-11-30T11:02:03Z",
 					share_url: "https://fathom.video/share/example-901",
+					...(recorder === undefined ? {} : { recorded_by: { name: recorder, email: "recorder@example.com" } }),
 					default_summary: {
 						markdown_formatted: [
 							"## Next Steps",
@@ -688,7 +695,7 @@ describe("harnessy jarvis tasks capture-note", () => {
 					"## Metadata",
 					"",
 					"- Date: 2026-11-30",
-					"- Fingerprint: fathom:1:x",
+					"- Fingerprint: fathom:1:2026-11-30T11:02:03Z",
 					"",
 					"## Executive Summary",
 					"",
@@ -707,8 +714,6 @@ describe("harnessy jarvis tasks capture-note", () => {
 				"- [ ] Confirm budget (owner: finance) (owner: Ada Obi)",
 				"- [ ] Check the list (two pages) (owner: Sam)",
 				"- [ ] Check the list (two pages)",
-				"- Not an item",
-				`- [ ] ${"x".repeat(2000)}`,
 			]),
 		).toEqual([
 			["Call the agency", null, false, 14],
@@ -717,6 +722,216 @@ describe("harnessy jarvis tasks capture-note", () => {
 			["Check the list (two pages)", "Sam", false, 17],
 			["Check the list (two pages)", null, false, 18],
 		]);
+		// A line that the import does not write means that the section is not the note's own list.
+		expect(read(["- [ ] Call the agency", "- Not an item"])).toEqual([]);
+		expect(read(["- [ ] Call the agency", `- [ ] ${"x".repeat(2000)}`])).toEqual([
+			["Call the agency", null, false, 14],
+		]);
 		expect(parseFathomNote("# Rota\n\n- Date: 2026-11-30\n")).toBeNull();
+	});
+
+	it("does not trust a hand-made note file", () => {
+		const made = (
+			change: {
+				readonly title?: string;
+				readonly metadata?: ReadonlyArray<string>;
+				readonly body?: ReadonlyArray<string>;
+			} = {},
+		) =>
+			[
+				change.title ?? "# Rota",
+				"",
+				"## Metadata",
+				"",
+				...(change.metadata ?? ["- Date: 2026-11-30", "- Fingerprint: fathom:1:2026-11-30T11:02:03Z"]),
+				"",
+				"## Executive Summary",
+				"",
+				...(change.body ?? ["### Next Steps", "", "- Kemi: Print the rota."]),
+				"",
+			].join("\n");
+		expect(parseFathomNote(made())).toMatchObject({ title: "Rota", shareUrl: null, recorder: null, actionItems: [] });
+		// The fingerprint must be `fathom:<digits>:<ISO time>`, and it must be in the Metadata section.
+		for (const fingerprint of [
+			"fathom:abc:2026-11-30T11:02:03Z",
+			"fathom:1:x",
+			"other:1:2026-11-30T11:02:03Z",
+			"fathom:1:",
+		])
+			expect(
+				parseFathomNote(made({ metadata: ["- Date: 2026-11-30", `- Fingerprint: ${fingerprint}`] })),
+				fingerprint,
+			).toBeNull();
+		expect(
+			parseFathomNote(made({ metadata: ["- Date: 30 Nov", "- Fingerprint: fathom:1:2026-11-30T11:02:03Z"] })),
+		).toBeNull();
+		expect(
+			parseFathomNote(
+				"# Rota\n\n- Date: 2026-11-30\n- Fingerprint: fathom:1:2026-11-30T11:02:03Z\n\n## Executive Summary\n\nText.\n",
+			),
+		).toBeNull();
+		expect(
+			parseFathomNote(
+				made({
+					metadata: ["- Date: 2026-11-30"],
+					body: ["- Fingerprint: fathom:1:2026-11-30T11:02:03Z", "- Kemi: Print it."],
+				}),
+			),
+		).toBeNull();
+		// The link: a metadata line, or the first summary link that is exactly a share address. Never the title.
+		const share = "https://fathom.video/share/Token_1-a";
+		expect(parseFathomNote(made({ title: `# [Rota](${share})` }))!.shareUrl).toBeNull();
+		expect(
+			parseFathomNote(made({ title: `# Rota ${share}`, body: [`See ${share} for the call.`] }))!.shareUrl,
+		).toBeNull();
+		expect(
+			parseFathomNote(
+				made({ body: ["[Other](https://example.com/share/x)", `[Purpose.](${share}?tab=summary&timestamp=1.0)`] }),
+			)!.shareUrl,
+		).toBe(share);
+		expect(
+			parseFathomNote(made({ body: ["[Purpose.](https://fathom.video/share/Token/extra)"] }))!.shareUrl,
+		).toBeNull();
+		expect(
+			parseFathomNote(made({ body: ["[Purpose.](https://fathom.video.example.com/share/Token)"] }))!.shareUrl,
+		).toBeNull();
+		const lined = [
+			"- Date: 2026-11-30",
+			"- Fingerprint: fathom:1:2026-11-30T11:02:03Z",
+			"- Recording: https://fathom.video/calls/77",
+			"- Recorded By: Tunde  Bello",
+		];
+		expect(parseFathomNote(made({ metadata: lined }))).toMatchObject({
+			shareUrl: "https://fathom.video/calls/77",
+			recorder: "Tunde Bello",
+		});
+		expect(
+			parseFathomNote(made({ metadata: [...lined.slice(0, 2), "- Recording: https://example.com/calls/77"] }))!
+				.shareUrl,
+		).toBeNull();
+		// An "Action Items" heading inside the summary body is not the note's own section.
+		const inside = parseFathomNote(
+			made({
+				body: [
+					"## Action Items",
+					"",
+					"- [ ] Not a Fathom action item",
+					"",
+					"### Next Steps",
+					"",
+					"- Kemi: Print the rota.",
+				],
+			}),
+		)!;
+		expect(inside.actionItems).toEqual([]);
+		expect(inside.nextSteps.map((step) => [step.owner, step.text])).toEqual([["Kemi", "Print the rota."]]);
+		const own = parseFathomNote(
+			`${made()}## Action Items\n\n- [ ] Call the agency (owner: Sam)\n\n<!-- Imported by Harnessy V2 from research/pending/one.json. -->\n`,
+		)!;
+		expect(own.actionItems.map((item) => [item.text, item.owner])).toEqual([["Call the agency", "Sam"]]);
+		expect(own.nextSteps).toHaveLength(1);
+		// A file of more than 2 MB is refused.
+		expect(parseFathomNote(made({ body: ["x".repeat(2 * 1024 * 1024)] }))).toBeNull();
+	});
+
+	const output = async (
+		args: ReadonlyArray<string>,
+		runner: (args: ReadonlyArray<string>) => Promise<unknown> = run,
+	) => {
+		const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+		await runner(["capture-note", ...args]);
+		const value = JSON.parse(String(log.mock.calls.at(-1)?.[0])) as Record<string, unknown>;
+		log.mockRestore();
+		return value;
+	};
+	const statuses = (value: Record<string, unknown>) =>
+		(value.items as Array<{ title: string; status: string }>).map((item) => [item.title, item.status]);
+
+	it("uses the login name, then the recorder, to know the user's own items", async () => {
+		const root = mkdtempSync(join(tmpdir(), "harnessy-capture-note-names-"));
+		const file = join(root, "tasks.json");
+		// Only the login name `tunde`: the Fathom name "Tunde Bello" is the user, and the output says so once.
+		const plain = importNote(join(root, "a"));
+		expect(readFileSync(plain.path, "utf8")).not.toContain("Recorded By");
+		const byLogin = await output(["--note", plain.path, "--tasks-file", file]);
+		expect(byLogin).toMatchObject({
+			ownerNames: [],
+			ownerNamesSource: "none",
+			notice: "Owner names are not configured; using the login name.",
+		});
+		expect(statuses(byLogin)).toEqual([
+			["Print the rota for the notice board", "waiting"],
+			["Call the agency about cover", "todo"],
+			["Check the December rota; send changes by tomorrow.", "todo"],
+			["Order the new name badges by Friday.", "waiting"],
+		]);
+		// The recorder is written to the note and read back. Then the strict rule applies and nothing is said.
+		const recorded = importNote(join(root, "b"), "Kemi (Ward 4)");
+		const text = readFileSync(recorded.path, "utf8");
+		expect(text).toContain(
+			"- Recording: https://fathom.video/share/example-901\n- Recorded By: Kemi (Ward 4)\n\n## Executive Summary",
+		);
+		const byRecorder = await output(["--note", recorded.path, "--tasks-file", file]);
+		expect(byRecorder).toMatchObject({ note: { recorder: "Kemi (Ward 4)" }, ownerNamesSource: "none" });
+		expect(byRecorder).not.toHaveProperty("notice");
+		expect(statuses(byRecorder)).toEqual([
+			["Print the rota for the notice board", "todo"],
+			["Call the agency about cover", "waiting"],
+			["Check the December rota; send changes by tomorrow.", "waiting"],
+			["Order the new name badges by Friday.", "todo"],
+		]);
+		// The poll and capture-note give the same rows for a note with a recorder, the link too.
+		const pollFile = join(root, "poll.json");
+		captureMeetingFollowups([recorded], { tasksFile: pollFile, ownerNames: [], loginName: "tunde" });
+		await output(["--note", recorded.path, "--tasks-file", file, "--apply"]);
+		const comparable = (items: ReturnType<TasksState["read"]>["items"]) =>
+			items.map(({ createdAt: _created, updatedAt: _updated, ...item }) => item);
+		expect(comparable(new TasksState(file).read().items)).toEqual(comparable(new TasksState(pollFile).read().items));
+		expect(new TasksState(file).read().items[0]).toMatchObject({ link: "https://fathom.video/share/example-901" });
+	});
+
+	it("reads fathom.owner_names and fathom.next_steps from the Jarvis configuration, and refuses a large file", async () => {
+		const root = mkdtempSync(join(tmpdir(), "harnessy-capture-note-config-"));
+		const home = join(root, "home");
+		mkdirSync(join(home, ".jarvis"), { recursive: true });
+		const configured = (yaml: string) => {
+			writeFileSync(join(home, ".jarvis", "config.yaml"), yaml);
+			return (args: ReadonlyArray<string>) =>
+				Effect.runPromise(
+					Command.runWith(jarvisTasksCommand, { version: "test" })(args).pipe(
+						Effect.provide(
+							Layer.mergeAll(JarvisPathResolver.layer, JarvisConfigReader.liveLayer).pipe(
+								Layer.provideMerge(JarvisRuntimeRoots.testLayer(home)),
+								Layer.provideMerge(NodeServices.layer),
+							),
+						),
+					),
+				);
+		};
+		const note = importNote(root);
+		const file = join(root, "tasks.json");
+		const args = ["--note", note.path, "--tasks-file", file, "--target", root];
+		const named = await output(args, configured("fathom:\n  owner_names: ['Kemi (Ward 4)']\n"));
+		expect(named).toMatchObject({ ownerNames: ["Kemi (Ward 4)"], ownerNamesSource: "config", nextSteps: true });
+		expect(statuses(named)[0]).toEqual(["Print the rota for the notice board", "todo"]);
+		// The option comes before the configuration.
+		expect(
+			await output([...args, "--owner-names", "Tunde Bello"], configured("fathom:\n  owner_names: [Kemi]\n")),
+		).toMatchObject({
+			ownerNames: ["Tunde Bello"],
+			ownerNamesSource: "option",
+		});
+		// With Next Steps capture off the command gives the earlier capture: action items only, `todo`.
+		const off = await output([...args, "--apply"], configured("fathom:\n  next_steps: false\n"));
+		expect(off).toMatchObject({ mode: "applied", nextSteps: false, result: { created: 2, deferred: 0 } });
+		expect(new TasksState(file).read().items.map((item) => [item.status, item.captureKind])).toEqual([
+			["todo", null],
+			["todo", null],
+		]);
+		const big = join(root, "big.md");
+		writeFileSync(big, `${readFileSync(note.path, "utf8")}${"x".repeat(2 * 1024 * 1024)}`);
+		const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+		await expect(run(["capture-note", "--note", big, "--tasks-file", file, "--apply"])).rejects.toThrow();
+		expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toMatchObject({ ok: false, error: "note_too_large" });
 	});
 });
