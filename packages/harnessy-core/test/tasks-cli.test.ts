@@ -13,11 +13,15 @@ import {
 	enqueueMutation,
 	lagosCalendarDate,
 	readQueue,
+	readSyncConfigFile,
+	resolveOwnerNames,
+	resolveSyncConfig,
 	snoozeDay,
 	startTasksHttpServer,
 	type TasksHttpServer,
 	TasksState,
 	taskDayAfter,
+	writeSyncConfig,
 } from "../src/jarvis/tasks/index.ts";
 
 const run = (args: ReadonlyArray<string>) =>
@@ -525,5 +529,170 @@ describe("harnessy jarvis tasks edit, snooze, chased, pin and unpin", () => {
 		for (const name of readdirSync(root).filter((entry) => entry.includes(".pre-sync-")))
 			renameSync(join(root, name), join(root, "tasks.json.pre-sync-20261101T000000000Z"));
 		expect((await printed(["list", ...online])).safetyCopyWarning).toBeUndefined();
+	});
+});
+
+describe("harnessy jarvis tasks focus and digest", () => {
+	beforeEach(() => {
+		vi.stubEnv("HARNESSY_TASKS_SYNC_CONFIG", join(tmpdir(), "harnessy-missing-tasks-sync.json"));
+		vi.stubEnv("HARNESSY_TASKS_ENDPOINT", "");
+		vi.stubEnv("HARNESSY_TASKS_TOKEN_FILE", "");
+		vi.stubEnv("HARNESSY_TASKS_FILE", "");
+		vi.stubEnv("HARNESSY_TASKS_OWNER_NAMES", "");
+	});
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	const at = "2026-12-01T09:00:00.000Z";
+	const seeded = async (): Promise<string> => {
+		const file = join(mkdtempSync(join(tmpdir(), "harnessy-tasks-cli-focus-")), "tasks.json");
+		await run(["add", "--tasks-file", file, "--title", "Pay the cloud invoice", "--due", "2026-11-28"]);
+		await run(["add", "--tasks-file", file, "--title", "Send the board note", "--due", "2026-12-01"]);
+		await run(["add", "--tasks-file", file, "--title", "Tidy the notes"]);
+		await run([
+			"followup",
+			"add",
+			"--tasks-file",
+			file,
+			"--title",
+			"Signed SOW",
+			"--owner",
+			"Tjaart",
+			"--due",
+			"2026-11-26",
+		]);
+		return file;
+	};
+	/** Run a command and return the last thing it printed, as text. */
+	const output = async (args: ReadonlyArray<string>): Promise<string> => {
+		const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+		try {
+			await run(args).catch(() => undefined);
+			return String(log.mock.calls.at(-1)?.[0]);
+		} finally {
+			log.mockRestore();
+		}
+	};
+
+	it("prints the digest as plain text, the same on each run, and does not change the store", async () => {
+		const file = await seeded();
+		const before = readFileSync(file, "utf8");
+		const args = ["digest", "--tasks-file", file, "--slot", "now", "--at", at, "--owner-names", "Julian Duru"];
+		const text = await output(args);
+		const lines = text.split("\n");
+		expect(lines.slice(0, 7)).toEqual([
+			"1 overdue · 1 due today · 1 to chase",
+			"Overdue (1)",
+			"• Pay the cloud invoice · Overdue 3 days",
+			"Due today (1)",
+			"• Send the board note · Due today",
+			"To chase (1)",
+			"• Signed SOW · Tjaart is 5 days late",
+		]);
+		expect(lines.at(-1)).toMatch(/^Revision 4 · snapshot [a-f0-9]{8}$/u);
+		expect(await output(args)).toBe(text);
+		expect(readFileSync(file, "utf8")).toBe(before);
+		// The default slot is now and the default format is text.
+		expect(await output(["digest", "--tasks-file", file, "--at", at, "--owner-names", "Julian Duru"])).toBe(text);
+	});
+
+	it("prints the digest as JSON with the focus result, and reports the midday slot empty", async () => {
+		const file = await seeded();
+		const base = ["--tasks-file", file, "--at", at, "--owner-names", "Julian Duru", "--format", "json"];
+		const evening = JSON.parse(await output(["digest", ...base, "--slot", "evening"])) as {
+			ok: boolean;
+			slot: string;
+			title: string;
+			summary: string;
+			empty: boolean;
+			lines: string[];
+			focus: { snapshotId: string; revision: number; day: string; counts: Record<string, number> };
+		};
+		expect(evening).toMatchObject({
+			ok: true,
+			slot: "evening",
+			title: "Tasks this evening · 1 Dec",
+			summary: "1 due today still open · 1 to chase",
+			empty: false,
+			focus: { revision: 4, day: "2026-12-01", counts: { overdue: 1, dueToday: 1, chase: 1, open: 4 } },
+		});
+		expect(evening.focus.snapshotId).toMatch(/^[a-f0-9]{64}$/u);
+		// At midday on 5 December the invoice is 7 days late and nothing is due: the slot is empty.
+		const midday = JSON.parse(
+			await output([
+				"digest",
+				...base.slice(0, 2),
+				"--at",
+				"2026-12-05T12:00:00.000Z",
+				"--slot",
+				"midday",
+				"--format",
+				"json",
+			]),
+		) as { empty: boolean; summary: string };
+		expect(midday).toMatchObject({ ok: true, empty: true, summary: "Nothing due at midday" });
+	});
+
+	it("prints the focus groups as JSON by default and as text on request", async () => {
+		const file = await seeded();
+		const base = ["focus", "--tasks-file", file, "--at", at, "--owner-names", "Julian Duru"];
+		const focus = JSON.parse(await output(base)) as {
+			ok: boolean;
+			groups: Record<string, Array<{ title: string; reason: string }>>;
+			counts: Record<string, number>;
+		};
+		expect(focus.ok).toBe(true);
+		expect(Object.keys(focus.groups)).toEqual(["overdue", "dueToday", "chase", "nextUp", "needsAttention", "new"]);
+		expect(focus.groups.nextUp).toMatchObject([{ title: "Tidy the notes", reason: "Yours" }]);
+		expect(focus.counts).toMatchObject({ open: 4, snoozed: 0, nextUp: 1 });
+		const text = await output([...base, "--format", "text"]);
+		expect(text).toContain("Next up (1)\n• Tidy the notes · Yours · Q4 ");
+		expect(text).toContain("Needs a date or an owner (0)");
+	});
+
+	it("takes owner names from the option, the environment and the login name", async () => {
+		const file = join(mkdtempSync(join(tmpdir(), "harnessy-tasks-cli-owner-")), "tasks.json");
+		await run(["add", "--tasks-file", file, "--title", "Mine by name", "--owner", "Ada Obi", "--due", "2026-11-30"]);
+		const overdue = async (extra: ReadonlyArray<string>) =>
+			(
+				JSON.parse(await output(["focus", "--tasks-file", file, "--at", at, ...extra])) as {
+					counts: { overdue: number };
+				}
+			).counts.overdue;
+		vi.stubEnv("FLOW_USER", "someone-else");
+		expect(await overdue([])).toBe(0);
+		expect(await overdue(["--owner-names", "Seyi, Ada Obi"])).toBe(1);
+		vi.stubEnv("HARNESSY_TASKS_OWNER_NAMES", "ada");
+		expect(await overdue([])).toBe(1);
+		vi.stubEnv("HARNESSY_TASKS_OWNER_NAMES", "");
+		vi.stubEnv("FLOW_USER", "ada");
+		expect(await overdue([])).toBe(1);
+	});
+
+	it("reads ownerNames from the sync config, keeps them on a rewrite and refuses a bad value", () => {
+		const path = join(mkdtempSync(join(tmpdir(), "harnessy-tasks-owner-config-")), "tasks-sync.json");
+		const connection = { endpoint: "http://127.0.0.1:9", tokenFile: "/tmp/none" };
+		writeFileSync(path, JSON.stringify({ ...connection, ownerNames: ["Ada Obi", " ada "] }));
+		const config = resolveSyncConfig({ configFile: path, env: {} });
+		expect(
+			resolveOwnerNames({ config, env: { USER: "ada", HARNESSY_TASKS_OWNER_NAMES: "A. Obi, ADA OBI" } }),
+		).toEqual(["Ada Obi", "ada", "A. Obi"]);
+		expect(resolveOwnerNames({ explicit: "Seyi", config, env: { USER: "ada" } })).toEqual(["Seyi"]);
+		expect(resolveOwnerNames({ env: {} })).toEqual([]);
+		writeSyncConfig(path, config!);
+		expect(readSyncConfigFile(path)?.ownerNames).toEqual(["Ada Obi", " ada "]);
+		writeFileSync(path, JSON.stringify({ ...connection, ownerNames: "Ada" }));
+		expect(() => readSyncConfigFile(path)).toThrow(/invalid_sync_config/u);
+	});
+
+	it("refuses an unknown slot, format or instant", async () => {
+		const file = await seeded();
+		const error = async (args: ReadonlyArray<string>) =>
+			(JSON.parse(await output(["digest", "--tasks-file", file, ...args])) as { ok: boolean; error: string }).error;
+		expect(await error(["--slot", "night"])).toBe("invalid_slot");
+		expect(await error(["--format", "markdown"])).toBe("invalid_format");
+		expect(await error(["--at", "tomorrow"])).toBe("invalid_at");
+		expect(await error(["--at", "2026-12-01T09:00:00"])).toBe("invalid_at");
 	});
 });

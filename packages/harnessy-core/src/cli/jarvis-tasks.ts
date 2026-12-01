@@ -22,8 +22,11 @@ import * as Result from "effect/Result";
 import {
 	appendCloseoutNote,
 	applyMutation,
+	buildFocus,
 	type CloseoutEntry,
 	defaultTasksFile,
+	digestDocument,
+	type FocusSlot,
 	type FollowupInput,
 	type FollowupView,
 	followupsForView,
@@ -31,6 +34,9 @@ import {
 	lagosCalendarDate,
 	parseTaskEdit,
 	type ResolveEntry,
+	renderDigest,
+	renderFocusText,
+	resolveOwnerNames,
 	resolveSyncConfig,
 	snoozeDay,
 	syncTasks,
@@ -248,6 +254,105 @@ export const jarvisTasksListCommand = Command.make(
 				.items.filter((item) => includeDone || (item.status !== "done" && item.status !== "dropped"));
 			return { items, ...warning, ...rejectedWarning(file), ...safetyCopyWarning(file) };
 		}),
+);
+
+const focusOptions = {
+	...shared,
+	format: Options.String("format").pipe(Options.optional, Options.withDescription("Output format: text or json.")),
+	at: Options.String("at").pipe(
+		Options.optional,
+		Options.withDescription("The instant to evaluate, as ISO 8601 with a time zone. Defaults to now."),
+	),
+	ownerNames: Options.String("owner-names").pipe(
+		Options.optional,
+		Options.withDescription(
+			'Comma-separated names that mean "me" in an owner field. Defaults to ownerNames in the sync config, HARNESSY_TASKS_OWNER_NAMES and the login name.',
+		),
+	),
+};
+
+/** Sync like `tasks list`, then build the focus view of the cache. The rank is not written to the store. */
+const readFocus = async (
+	flags: {
+		readonly homeRoot: Option.Option<string>;
+		readonly stateDir: Option.Option<string>;
+		readonly tasksFile: Option.Option<string>;
+		readonly endpoint: Option.Option<string>;
+		readonly tokenFile: Option.Option<string>;
+		readonly syncConfig: Option.Option<string>;
+		readonly format: Option.Option<string>;
+		readonly at: Option.Option<string>;
+		readonly ownerNames: Option.Option<string>;
+	},
+	defaultFormat: "text" | "json",
+	slot: FocusSlot,
+) => {
+	const asked = Option.getOrUndefined(flags.format)?.trim().toLowerCase() ?? defaultFormat;
+	if (asked !== "text" && asked !== "json") throw new TaskRefused("invalid_format");
+	const format: "text" | "json" = asked;
+	const instant = Option.getOrUndefined(flags.at);
+	const at = instant === undefined ? new Date() : new Date(instant);
+	if (
+		instant !== undefined &&
+		(!/^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}:\d{2})$/u.test(instant) || !Number.isFinite(at.getTime()))
+	)
+		throw new TaskRefused("invalid_at");
+	const file = resolveFile(flags.homeRoot, flags.stateDir, flags.tasksFile);
+	const config = configFrom(flags.endpoint, flags.tokenFile, flags.syncConfig);
+	const warning = await syncBeforeList(file, config);
+	const ownerNames = resolveOwnerNames({ explicit: Option.getOrUndefined(flags.ownerNames), config });
+	const focus = buildFocus(new TasksState(file).read(), at, { ownerNames, slot });
+	return { format, focus, warnings: { ...warning, ...rejectedWarning(file), ...safetyCopyWarning(file) } };
+};
+
+/** Print plain text, or the JSON object that `value` gives. */
+const runTextOrJson = (
+	body: () => Promise<{ readonly text: string } | { readonly value: Record<string, unknown> }>,
+): Effect.Effect<void> =>
+	Effect.tryPromise({
+		try: () => body(),
+		catch: (cause) => (cause instanceof Error ? cause : new Error("failed")),
+	}).pipe(
+		Effect.flatMap((out) => ("text" in out ? Console.log(out.text) : print({ ok: true, ...out.value }))),
+		Effect.catch((error) => fail(error)),
+	);
+
+const DIGEST_SLOTS: ReadonlyArray<FocusSlot> = ["morning", "midday", "evening", "now"];
+
+export const jarvisTasksDigestCommand = Command.make(
+	"digest",
+	{
+		...focusOptions,
+		slot: Options.String("slot").pipe(
+			Options.withDefault("now"),
+			Options.withDescription("Which reminder to build: morning, midday, evening or now (the default)."),
+		),
+	},
+	(flags) =>
+		runTextOrJson(async () => {
+			const slot = DIGEST_SLOTS.find((entry) => entry === flags.slot.trim().toLowerCase());
+			if (slot === undefined) throw new TaskRefused("invalid_slot");
+			const { format, focus, warnings } = await readFocus(flags, "text", slot);
+			const digest = renderDigest(focus, slot, format);
+			return format === "text"
+				? { text: digest.text }
+				: { value: { ...digestDocument(digest, focus), ...warnings } };
+		}),
+).pipe(
+	Command.withDescription(
+		"Print the task reminder text for one slot of the day: overdue, due today, to chase and next up, each with a reason. This command sends nothing and does not change the store.",
+	),
+);
+
+export const jarvisTasksFocusCommand = Command.make("focus", focusOptions, (flags) =>
+	runTextOrJson(async () => {
+		const { format, focus, warnings } = await readFocus(flags, "json", "now");
+		return format === "text" ? { text: renderFocusText(focus) } : { value: { ...focus, ...warnings } };
+	}),
+).pipe(
+	Command.withDescription(
+		"Print the focus groups of the open tasks with every row: overdue, due today, chase, next up, needs attention and new. The rank is computed on each read and is not saved.",
+	),
 );
 
 export const jarvisTasksIngestCommand = Command.make(
@@ -984,10 +1089,12 @@ export const jarvisTasksQueueCommand = Command.make("queue").pipe(
 
 export const jarvisTasksCommand = Command.make("tasks").pipe(
 	Command.withDescription(
-		"List, ingest, add, edit, snooze, pin and close out local portal tasks (JSON in/out), and sync them with a hosted primary. Never writes source Markdown.",
+		"List, focus, digest, ingest, add, edit, snooze, pin and close out local portal tasks (JSON in/out), and sync them with a hosted primary. Never writes source Markdown.",
 	),
 	Command.withSubcommands([
 		jarvisTasksListCommand,
+		jarvisTasksFocusCommand,
+		jarvisTasksDigestCommand,
 		jarvisTasksIngestCommand,
 		jarvisTasksAddCommand,
 		jarvisTasksEditCommand,
