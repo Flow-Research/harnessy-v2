@@ -11,8 +11,10 @@
  * - TASKS_REMINDER_SLOTS: three increasing Lagos times, for example `08:00,13:00,18:30`
  *   (morning, midday, evening).
  * - TASKS_NTFY_URL: the base URL of the ntfy service (`https:`, or `http:` only to this machine).
- * - TASKS_NTFY_ALLOW_INTERNAL_HTTP (optional): only `1` also allows `http:` to a Docker service name
- *   (one label, no dot) or to a private address, so that ntfy can stay off the public internet.
+ * - TASKS_NTFY_ALLOW_INTERNAL_HTTP and TASKS_NTFY_INTERNAL_HOSTS (optional): with the first set to `1`,
+ *   `http:` is also allowed to a host that is named in the second (a comma-separated list of exact
+ *   host names or addresses) and that is one label with no dot, a loopback address or a private
+ *   address. This lets ntfy stay off the public internet.
  * - TASKS_NTFY_TOPIC: the topic name (1 to 64 letters, digits, `-` or `_`).
  * - TASKS_NTFY_TOKEN_FILE: a file with the ntfy access token. The value is never logged.
  * - TASKS_OWNER_NAMES: comma-separated names that mean "me" in an owner field.
@@ -53,7 +55,7 @@ export interface ServiceReminderSettings {
 	readonly tokenFile: string;
 	readonly ownerNames: ReadonlyArray<string>;
 	readonly portalUrl?: string;
-	/** True when the topic URL is plain `http` to an internal host, allowed by `TASKS_NTFY_ALLOW_INTERNAL_HTTP=1`. */
+	/** True when the topic URL is plain `http` to an internal host that `TASKS_NTFY_INTERNAL_HOSTS` names. */
 	readonly internalHttp: boolean;
 }
 
@@ -74,6 +76,13 @@ const slotMinutesOf = (value: string): Readonly<Record<ReminderSlot, number>> | 
 	return morning < midday && midday < evening ? { morning, midday, evening } : undefined;
 };
 
+/** A host name or address in one spelling: lower case, and an IPv6 address without its brackets. */
+const bareHost = (host: string): string =>
+	host
+		.trim()
+		.toLowerCase()
+		.replace(/^\[(.*)\]$/u, "$1");
+
 /** A Docker service name (one label, no dot), a loopback address or a private IPv4 or IPv6 address. */
 const isInternalHost = (hostname: string): boolean => {
 	if (["localhost", "127.0.0.1", "[::1]"].includes(hostname)) return true;
@@ -89,13 +98,16 @@ const isInternalHost = (hostname: string): boolean => {
 /**
  * The URL of an ntfy topic for task text, or why it is refused. The base URL
  * must be `https`, or `http` to this machine, with no user name or password.
- * With `allowInternalHttp`, `http` to a Docker service name or a private
- * address is accepted too. `internalHttp` is true for such a URL.
+ * `http` to another host is accepted only when the host is in `internalHosts`
+ * (exact names or addresses) and is one label with no dot, a loopback address
+ * or a private address. A name with one label can resolve through a DNS
+ * search domain, so the kind of name alone is not enough: the owner names
+ * each host. `internalHttp` is true for such a URL.
  */
 export const ntfyTopicTarget = (input: {
 	readonly url: string;
 	readonly topic: string;
-	readonly allowInternalHttp?: boolean;
+	readonly internalHosts?: ReadonlyArray<string>;
 }):
 	| { readonly ok: true; readonly topicUrl: string; readonly internalHttp: boolean }
 	| { readonly ok: false; readonly fault: "url" | "topic" } => {
@@ -103,11 +115,11 @@ export const ntfyTopicTarget = (input: {
 	const parsed = URL.canParse(input.url) ? new URL(input.url) : undefined;
 	const internal =
 		!standard &&
-		input.allowInternalHttp === true &&
 		parsed !== undefined &&
 		parsed.protocol === "http:" &&
 		parsed.username === "" &&
 		parsed.password === "" &&
+		(input.internalHosts ?? []).some((host) => bareHost(host) === bareHost(parsed.hostname)) &&
 		isInternalHost(parsed.hostname);
 	if (parsed === undefined || (!standard && !internal)) return { ok: false, fault: "url" };
 	if (!/^[A-Za-z0-9_-]{1,64}$/u.test(input.topic)) return { ok: false, fault: "topic" };
@@ -134,14 +146,19 @@ export const readServiceReminderSetup = (
 	const target = ntfyTopicTarget({
 		url: value("TASKS_NTFY_URL"),
 		topic: value("TASKS_NTFY_TOPIC"),
-		allowInternalHttp: value("TASKS_NTFY_ALLOW_INTERNAL_HTTP") === "1",
+		internalHosts:
+			value("TASKS_NTFY_ALLOW_INTERNAL_HTTP") === "1"
+				? value("TASKS_NTFY_INTERNAL_HOSTS")
+						.split(",")
+						.filter((host) => host.trim() !== "")
+				: [],
 	});
 	if (!target.ok)
 		return {
 			enabled: false,
 			reason:
 				target.fault === "url"
-					? "TASKS_NTFY_URL must use https, or http only to localhost, with no user name or password (http to an internal host needs TASKS_NTFY_ALLOW_INTERNAL_HTTP=1)"
+					? "TASKS_NTFY_URL must use https, or http only to localhost, with no user name or password (http to an internal host needs TASKS_NTFY_ALLOW_INTERNAL_HTTP=1 and the host in TASKS_NTFY_INTERNAL_HOSTS)"
 					: "TASKS_NTFY_TOPIC must be 1 to 64 letters, digits, - or _",
 		};
 	const ownerNames = resolveOwnerNames({ explicit: value("TASKS_OWNER_NAMES"), env: {} }).names;
@@ -231,6 +248,7 @@ export const startReminderTimer = (deps: ReminderTimerDeps): ReminderTimer => {
 				channels: ["push"],
 				focus,
 				at,
+				now: deps.now,
 				stateFile: settings.stateFile,
 				senders: { push: deps.push },
 				options: {

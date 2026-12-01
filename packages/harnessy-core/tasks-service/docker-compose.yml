@@ -25,8 +25,10 @@ services:
       # TASKS_OWNER_NAMES: "<your names, with commas>"
       # TASKS_PORTAL_URL: https://portal.example.com/#/tasks
       # Only for an ntfy service on this Docker network that has no public
-      # address: allows TASKS_NTFY_URL such as http://ntfy:80.
+      # address: allows TASKS_NTFY_URL such as http://ntfy:80. Both lines are
+      # needed. The host must be the name of a container on this network.
       # TASKS_NTFY_ALLOW_INTERNAL_HTTP: "1"
+      # TASKS_NTFY_INTERNAL_HOSTS: "ntfy"
     volumes:
       - ./data:/data
       - ./tasks.token:/run/secrets/tasks-token:ro

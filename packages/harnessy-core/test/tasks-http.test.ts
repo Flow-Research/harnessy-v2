@@ -51,7 +51,7 @@ describe("tasks HTTP service", () => {
 			ok: true,
 			api: 2,
 			build: "dev",
-			capabilities: ["edit", "promote"],
+			capabilities: ["edit", "promote", "reminders-status"],
 			reminders: { enabled: false },
 		});
 		const denied = await request(server, "/v1/tasks", {
@@ -128,7 +128,7 @@ describe("health, edit and promote", () => {
 				ok: true,
 				api: 2,
 				build: "124e0d39",
-				capabilities: ["edit", "promote"],
+				capabilities: ["edit", "promote", "reminders-status"],
 				reminders: { enabled: false },
 			});
 		}
@@ -136,7 +136,7 @@ describe("health, edit and promote", () => {
 			ok: true,
 			api: 2,
 			build: "dev",
-			capabilities: ["edit", "promote", "priority-batch"],
+			capabilities: ["edit", "promote", "priority-batch", "reminders-status"],
 			reminders: { enabled: false },
 		});
 	});

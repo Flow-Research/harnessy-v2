@@ -56,7 +56,7 @@ Default URL: `https://tasks.187-77-170-118.sslip.io`
 `GET /health` and `GET /v1/health` need no token. The answer is:
 
 ```json
-{ "ok": true, "api": 2, "build": "dev", "capabilities": ["edit", "promote"], "reminders": { "enabled": false } }
+{ "ok": true, "api": 2, "build": "dev", "capabilities": ["edit", "promote", "reminders-status"], "reminders": { "enabled": false } }
 ```
 
 - `api` is the API generation. Generation 2 added `build` and `capabilities`.
@@ -64,7 +64,8 @@ Default URL: `https://tasks.187-77-170-118.sslip.io`
   commit of the image, for example in the compose file. The default is `dev`.
 - `capabilities` always has `edit` and `promote`. It also has `priority-batch`
   when `TASKS_ENABLE_PRIORITY_BATCH=1`.
-  It has `reminders` when the reminder timer is on.
+  It has `reminders` when the reminder timer is on, and always
+  `reminders-status` (the route `GET /v1/reminders/status`).
 - `reminders.enabled` is true when the reminder timer is on. The answer never
   shows the ntfy URL or the topic.
 
@@ -93,20 +94,26 @@ file leaves them unset.
 | `TASKS_OWNER_NAMES`     | The names that mean "me" in an owner field, with commas between them  |
 | `TASKS_PORTAL_URL`      | Optional. A portal URL that a phone can open                          |
 | `TASKS_NTFY_ALLOW_INTERNAL_HTTP` | Optional. Only `1` allows plain `http` to an internal ntfy host |
+| `TASKS_NTFY_INTERNAL_HOSTS` | Optional. The exact internal ntfy hosts that plain `http` may use, with commas between them |
 
 - Put the ntfy token in a file with mode 0600 on the host, and mount it read
   only, as the bearer token of the service is mounted. Do not put the token in
   an environment variable or in this repository.
 - By default `TASKS_NTFY_URL` must be the `https` address of ntfy, so that
   the token never travels in clear text.
-- To keep ntfy off the public internet, set `TASKS_NTFY_ALLOW_INTERNAL_HTTP=1`.
-  `TASKS_NTFY_URL` can then be plain `http` to a Docker service name with no
-  dot (for example `http://ntfy:80`), or to a private address (10.x, 172.16 to
-  172.31, 192.168.x, or IPv6 `fc..`/`fd..`). The token then travels without
-  encryption inside that network. `http` to a public host stays refused. The
-  service logs `tasks-service reminders: plain http to an internal ntfy host
-  is allowed` at start.
-- A push that ntfy refused (a 4xx answer, or no connection) is tried again one
+- To keep ntfy off the public internet, set `TASKS_NTFY_ALLOW_INTERNAL_HTTP=1`
+  and name the host in `TASKS_NTFY_INTERNAL_HOSTS`, for example `ntfy`.
+  `TASKS_NTFY_URL` can then be plain `http` to that host when it is a name
+  with no dot (for example `http://ntfy:80`) or a private address (10.x,
+  172.16 to 172.31, 192.168.x, or IPv6 `fc..`/`fd..`). The name must be a
+  container on the same Docker network as this service: a name with no dot
+  that is not such a container can resolve to another machine through a DNS
+  search domain. The token then travels without encryption inside that
+  network. `http` to a public host stays refused. The service logs
+  `tasks-service reminders: plain http to an internal ntfy host is allowed`
+  at start.
+- A push that ntfy refused (a 4xx answer, no connection, a connect timeout
+  or a TLS certificate that was refused) is tried again one
   minute later, at most 10 times. Then the slot is recorded as `failed`. A
   push that may have arrived (a timeout, a 5xx answer) is recorded as
   `unconfirmed` and is never sent again.
@@ -115,6 +122,31 @@ file leaves them unset.
   `tasks-service reminders: off (<reason>)`. A log line has no task text, no
   URL, no topic and no token.
 - The push text contains task titles. It goes only to the one ntfy topic.
+
+### Reminder status route
+
+`GET /v1/reminders/status` needs the bearer token. It reads the state file
+and changes nothing. The answer has the keys of the last 3 Lagos days:
+
+```json
+{
+  "ok": true,
+  "enabled": true,
+  "day": "2026-12-01",
+  "slots": { "morning": "08:00", "midday": "13:00", "evening": "18:30" },
+  "entries": [
+    { "key": "2026-12-01:morning:push", "day": "2026-12-01", "slot": "morning", "channel": "push", "status": "failed", "code": "ntfy_http_401", "attempts": 10, "at": "2026-12-01T07:09:00.000Z" }
+  ]
+}
+```
+
+- `status` is `sent`, `unconfirmed`, `failed`, `skipped` (with `reason`
+  `empty` or `too_late`), `retrying` or `in_progress`.
+- The answer has no task text, no topic, no ntfy URL and no token.
+- The Mac reads this route in `harnessy jarvis tasks health` and
+  `harnessy jarvis tasks reminders status --server`.
+- A state file that cannot be read gives HTTP 500 with
+  `reminders_state_unreadable`.
 
 ## Deploy order: the Mac first, then the service
 

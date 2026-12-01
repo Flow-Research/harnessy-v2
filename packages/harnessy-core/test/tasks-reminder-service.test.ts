@@ -130,8 +130,6 @@ describe("service reminder settings", () => {
 		expect(reason({ TASKS_NTFY_URL: "http://127.0.0.1:2586" })).toBe("on");
 		// A Docker service name over plain http is refused unless the owner allows it.
 		expect(reason({ TASKS_NTFY_URL: "http://ntfy:80" })).toMatch(/TASKS_NTFY_ALLOW_INTERNAL_HTTP=1/u);
-		for (const flag of ["0", "true", "yes", ""])
-			expect(reason({ TASKS_NTFY_URL: "http://ntfy:80", TASKS_NTFY_ALLOW_INTERNAL_HTTP: flag })).not.toBe("on");
 		for (const topic of ["a/b", "tasks topic", "x".repeat(65), "t?x=1"])
 			expect(reason({ TASKS_NTFY_TOPIC: topic })).toMatch(/^TASKS_NTFY_TOPIC must be/u);
 		// The server cannot guess who the owner is.
@@ -146,42 +144,54 @@ describe("service reminder settings", () => {
 });
 
 describe("internal http to ntfy", () => {
-	const setupOf = (url: string, allow = "1") =>
-		service({ TASKS_NTFY_URL: url, TASKS_NTFY_ALLOW_INTERNAL_HTTP: allow }).setup;
+	const setupOf = (url: string, hosts: string | undefined, allow = "1") =>
+		service({ TASKS_NTFY_URL: url, TASKS_NTFY_ALLOW_INTERNAL_HTTP: allow, TASKS_NTFY_INTERNAL_HOSTS: hosts }).setup;
 
-	it("is allowed only with TASKS_NTFY_ALLOW_INTERNAL_HTTP=1, to a service name, a loopback or a private address", () => {
-		for (const [url, topicUrl] of [
-			["http://ntfy:80", "http://ntfy/tasks-9f2c"],
-			["http://ntfy-server:2586/", "http://ntfy-server:2586/tasks-9f2c"],
-			["http://10.0.3.7:8080", "http://10.0.3.7:8080/tasks-9f2c"],
-			["http://172.18.0.5", "http://172.18.0.5/tasks-9f2c"],
-			["http://192.168.1.20/ntfy", "http://192.168.1.20/ntfy/tasks-9f2c"],
-			["http://[fd12:3456::1]:80", "http://[fd12:3456::1]/tasks-9f2c"],
-		]) {
-			const setup = setupOf(url!);
+	it("is allowed only with the flag, the host in the list, and a host that is internal", () => {
+		for (const [url, hosts, topicUrl] of [
+			["http://ntfy:80", "ntfy", "http://ntfy/tasks-9f2c"],
+			["http://ntfy-server:2586/", "other, NTFY-Server ", "http://ntfy-server:2586/tasks-9f2c"],
+			["http://10.0.3.7:8080", "10.0.3.7", "http://10.0.3.7:8080/tasks-9f2c"],
+			["http://172.18.0.5", "172.18.0.5", "http://172.18.0.5/tasks-9f2c"],
+			["http://192.168.1.20/ntfy", "192.168.1.20", "http://192.168.1.20/ntfy/tasks-9f2c"],
+			["http://[fd12:3456::1]:80", "fd12:3456::1", "http://[fd12:3456::1]/tasks-9f2c"],
+			["http://[fd12:3456::1]:80", "[fd12:3456::1]", "http://[fd12:3456::1]/tasks-9f2c"],
+		] as const) {
+			const setup = setupOf(url, hosts);
 			expect([url, setup.enabled && setup.settings.topicUrl, setup.enabled && setup.settings.internalHttp]).toEqual([
 				url,
 				topicUrl,
 				true,
 			]);
 		}
-		// https and loopback http need no flag, and are not marked as internal http.
-		expect(enabled(setupOf("https://ntfy.example.com")).internalHttp).toBe(false);
-		expect(enabled(setupOf("http://localhost:2586")).internalHttp).toBe(false);
+		// https and loopback http need no flag and no list, and are not marked as internal http.
+		expect(enabled(setupOf("https://ntfy.example.com", undefined, "0")).internalHttp).toBe(false);
+		expect(enabled(setupOf("http://localhost:2586", undefined, "0")).internalHttp).toBe(false);
 	});
 
-	it("still refuses a public host, a name with a dot, a public address and credentials", () => {
-		for (const url of [
-			"http://ntfy.example.com",
-			"http://ntfy.internal",
-			"http://8.8.8.8",
-			"http://172.32.0.1",
-			"http://193.168.1.1",
-			"http://user:pw@ntfy:80",
-			"ftp://ntfy",
-			"http://[2001:db8::1]",
-		])
-			expect([url, setupOf(url).enabled]).toEqual([url, false]);
+	it("refuses a one-label name that is not in the list, also with the flag", () => {
+		// A name with one label can resolve through a DNS search domain. The kind of name alone is not enough.
+		for (const hosts of [undefined, "", "other", "ntfy.internal", "ntfy2", "nt"])
+			expect([hosts, setupOf("http://ntfy:80", hosts).enabled]).toEqual([hosts, false]);
+		// The list alone is not enough either: the flag must be exactly 1.
+		for (const flag of ["0", "true", "yes", ""])
+			expect([flag, setupOf("http://ntfy:80", "ntfy", flag).enabled]).toEqual([flag, false]);
+	});
+
+	it("refuses a host that is in the list and is not internal, and credentials", () => {
+		for (const [url, hosts] of [
+			["http://ntfy.example.com", "ntfy.example.com"],
+			["http://ntfy.internal", "ntfy.internal"],
+			["http://8.8.8.8", "8.8.8.8"],
+			["http://172.32.0.1", "172.32.0.1"],
+			["http://193.168.1.1", "193.168.1.1"],
+			["http://user:pw@ntfy:80", "ntfy"],
+			["ftp://ntfy", "ntfy"],
+			["http://[2001:db8::1]", "2001:db8::1"],
+		] as const)
+			expect([url, setupOf(url, hosts).enabled]).toEqual([url, false]);
+		const reason = setupOf("http://ntfy:80", undefined);
+		expect(reason.enabled ? "" : reason.reason).toContain("TASKS_NTFY_INTERNAL_HOSTS");
 	});
 
 	it("logs one line at start when the mode is on", () => {
@@ -505,7 +515,7 @@ describe("service health", () => {
 	it("shows only whether reminders are on, and the capability when they are", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "harnessy-reminder-health-"));
 		const token = "test-token-not-a-secret-for-unit-tests";
-		const on = await startTasksHttpServer({ file: join(dir, "a.json"), token, remindersEnabled: true });
+		const on = await startTasksHttpServer({ file: join(dir, "a.json"), token, reminders: { enabled: true } });
 		const off = await startTasksHttpServer({ file: join(dir, "b.json"), token });
 		servers.push(on, off);
 		const health = async (server: TasksHttpServer) => (await fetch(`${server.url}/v1/health`)).json();
@@ -513,14 +523,14 @@ describe("service health", () => {
 			ok: true,
 			api: 2,
 			build: "dev",
-			capabilities: ["edit", "promote", "reminders"],
+			capabilities: ["edit", "promote", "reminders", "reminders-status"],
 			reminders: { enabled: true },
 		});
 		expect(await health(off)).toEqual({
 			ok: true,
 			api: 2,
 			build: "dev",
-			capabilities: ["edit", "promote"],
+			capabilities: ["edit", "promote", "reminders-status"],
 			reminders: { enabled: false },
 		});
 	});
@@ -530,5 +540,155 @@ describe("service health", () => {
 		expect(source).toContain('console.log("tasks-service reminders: on")');
 		expect(source).toMatch(/console\.log\(`tasks-service reminders: off \(\$\{reminders\.reason\}\)`\)/u);
 		expect(source).not.toMatch(/console\.log\([^)]*(topicUrl|tokenFile|TASKS_NTFY)/u);
+	});
+});
+
+describe("GET /v1/reminders/status", () => {
+	const token = "test-token-not-a-secret-for-unit-tests";
+	const get = async (server: TasksHttpServer, auth: string | null = token) => {
+		const response = await fetch(`${server.url}/v1/reminders/status`, {
+			headers: auth === null ? {} : { authorization: `Bearer ${auth}` },
+		});
+		return { status: response.status, text: await response.text() };
+	};
+
+	it("needs the token, and gives the keys of the last 3 days with a status and no task text", async () => {
+		const { setup, tasksFile, root } = service({ TASKS_REMINDER_SLOTS: "08:00,13:00,18:30" });
+		const settings = enabled(setup);
+		let at = lagos("08:00", "2026-11-27");
+		const sent: ReminderMessage[] = [];
+		let outcome: Awaited<ReturnType<ReminderSender>> = { ok: true };
+		const timer = startReminderTimer({
+			settings,
+			now: () => at,
+			push: async (message) => {
+				sent.push(message);
+				return outcome;
+			},
+			log: () => {},
+			intervalMs: 60 * 60 * 1000,
+		});
+		timers.push(timer);
+		const tick = async (time: string, day: string) => {
+			at = lagos(time, day);
+			await timer.tick();
+		};
+		// An old day, then the last 3 days with each kind of outcome.
+		await tick("08:00", "2026-11-27");
+		await tick("08:00", "2026-11-29");
+		outcome = { ok: false, code: "ntfy_timed_out", delivery: "unknown" };
+		await tick("13:00", "2026-11-29");
+		outcome = { ok: false, code: "ntfy_http_401", delivery: "none" };
+		for (let minute = 30; minute < 45; minute += 1) await tick(`18:${minute}`, "2026-11-29");
+		await tick("08:00", "2026-11-30");
+		await tick("08:00", "2026-12-01");
+		await tick("08:01", "2026-12-01");
+		at = lagos("08:02");
+		const server = await startTasksHttpServer({
+			file: tasksFile,
+			token,
+			reminders: { enabled: true, stateFile: settings.stateFile, slotMinutes: settings.slotMinutes },
+			now: () => at,
+		});
+		servers.push(server);
+		expect((await get(server, null)).status).toBe(401);
+		expect((await get(server, "wrong-token-of-the-same-length-xxxxxxxx")).status).toBe(401);
+		const answer = await get(server);
+		expect(answer.status).toBe(200);
+		const body = JSON.parse(answer.text) as { entries: Array<Record<string, unknown>> };
+		expect(body).toMatchObject({
+			ok: true,
+			enabled: true,
+			day: "2026-12-01",
+			slots: { morning: "08:00", midday: "13:00", evening: "18:30" },
+		});
+		expect(body.entries).toEqual([
+			{
+				key: "2026-11-29:evening:push",
+				day: "2026-11-29",
+				slot: "evening",
+				channel: "push",
+				status: "failed",
+				code: "ntfy_http_401",
+				attempts: 10,
+				at: "2026-11-29T17:39:00.000Z",
+			},
+			{
+				key: "2026-11-29:midday:push",
+				day: "2026-11-29",
+				slot: "midday",
+				channel: "push",
+				status: "unconfirmed",
+				code: "ntfy_timed_out",
+				at: "2026-11-29T12:00:00.000Z",
+			},
+			{
+				key: "2026-11-29:morning:push",
+				day: "2026-11-29",
+				slot: "morning",
+				channel: "push",
+				status: "sent",
+				at: "2026-11-29T07:00:00.000Z",
+			},
+			// One refused attempt on 30 November, and no later run of that slot: the slot is over, so it is failed.
+			{
+				key: "2026-11-30:morning:push",
+				day: "2026-11-30",
+				slot: "morning",
+				channel: "push",
+				status: "failed",
+				code: "ntfy_http_401",
+				attempts: 1,
+				at: "2026-11-30T07:00:00.000Z",
+			},
+			// Today: two refused attempts, and the slot is still open.
+			{
+				key: "2026-12-01:morning:push",
+				day: "2026-12-01",
+				slot: "morning",
+				channel: "push",
+				status: "retrying",
+				code: "ntfy_http_401",
+				attempts: 2,
+				at: "2026-12-01T07:01:00.000Z",
+			},
+		]);
+		// No task text, no topic, no URL, no token and no path is in the answer.
+		for (const word of [
+			"invoice",
+			"board",
+			"Tasks",
+			"tasks-9f2c",
+			"ntfy.example",
+			"https",
+			TOKEN,
+			token,
+			root,
+			"snapshot",
+		])
+			expect(answer.text).not.toContain(word);
+		// At 13:00 the morning slot of today is over too.
+		at = lagos("13:00");
+		const later = JSON.parse((await get(server)).text) as { entries: Array<{ key: string; status: string }> };
+		expect(later.entries.at(-1)).toMatchObject({ key: "2026-12-01:morning:push", status: "failed" });
+		// The read did not change the state file.
+		expect(readReminderState(settings.stateFile).entries["2026-12-01:morning:push"]).not.toHaveProperty("skipped");
+	});
+
+	it("gives no entry when reminders are off, and an error when the state file is damaged", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "harnessy-reminder-status-"));
+		const off = await startTasksHttpServer({ file: join(dir, "tasks.json"), token, now: () => lagos("09:00") });
+		servers.push(off);
+		expect(JSON.parse((await get(off)).text)).toEqual({
+			ok: true,
+			enabled: false,
+			day: "2026-12-01",
+			slots: { morning: "08:00", midday: "13:00", evening: "18:30" },
+			entries: [],
+		});
+		writeFileSync(join(dir, "reminders-state.json"), "{ broken");
+		const damaged = await get(off);
+		expect(damaged.status).toBe(500);
+		expect(JSON.parse(damaged.text)).toEqual({ ok: false, error: "reminders_state_unreadable" });
 	});
 });
