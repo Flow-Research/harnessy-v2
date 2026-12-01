@@ -252,6 +252,30 @@
 - `tasks queue list` shows the changes that wait for the tasks service.
   `tasks queue reject-first --confirm` moves the first one to the rejected
   file with code `moved_by_user`, for a change that blocks the queue.
+- A notification can have a click target (`url`). terminal-notifier opens it,
+  ntfy gets the `Click` header and a webhook gets the `url` field. Only an
+  `https` URL, or an `http` URL to this machine, is accepted.
+- `harnessy jarvis tasks digest --send [--channels desktop,push] [--force]`
+  sends the task reminder of a slot, once for each day, slot and channel. The
+  midday reminder is sent only when it has an item. A reminder that starts
+  more than 20 minutes late is marked "(late)", and one that starts after the
+  next slot is not sent. `--at` with `--send` needs `--force`.
+  `tasks reminders status` prints the last 3 days of
+  `reminders-state.json`. See "Reminders" in `docs/tasks-local-store.md`.
+- `harnessy jarvis tasks schedule plan` prints three LaunchAgents
+  (`com.flow-harness.tasks-digest.morning`, `.midday`, `.evening`) and
+  `schedule install --apply` writes them with a backup. Neither loads a job.
+  The portal Jobs page lists the three jobs.
+- The tasks service can send the reminder to a phone through ntfy when
+  `TASKS_REMINDER_SLOTS`, `TASKS_NTFY_URL`, `TASKS_NTFY_TOPIC`,
+  `TASKS_NTFY_TOKEN_FILE` and `TASKS_OWNER_NAMES` are set. It is off by
+  default. `GET /health` adds `reminders: { enabled }` and the capability
+  `reminders`.
+- `harnessy jarvis tasks health` prints one report on sync, the queue, the
+  service, the reminders and the scheduled jobs. Its exit code is 1 when sync
+  fails, a change was refused or a reminder job failed.
+- The morning task digest has a "Needs a look:" line when a change was
+  refused or the last run of a scheduled job failed.
 
 ### Fixed
 

@@ -33,7 +33,10 @@ If that time is unavailable, `lastSuccessfulSyncAt` is `null` and the line says 
 ```
 harnessy jarvis tasks list [--include-done] [--tasks-file FILE]
 harnessy jarvis tasks focus [--format json|text] [--at INSTANT] [--owner-names NAMES]
-harnessy jarvis tasks digest [--slot morning|midday|evening|now] [--format text|json] [--at INSTANT] [--owner-names NAMES]
+harnessy jarvis tasks digest [--slot morning|midday|evening|now] [--format text|json] [--at INSTANT] [--owner-names NAMES] [--send [--channels desktop,push] [--force]]
+harnessy jarvis tasks reminders status
+harnessy jarvis tasks schedule plan|install --cli-entry PATH [--apply]
+harnessy jarvis tasks health [--format json|text]
 harnessy jarvis tasks ingest --brief PATH [--date YYYY-MM-DD]
 harnessy jarvis tasks add --title TEXT [--owner NAME] [--due YYYY-MM-DD] [--project NAME] [--priority N] [--index N]
 harnessy jarvis tasks edit --id UUID [--title TEXT] [--owner NAME] [--due YYYY-MM-DD | --clear-due] [--authority human|candidate] [--project NAME] [--link URL] [--waiting-on TEXT] [--status todo|doing|waiting] [--importance I1|I2|I3|I4|none]
@@ -408,6 +411,195 @@ pending` and the number in `pending`.
 evidence file from the same stored facts. An entry in the evidence file still
 replaces the stored facts for its item. `--apply` still refuses to write while
 an open item has no reviewed evidence.
+
+## Reminders
+
+A reminder is the digest of one slot, sent as a notification. The Mac shows a
+desktop notification. The task service on the server sends a push to the
+phone. Each reminder goes only to you. Harnessy never sends a reminder, or
+any other message, to another person.
+
+### What is sent at each slot
+
+All times are Africa/Lagos times.
+
+| Slot    | Time  | Content                                                              | Sent                          |
+| ------- | ----- | -------------------------------------------------------------------- | ----------------------------- |
+| Morning | 08:00 | Overdue, due today, to chase, late with no owner, 3 items of next up | Always                        |
+| Midday  | 13:00 | Overdue for at most 3 days, due today, new to chase                  | Only when the digest has an item |
+| Evening | 18:30 | Overdue, due today and still open, due tomorrow, to chase            | Always                        |
+
+- The title is the digest title, for example "Tasks this morning · 1 Dec".
+- The desktop body has the summary line and at most 3 item lines. A click
+  opens the Tasks page of the portal (`http://127.0.0.1:8790/#/tasks`).
+- The push body has the summary line and at most 6 item lines, in at most 900
+  bytes. A push has a click target only when you set a portal URL that a
+  phone can open. An address on the Mac itself is left out.
+- A reminder contains task titles.
+
+The morning digest has one more line when something is broken:
+"Needs a look: 2 refused changes; daily brief job failed (exit 1)." It names
+changes that the task service refused, and each scheduled job (daily brief,
+Fathom poll, a reminder) whose last run did not end with status 0. In a
+notification the same facts are in the "Check:" line. A failed sync has its
+own line in every slot. The server does not know the jobs of the Mac, so the
+push from the server does not have this line.
+
+### Sent once
+
+Each reminder has a key: the Lagos day, the slot and the channel, for example
+`2026-12-01:morning:desktop`. A key is sent at most once. The keys are in
+`reminders-state.json`, next to `tasks.json`. The file has mode 0600. It holds
+times, snapshot IDs and reason codes. It holds no task text. Keys older than
+14 days are removed.
+
+- A midday digest with no item is not sent. The key is recorded as skipped
+  (`empty`), so a later run on that day stays silent.
+- If a send fails, the key is not recorded. The next run tries again. One
+  channel that fails does not stop the other channel.
+- If the state file cannot be read or written, nothing is sent.
+
+### The late rule
+
+A job can start late, for example when the Mac was asleep at 08:00.
+
+| When the run starts                                   | Result                                         |
+| ----------------------------------------------------- | ---------------------------------------------- |
+| Before the time of the slot                           | Nothing is sent and nothing is recorded (`not_due`) |
+| At most 20 minutes after the time of the slot         | Sent                                           |
+| More than 20 minutes after, before the next slot      | Sent, with " (late)" after the title           |
+| At or after the time of the next slot                 | Not sent. Recorded as skipped (`too_late`)     |
+
+The next slot of the morning is 13:00, and of midday 18:30. The evening
+reminder can be sent until 23:59.
+
+### Commands
+
+```
+harnessy jarvis tasks digest --slot morning|midday|evening --send [--channels desktop,push] [--force]
+harnessy jarvis tasks digest --send
+harnessy jarvis tasks reminders status
+harnessy jarvis tasks health [--format json|text]
+harnessy jarvis tasks schedule plan --cli-entry PATH
+harnessy jarvis tasks schedule install --cli-entry PATH [--apply]
+```
+
+- Without `--send`, `digest` only prints. It sends nothing.
+- With `--send`, `digest` sends the reminder and prints the result for each
+  channel: `sent`, `skipped` with a reason, or `failed` with a code. The
+  default channel is `desktop`. `--format json` prints the result object. If
+  a channel fails, the exit code is 1.
+- `--force` sends also when the reminder was already sent, is not yet due, is
+  over, or is an empty midday one. Use it only for a test by hand. The key is
+  recorded, so the scheduled run of that slot on that day then sends nothing.
+- `--send` with the slot `now` (the default slot) always sends and records
+  nothing. Use it to see a notification at once.
+- `--at` with `--send` is refused unless you add `--force`. A real reminder
+  always uses the real time.
+- The desktop channel uses the Harnessy notification settings. `NO_NOTIFY`
+  or `HSY_NOTIFY=off` turns it off; the result is then `failed
+  (notifications_off)`.
+- The `push` channel on the Mac uses the ntfy topic of the Harnessy
+  notification settings (`HSY_NOTIFY_NTFY_URL`, `HSY_NOTIFY_NTFY_TOKEN`). Use
+  it only for a test. The server is the one sender of the scheduled push. The
+  Mac and the server have separate state files, so the two together can send
+  the same push twice.
+- `--portal-url` or `HARNESSY_TASKS_PORTAL_URL` sets the click target of the
+  desktop reminder. `--public-portal-url` or
+  `HARNESSY_TASKS_PUBLIC_PORTAL_URL` sets the click target of a push. A click
+  target must use `https`, or `http` to this machine only.
+
+`reminders status` prints the keys of the last 3 days, with the time of each
+send or the reason of each skip.
+
+`health` prints one report and changes nothing. It does not sync. It shows:
+the last successful sync, the number of queued and refused changes, the
+changes that wait for a newer service, recent safety copies, the revision of
+the Mac cache, the revision, `api`, `build`, `capabilities` and
+`reminders.enabled` of the service, the reminder keys of the last 3 days, the
+reminder plist files that exist, the last exit status of each job, and when
+the latest daily brief and the Fathom poll log changed. The exit code is 1
+when the service cannot be read, a change was refused, the last run of a
+reminder job failed, or the reminder state file cannot be read.
+
+### Install the three jobs on the Mac
+
+The three jobs are LaunchAgents: `com.flow-harness.tasks-digest.morning`
+(08:00), `.midday` (13:00) and `.evening` (18:30). Each one runs
+`harnessy jarvis tasks digest --slot <slot> --send --channels desktop`.
+
+launchd uses the time zone of the Mac. The times are Africa/Lagos times only
+when the Mac is set to Africa/Lagos. When the Mac is in another time zone, a
+job starts at 08:00 of that zone, and the late rule then decides with the
+Lagos time.
+
+1. Print the plan. This step writes nothing.
+
+   ```sh
+   harnessy jarvis tasks schedule plan --cli-entry /path/to/dist/cli.js
+   ```
+
+2. Write the three files. A file that exists is first copied to
+   `~/.harnessy/jarvis/backups/<time>/LaunchAgents/`.
+
+   ```sh
+   harnessy jarvis tasks schedule install --cli-entry /path/to/dist/cli.js --apply
+   ```
+
+   The files go to `~/Library/LaunchAgents`. This command does not load a
+   job. macOS loads the files of that folder at the next login. To keep them
+   out of launchd for now, add `--launch-agents-directory DIR` and copy the
+   files later.
+
+3. Load each job by hand.
+
+   ```sh
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.flow-harness.tasks-digest.morning.plist
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.flow-harness.tasks-digest.midday.plist
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.flow-harness.tasks-digest.evening.plist
+   ```
+
+4. To remove a job, run `launchctl bootout gui/$(id -u)/<label>` and delete
+   its file.
+
+The log of each job is `~/.harnessy/jarvis/logs/<label>.log`. A log has
+result lines only, with no task text. The Jobs page of the portal lists the
+three jobs. A job that is not loaded, or whose last run failed, shows as an
+error there.
+
+The click on a desktop reminder works with `terminal-notifier`
+(`brew install terminal-notifier`). Without it, macOS shows the reminder
+through `osascript`, and a click opens nothing.
+
+### The push from the server
+
+The task service sends the push. A timer in the service wakes each minute. At
+or after the time of each slot it sends the digest of that slot to an ntfy
+topic, once. Its state file is `reminders-state.json` in the data directory.
+The same slot rules and late rule apply.
+
+The timer is on only when all these variables are set and valid:
+
+| Variable                | Value                                                                   |
+| ----------------------- | ----------------------------------------------------------------------- |
+| `TASKS_REMINDER_SLOTS`  | Three increasing Lagos times: `08:00,13:00,18:30`                       |
+| `TASKS_NTFY_URL`        | The base URL of the ntfy service. `https`, or `http` to the same machine only |
+| `TASKS_NTFY_TOPIC`      | The topic name: 1 to 64 letters, digits, `-` or `_`                     |
+| `TASKS_NTFY_TOKEN_FILE` | A file that holds the ntfy access token (mode 0600)                     |
+| `TASKS_OWNER_NAMES`     | The names that mean "me", with commas between them                      |
+| `TASKS_PORTAL_URL`      | Optional. A portal URL that a phone can open, for the click on a push   |
+
+- If `TASKS_OWNER_NAMES` is not set, the server sends nothing. The server
+  cannot guess who the owner is.
+- The token is read from the file for each send and goes only in the
+  `Authorization` header. It is never logged.
+- At start the service logs one line: `tasks-service reminders: on`, or
+  `tasks-service reminders: off (<reason>)`. The reason names variables and
+  never a value.
+- `GET /health` shows `"reminders": { "enabled": true }` and the capability
+  `reminders`. It does not show the topic or the URL.
+- A send that fails is tried again in the next minute, until the next slot
+  starts. A fault in the timer does not stop the HTTP service.
 
 ## Sync, old services and local copies
 
