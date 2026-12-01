@@ -15,6 +15,7 @@ import {
 	meetingPendingPath,
 	planMeetingCapture,
 	readMeetingPending,
+	readMeetingPendingList,
 	renderMeetingNotePlan,
 	resolveMeetingOwnerNames,
 	serviceCapabilitiesPath,
@@ -452,26 +453,30 @@ describe("meeting Next Steps follow-ups", () => {
 				"- Kemi to send the contract to the lawyer and book the review call",
 			]),
 		).toEqual(["Kemi to send the contract to the lawyer and book the review call"]);
-		// The words must end where a clause of the action item ends.
+		// The action item must start with the Next Steps words, and they must end where a clause ends.
 		expect(
 			kept("Send the price list to the bank before the audit", null, ["- Send the price list to the bank"]),
 		).toHaveLength(1);
 		expect(
-			kept("Follow up with Kemi: send the price list to the bank", null, ["- Send the price list to the bank."]),
-		).toEqual([]);
-		expect(
 			kept("Send the price list to the bank, then call the auditor", null, ["- Send the price list to the bank"]),
 		).toEqual([]);
-		// "Bola" inside "Bola's lawyer" is another person, and a negation turns the meaning.
-		expect(kept("Send the price list to Bola's lawyer", null, ["- Send the price list to Bola"])).toEqual([
-			"Send the price list to Bola",
-		]);
-		expect(kept("Do not send the price list to the bank", null, ["- Send the price list to the bank"])).toHaveLength(
-			1,
-		);
 		expect(
-			kept("We agreed never to send the price list to the bank", null, ["- Send the price list to the bank"]),
-		).toHaveLength(1);
+			kept("Kemi to send the price list to the bank; Bayo checks it", "Kemi Ade", [
+				"- **Kemi:** Send the price list to the bank.",
+			]),
+		).toEqual([]);
+		// The same words later in the action item state another thing.
+		for (const action of [
+			"Cancel the plan to send the signed contract to Bola",
+			"Refuse to send the signed contract to Bola",
+			"Ask Sam whether to send the signed contract to Bola",
+			"Do not send the signed contract to Bola",
+			"Follow up with Kemi: send the signed contract to Bola",
+			"Send the signed contract to Bola's lawyer",
+		])
+			expect(kept(action, null, ["- Send the signed contract to Bola"]), action).toEqual([
+				"Send the signed contract to Bola",
+			]);
 		expect(
 			plan("Send the price list to the bank", null, ["- Send the price list to the bank."]).duplicates,
 		).toHaveLength(1);
@@ -1007,13 +1012,12 @@ describe("Next Steps follow-ups before the task service is upgraded", () => {
 			],
 		});
 
-	it("learns the capability from the service, from the saved answer, or assumes none", async () => {
+	it("learns the capability from the service only, and never from an earlier answer", async () => {
 		const { tasksFile, syncConfig } = await setup();
 		expect(await learnMeetingCapability({ tasksFile })).toEqual({ capable: true, source: "local" });
-		// No answer and nothing saved: not capable.
 		expect(await learnMeetingCapability({ tasksFile, syncConfig, transport: down })).toEqual({
 			capable: false,
-			source: "unknown",
+			source: "no-answer",
 		});
 		// A dry run saves nothing.
 		expect(await learnMeetingCapability({ tasksFile, syncConfig, persist: false })).toEqual({
@@ -1025,16 +1029,24 @@ describe("Next Steps follow-ups before the task service is upgraded", () => {
 			capable: false,
 			source: "service",
 		});
-		expect(await learnMeetingCapability({ tasksFile, syncConfig, transport: down })).toEqual({
-			capable: false,
-			source: "saved",
-		});
 		expect(await learnMeetingCapability({ tasksFile, syncConfig })).toEqual({ capable: true, source: "service" });
-		expect(statSync(serviceCapabilitiesPath(tasksFile)).mode & 0o777).toBe(0o600);
-		expect(await learnMeetingCapability({ tasksFile, syncConfig, transport: down })).toEqual({
-			capable: true,
-			source: "saved",
-		});
+		const saved = serviceCapabilitiesPath(tasksFile);
+		expect(statSync(saved).mode & 0o777).toBe(0o600);
+		expect(JSON.parse(readFileSync(saved, "utf8")).capabilities).toContain(MEETING_NEXT_STEPS_CAPABILITY);
+		// The service was rolled back, or a proxy answers for it. The saved "capable" is not used: this pass defers.
+		const noUsableAnswer: ReadonlyArray<TasksTransport> = [
+			down,
+			{ request: async () => ({ status: 502, body: { ok: false, unparsed: true } }) },
+			{ request: async () => ({ status: 200, body: { ok: false, unparsed: true } }) },
+			{ request: async () => ({ status: 503, body: { ok: false, error: "busy" } }) },
+		];
+		for (const transport of noUsableAnswer)
+			expect(await learnMeetingCapability({ tasksFile, syncConfig, transport })).toEqual({
+				capable: false,
+				source: "no-answer",
+			});
+		// The saved answer stays for reports.
+		expect(JSON.parse(readFileSync(saved, "utf8")).capabilities).toContain(MEETING_NEXT_STEPS_CAPABILITY);
 	});
 
 	it("keeps the older shape for an old service, lists the note as pending, and holds nothing back", async () => {
@@ -1064,14 +1076,25 @@ describe("Next Steps follow-ups before the task service is upgraded", () => {
 			["Register the pilot domain", "todo", null, null, null],
 			["Send the signed terms", "todo", null, null, null],
 		]);
-		// The pending list holds the path and the fingerprint, nothing else, with mode 0600.
+		// The pending list holds the path, the fingerprint and times. It holds no meeting text. Mode 0600.
 		const pendingFile = meetingPendingPath(tasksFile);
 		expect(pendingFile).toBe(join(root, "local.json.meeting-capture-pending.json"));
 		expect(meetingPendingPath(join(root, "tasks.json"))).toBe(join(root, "meeting-capture-pending.json"));
 		expect(JSON.parse(readFileSync(pendingFile, "utf8"))).toEqual({
 			version: 1,
-			items: [{ path: both(root).path, fingerprint: "fathom:501:2026-11-27T09:40:00Z" }],
+			items: [
+				{
+					path: both(root).path,
+					fingerprint: "fathom:501:2026-11-27T09:40:00Z",
+					firstSeenAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/u),
+					attempts: 0,
+					lastFailedDay: null,
+				},
+			],
+			stuck: [],
+			stuckDropped: 0,
 		});
+		expect(readFileSync(pendingFile, "utf8")).not.toMatch(/pilot|Register|signed/u);
 		expect(statSync(pendingFile).mode & 0o777).toBe(0o600);
 		// A second pass with the same note adds no second entry.
 		expect(
@@ -1144,37 +1167,175 @@ describe("Next Steps follow-ups before the task service is upgraded", () => {
 		expect(state.read().items).toHaveLength(7);
 	});
 
-	it("keeps a pending note whose file cannot be read or has another fingerprint", async () => {
+	const at =
+		(day: string, time = "08:00:00") =>
+		() =>
+			new Date(`${day}T${time}.000Z`);
+
+	it("moves a pending note that cannot be read to the stuck list after three days with a failed pass", async () => {
 		const { root, tasksFile } = await setup();
-		captureMeetingFollowups([both(root)], { tasksFile, ownerNames: ME, serviceCapable: false });
-		expect(captureMeetingPending({ tasksFile, ownerNames: ME }, () => null)).toMatchObject({
-			captured: 0,
-			remaining: 1,
+		const list = () => readMeetingPendingList(tasksFile);
+		captureMeetingFollowups([both(root)], {
+			tasksFile,
+			ownerNames: ME,
+			serviceCapable: false,
+			clock: at("2026-12-01"),
 		});
+		const missing = () => null;
+		const pass = (day: string, time?: string, read: Parameters<typeof captureMeetingPending>[1] = missing) =>
+			captureMeetingPending({ tasksFile, ownerNames: ME, clock: at(day, time) }, read);
+		// Two passes on one day count one time.
+		expect(pass("2026-12-01")).toMatchObject({ captured: 0, remaining: 1, stuck: 0, newlyStuck: [] });
+		expect(pass("2026-12-01", "20:00:00")).toMatchObject({ remaining: 1, stuck: 0 });
+		expect(list().items[0]).toMatchObject({ attempts: 1, lastFailedDay: "2026-12-01" });
+		// Another fingerprint in the file, and a reader that throws, are failed passes too.
 		expect(
-			captureMeetingPending({ tasksFile, ownerNames: ME }, () => ({
-				...both(root),
-				fingerprint: "fathom:9:2026-11-27T09:40:00Z",
-			})),
-		).toMatchObject({ captured: 0, remaining: 1 });
-		expect(
-			captureMeetingPending({ tasksFile, ownerNames: ME }, () => {
-				throw new Error("unreadable");
-			}),
-		).toMatchObject({ captured: 0, remaining: 1 });
-		expect(readMeetingPending(tasksFile)).toHaveLength(1);
-		// A damaged list is moved aside, and the next entry starts a new list.
+			pass("2026-12-02", undefined, () => ({ ...both(root), fingerprint: "fathom:9:2026-11-27T09:40:00Z" })),
+		).toMatchObject({
+			remaining: 1,
+			stuck: 0,
+		});
+		expect(list().items[0]).toMatchObject({ attempts: 2, lastFailedDay: "2026-12-02" });
+		// The third day: the entry is stuck. It is named in this pass and kept in the file.
+		const third = pass("2026-12-03", undefined, () => {
+			throw new Error("unreadable");
+		});
+		expect(third).toMatchObject({
+			captured: 0,
+			remaining: 0,
+			stuck: 1,
+			newlyStuck: [both(root).path],
+			stuckDropped: 0,
+		});
+		expect(list()).toMatchObject({
+			items: [],
+			stuck: [
+				{
+					path: both(root).path,
+					fingerprint: "fathom:501:2026-11-27T09:40:00Z",
+					attempts: 3,
+					stuckAt: "2026-12-03T08:00:00.000Z",
+				},
+			],
+		});
+		// A later pass has nothing to do and names nothing again.
+		expect(readMeetingPending(tasksFile)).toEqual([]);
+		expect(pass("2026-12-04")).toMatchObject({ captured: 0, remaining: 0, stuck: 1, newlyStuck: [] });
+		// A full capture of the same note (capture-note --apply) takes it off the stuck list.
+		expect(captureMeetingFollowups([both(root)], { tasksFile, ownerNames: ME })).toMatchObject({
+			created: 4,
+			failed: 0,
+		});
+		expect(list()).toMatchObject({ items: [], stuck: [] });
+	});
+
+	it("moves a pending note to the stuck list after seven days, and keeps one that can be read", async () => {
+		const { root, tasksFile } = await setup();
+		const gone = { ...both(root), path: join(root, "gone.md"), fingerprint: "fathom:777:2026-11-20T09:00:00Z" };
+		captureMeetingFollowups([gone, both(root)], {
+			tasksFile,
+			ownerNames: ME,
+			serviceCapable: false,
+			clock: at("2026-12-01"),
+		});
+		const read = (entry: { path: string }) => (entry.path === gone.path ? null : both(root));
+		// Day 8: one failed pass only, but the entry is seven days old. The other note is captured.
+		const pass = captureMeetingPending({ tasksFile, ownerNames: ME, clock: at("2026-12-08") }, read);
+		expect(pass).toMatchObject({ captured: 1, remaining: 0, stuck: 1, newlyStuck: [gone.path] });
+		expect(readMeetingPendingList(tasksFile).stuck.map((entry) => [entry.path, entry.attempts])).toEqual([
+			[gone.path, 1],
+		]);
+		// The stuck list keeps its newest 200 entries and counts the others.
+		const many = Array.from({ length: 205 }, (_, index) => ({
+			...both(root),
+			path: join(root, `lost-${index}.md`),
+			fingerprint: `fathom:${1000 + index}:2026-11-20T09:00:00Z`,
+		}));
+		captureMeetingFollowups(many, { tasksFile, ownerNames: ME, serviceCapable: false, clock: at("2026-12-01") });
+		const swept = captureMeetingPending({ tasksFile, ownerNames: ME, clock: at("2026-12-09") }, () => null);
+		expect(swept.newlyStuck).toHaveLength(205);
+		expect(swept).toMatchObject({ remaining: 0, stuck: 200, stuckDropped: 6 });
+		expect(readMeetingPendingList(tasksFile).stuck.at(-1)!.path).toBe(join(root, "lost-204.md"));
+	});
+
+	it("reports a damaged list, a full list and a list that cannot be written, and still stores the action items", async () => {
+		const { root, tasksFile } = await setup();
+		const store = { tasksFile, ownerNames: ME, serviceCapable: false } as const;
+		// A damaged list is moved aside, the result names the moved file, and a new list starts.
 		writeFileSync(meetingPendingPath(tasksFile), "{ not json");
 		expect(readMeetingPending(tasksFile)).toEqual([]);
-		captureMeetingFollowups([both(root)], { tasksFile, ownerNames: ME, serviceCapable: false });
+		const damaged = captureMeetingFollowups([both(root)], store);
+		expect(damaged).toMatchObject({ deferred: 1, failed: 0, failures: [] });
+		expect(damaged.pendingDamaged).toMatch(/local\.json\.meeting-capture-pending\.json\.damaged-\d+$/u);
+		expect(readFileSync(damaged.pendingDamaged!, "utf8")).toBe("{ not json");
 		expect(readMeetingPending(tasksFile)).toHaveLength(1);
-		expect(readdirSync(root).filter((name) => name.includes(".damaged-"))).toHaveLength(1);
+		expect(captureMeetingFollowups([both(root)], store)).not.toHaveProperty("pendingDamaged");
+		// A full list drops no entry. The new note is not listed; the result says so, and its action items are stored.
+		const full = join(root, "full.json");
+		writeFileSync(
+			meetingPendingPath(full),
+			JSON.stringify({
+				version: 1,
+				items: Array.from({ length: 500 }, (_, index) => ({
+					path: join(root, `note-${index}.md`),
+					fingerprint: `fathom:${index}:2026-11-01T09:00:00Z`,
+					firstSeenAt: "2026-11-30T09:00:00.000Z",
+					attempts: 0,
+					lastFailedDay: null,
+				})),
+				stuck: [],
+				stuckDropped: 0,
+			}),
+		);
+		const before = readFileSync(meetingPendingPath(full), "utf8");
+		const refused = captureMeetingFollowups([both(root)], { ...store, tasksFile: full });
+		expect(refused).toMatchObject({
+			created: 2,
+			deferred: 0,
+			failed: 1,
+			failures: [{ path: both(root).path, code: "pending_full" }],
+		});
+		expect(readFileSync(meetingPendingPath(full), "utf8")).toBe(before);
+		expect(readMeetingPending(full)[0]!.path).toBe(join(root, "note-0.md"));
+		// A list that cannot be written: the same, with its own code. A later capture-note adds the Next Steps.
+		const blocked = join(root, "blocked.json");
+		mkdirSync(meetingPendingPath(blocked));
+		const unwritable = captureMeetingFollowups([both(root)], { ...store, tasksFile: blocked });
+		expect(unwritable).toMatchObject({
+			created: 2,
+			deferred: 0,
+			failed: 1,
+			failures: [{ path: both(root).path, code: "pending_unwritable" }],
+		});
+		expect(captureMeetingFollowups([both(root)], { tasksFile: blocked, ownerNames: ME })).toMatchObject({
+			created: 4,
+			existing: 2,
+			failed: 0,
+		});
+		// A note whose fingerprint the note reader refuses is never listed: a later pass could not read it.
+		const odd = { ...both(root), fingerprint: "fathom:rec-abc:" };
+		const other = join(root, "odd.json");
+		expect(captureMeetingFollowups([odd], { ...store, tasksFile: other })).toMatchObject({
+			created: 2,
+			deferred: 0,
+			failed: 1,
+			failures: [{ path: odd.path, code: "fingerprint_not_standard" }],
+		});
+		expect(readMeetingPending(other)).toEqual([]);
+		// With a capable service the same note is captured in full, with no failure.
+		expect(
+			captureMeetingFollowups([odd], { tasksFile: join(root, "odd-capable.json"), ownerNames: ME }),
+		).toMatchObject({
+			created: 6,
+			failed: 0,
+		});
 		// With Next Steps capture off there is nothing to wait for.
 		const off = join(root, "off.json");
 		expect(
 			captureMeetingFollowups([both(root)], { tasksFile: off, nextSteps: false, serviceCapable: false }),
 		).toMatchObject({
 			deferred: 0,
+			failed: 0,
 		});
 		expect(readMeetingPending(off)).toEqual([]);
 	});

@@ -327,9 +327,6 @@ const equalCommitment = (a: Commitment, b: Commitment): boolean => {
 /** A contained text must have this many characters before "one text contains the other" counts. */
 export const MEETING_CONTAINED_TEXT_MIN = 20;
 
-/** Words that turn a statement into its opposite, as `fold` writes them ("don't" is "don t"). */
-const NEGATIONS = new Set(["not", "never", "no", "don", "dont", "doesn", "didn", "cannot", "can", "won", "without"]);
-
 /**
  * The words of a commitment with a `|` at each end of a clause, no owner name
  * at the start and no leading "to". "Send it to Bola's lawyer, then call" is
@@ -353,31 +350,28 @@ const clauseWords = (text: string, owner: string | null): string[] => {
 };
 
 /**
- * True when the action text holds the step text as one run of words that ends
- * where a clause of the action ends, with no negation in the four words
- * before it. "Send the list to Bola" is not held in "Send the list to Bola's
- * lawyer" (the run goes on), and not in "Do not send the list to Bola".
+ * True when the action text starts with the step text (after the owner name
+ * and a leading "to" or "will" on each side) and the step text ends where a
+ * clause of the action ends. A run of the same words later in the action is
+ * not the same commitment: "Send the list to Bola" is inside "Cancel the plan
+ * to send the list to Bola" and "Ask Sam whether to send the list to Bola".
+ * It is also not held in "Send the list to Bola's lawyer": the run goes on.
  */
 const actionHoldsStep = (action: Commitment, step: Commitment): boolean => {
 	const long = clauseWords(action.text, action.owner);
 	const short = clauseWords(step.text, step.owner);
-	if (short.length === 0 || short.join(" ").length < MEETING_CONTAINED_TEXT_MIN) return false;
-	for (let start = 0; start + short.length <= long.length; start += 1) {
-		if (!short.every((word, index) => long[start + index] === word)) continue;
-		const next = long[start + short.length];
-		if (next !== undefined && next !== "|") continue;
-		if (long.slice(Math.max(0, start - 4), start).some((word) => NEGATIONS.has(word))) continue;
-		return true;
-	}
-	return false;
+	if (short.length === 0 || short.length > long.length || short.join(" ").length < MEETING_CONTAINED_TEXT_MIN)
+		return false;
+	const next = long[short.length];
+	return short.every((word, index) => long[index] === word) && (next === undefined || next === "|");
 };
 
 /**
  * True when the Next Steps line `step` states nothing more than the action
  * item `action`: the two are equal after normalising (case, punctuation,
  * whitespace, an owner name at the start, a leading "to"), or the action text
- * holds the step text (see `actionHoldsStep`) and the step text has at least
- * 20 characters. A step that holds the action text and more words ("… and
+ * starts with the step text (see `actionHoldsStep`) and the step text has at
+ * least 20 characters. A step that holds the action text and more words ("… and
  * book the call") can state a second commitment, so it is kept. Never true
  * when the texts name different numbers or different months, or when the
  * owners are two different people. In doubt the answer is false: two visible
@@ -391,6 +385,15 @@ export const sameCommitment = (action: Commitment, step: Commitment): boolean =>
 	if (numbersOf(long) !== numbersOf(short) || monthsOf(long) !== monthsOf(short)) return false;
 	return actionHoldsStep(action, step);
 };
+
+const NOTE_FINGERPRINT = /^fathom:\d{1,20}:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u;
+
+/**
+ * True for `fathom:<digits>:<ISO time>`, the fingerprint that the import
+ * writes for a Fathom recording. Only a note with such a fingerprint can be
+ * read again from its file.
+ */
+export const isFathomNoteFingerprint = (value: string): boolean => value.length <= 80 && NOTE_FINGERPRINT.test(value);
 
 /** A recording link: https on the host `fathom.video`. Any other link is not stored on a meeting item. */
 export const fathomLink = (value: string | null | undefined): string | null => {

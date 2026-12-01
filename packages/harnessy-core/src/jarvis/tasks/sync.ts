@@ -260,14 +260,20 @@ export const resolveSyncConfig = (input: {
 };
 
 /**
+ * The path of the tasks sync configuration file: `HARNESSY_TASKS_SYNC_CONFIG`
+ * (trimmed; an empty value is the same as no value), else
+ * `<homeRoot>/.config/harnessy/tasks-sync.json`. Every command reads the path
+ * through this function.
+ */
+export const tasksSyncConfigPath = (homeRoot: string = homedir(), env: NodeJS.ProcessEnv = process.env): string =>
+	env.HARNESSY_TASKS_SYNC_CONFIG?.trim() || join(homeRoot, ".config", "harnessy", "tasks-sync.json");
+
+/**
  * Sync settings for jobs that run for `homeRoot`: `HARNESSY_TASKS_*` first, then
  * `<homeRoot>/.config/harnessy/tasks-sync.json`. Undefined when sync is not set up.
  */
 export const homeTasksSyncConfig = (homeRoot: string, env: NodeJS.ProcessEnv = process.env) =>
-	resolveSyncConfig({
-		env,
-		configFile: env.HARNESSY_TASKS_SYNC_CONFIG?.trim() || join(homeRoot, ".config", "harnessy", "tasks-sync.json"),
-	});
+	resolveSyncConfig({ env, configFile: tasksSyncConfigPath(homeRoot, env) });
 
 export const readSyncToken = (tokenFile: string): string => {
 	// An absent or unreadable token file is a setup fault, like an empty one. It is not "service not reachable".
