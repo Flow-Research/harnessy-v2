@@ -50,6 +50,12 @@
   `PULL_REQUEST_TEMPLATE.md`, filling the sections it can answer and keeping
   the rest for the reviewer, so the PR template check passes
   ([#154](https://github.com/Flow-Research/harnessy-v2/issues/154)).
+- `harnessy jarvis tasks priority` scores a task that has no reviewed evidence
+  from its stored owner, due date, importance, source and age, and applies its
+  stored pin. Before, each such task got rank 10000 with an unknown owner.
+  Reviewed evidence still replaces the stored facts for its task, and
+  `--apply` still refuses to write while an open task has no reviewed
+  evidence. `--owner-names` gives the names that mean "me".
 - The task store reader accepts an item without the nine optional fields and
   keeps small primitive keys that it does not know. A read does not rewrite
   the file. The tasks service sends the nine fields on every item, so a
@@ -212,6 +218,14 @@
   reports `accepted` (exit 0), or `rejected` or `needs_revision` (exit 2),
   records the decision so a re-run neither asks again nor notifies again, and
   reports `submitted` as before while the review is open.
+- `harnessy jarvis tasks focus` prints the open stored tasks in six ranked
+  groups: overdue, due today, chase, next up, needs attention and new. Each
+  row has a fixed reason code and a short reason phrase. `harnessy jarvis
+  tasks digest --slot morning|midday|evening|now` prints the reminder text
+  for one time of the day, as plain text or JSON. The two commands only read
+  the store and send nothing. `ownerNames` in the task sync config,
+  `HARNESSY_TASKS_OWNER_NAMES` or `--owner-names` give the names that mean
+  "me". See "Focus and digest" in `docs/tasks-local-store.md`.
 - `harnessy jarvis tasks edit`, `snooze`, `chased`, `pin` and `unpin` change
   one stored task. They write to the hosted store first and queue the change
   when it is not reachable. The tasks service adds `POST /v1/tasks/edit` and
