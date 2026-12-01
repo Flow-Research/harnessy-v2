@@ -94,14 +94,21 @@
   and sets `waitingOn` to that owner. A follow-up with no owner, or with the
   user as owner, stays `todo`. Follow-ups from action items get
   `captureKind: "action"`. The user's names come from `--owner-names`,
-  `fathom.owner_names`, `HARNESSY_TASKS_OWNER_NAMES` or the login name.
-- A meeting batch with Next Steps follow-ups or the fields `captureKind`,
-  `status`, `waitingOn`, `due` or `dueAuthority` needs the tasks service
-  capability `meeting-next-steps`. Against a service without it, the batch and
-  each later change wait in the queue (`heldBack`). Deploy the tasks service
-  before you install this version on a Mac with task sync, or set
-  `fathom.next_steps: false`. `POST /v1/followups/ingest` accepts at most 80
-  items (50 before).
+  `fathom.owner_names`, `ownerNames` in the tasks sync configuration or
+  `HARNESSY_TASKS_OWNER_NAMES`, plus the recorder of the meeting. With only
+  the login name, an owner whose first word is that name is the user, and the
+  poll says so one time.
+- New meeting notes have two more optional metadata lines, `- Recording:` and
+  `- Recorded By:`.
+- Next Steps follow-ups and the item fields `captureKind`, `status`,
+  `waitingOn`, `due` and `dueAuthority` need the tasks service capability
+  `meeting-next-steps`. Install order stays Mac first, then the service:
+  against a service without the capability the poll captures action items as
+  before, keeps the note in `meeting-capture-pending.json` and captures its
+  Next Steps after the service is deployed. `POST /v1/followups/ingest`
+  accepts at most 80 items (50 before) and refuses a date that does not
+  exist, a `waitingOn` without the status `waiting`, and a link that is not a
+  `fathom.video` address.
 
 ### Added
 
@@ -260,7 +267,8 @@
   status, due date and date phrase.
 - `harnessy jarvis tasks capture-note --note PATH [--apply]` captures the
   follow-ups of one imported note. It prints by default, stores with
-  `--apply`, and creates nothing on a second run.
+  `--apply`, and creates nothing on a second run. It reads the same settings
+  as the poll and refuses a file that is not an imported Fathom note.
 
 ### Fixed
 

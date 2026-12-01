@@ -113,11 +113,12 @@ Each follow-up has:
 
 ### What the poll reads under Next Steps
 
-The poll finds a heading that says "Next Steps", at any heading level and in
-upper case or lower case. A short title that starts or ends with these words
-is accepted too, for example "Next Steps & Timeline", "Next Step" or
-"Recommended Next Steps". A title has at most six words. A bold line or a bold
-bullet with such a title starts a section too. The section ends at the next
+The poll finds a heading that says "Next Steps" or "Next Step", at any heading
+level and in upper case or lower case. A plain suffix is accepted, for example
+"Next Steps & Timeline", "Next Steps and Owners" or "Next Steps: owners". A
+title has at most six words. A title with other words before "Next Steps" is
+a different section: "Roadmap & Next Steps" starts no section. A bold line or
+a bold bullet with such a title starts a section too. The section ends at the next
 heading of the same or a higher level. The poll reads only the summary of the
 note, not the title and not the metadata.
 
@@ -149,15 +150,19 @@ bullet below it, the group line is the commitment.
 
 The poll does not read these forms:
 
-- A heading where "Next Steps" is in the middle of a sentence.
+- A heading with other words before "Next Steps", or with "Next Steps" in a
+  sentence.
 - A bullet that has the words "Next Steps:" and a commitment on the same line.
 - A bullet below a commitment. The poll reads it as detail of that commitment.
 - A commitment in prose that names no owner.
 - The second line of a commitment that is written on two lines.
 
-The poll cannot always tell a name from a different word. "Budget: send the
-numbers" gives the owner "Budget", and the follow-up waits on "Budget". Change
-the owner with `harnessy jarvis tasks edit --id UUID --owner NAME`.
+The poll refuses an owner text that is a label or a possessive: "Budget",
+"Project Timeline", "Ada's team". The commitments below such a line have no
+owner. A follow-up with no owner has the status `todo` and its `owner` stays
+empty, so a page can show it as "owner not known" and not as yours. The poll
+cannot tell all words from names. If an owner is wrong, change it with
+`harnessy jarvis tasks edit --id UUID --owner NAME`.
 
 ### Owner and status
 
@@ -173,29 +178,43 @@ the owner with `harnessy jarvis tasks edit --id UUID --owner NAME`.
 The same rule applies to action items. The owner of an action item is the
 Fathom assignee.
 
-The poll must know your names to apply this rule. It uses the first of these
-that gives a name:
+The poll must know your names to apply this rule. The first of these sources
+that gives a name is used:
 
 1. `--owner-names "Name One,Name Two"` on the poll command.
 2. `fathom.owner_names` in the Jarvis configuration.
-3. The environment variable `HARNESSY_TASKS_OWNER_NAMES` (names with commas).
-4. Your login name (`FLOW_USER` or `USER`).
+3. `ownerNames` in the tasks sync configuration file
+   (`~/.config/harnessy/tasks-sync.json`).
+4. The environment variable `HARNESSY_TASKS_OWNER_NAMES` (names with commas).
 
 ```yaml
 fathom:
   owner_names: ["Ada Obi"]
 ```
 
-An owner is you only in these two cases:
+The poll adds the recorder of the meeting to these names. The recorder is the
+person whose Fathom account recorded the meeting (`recorded_by.name`), and
+that account is yours. The poll writes the name to the note as a
+`- Recorded By:` metadata line.
 
-- The owner text and a configured name are the same. Upper case and lower case
-  are equal.
-- The owner is one word, and it is the first word of a configured name that
-  has more words. "Ada" is you when "Ada Obi" is configured.
+With one or more names, an owner is you only in these two cases:
 
-Thus, if only your login name `ada` is known, the owner "Ada Obi" is not you
-and its follow-up has the status `waiting`. Set `fathom.owner_names` to the
-full name that Fathom shows for you.
+- The owner text and a name are the same. Upper case and lower case are equal.
+- The owner is one word, and it is the first word of a name that has more
+  words. "Ada" is you when "Ada Obi" is a name.
+
+If there is no configured name and no recorder, the poll has only your login
+name (`FLOW_USER` or `USER`). Then an owner whose first word is the login name
+is you: with the login name `ada`, "Ada Obi" is you. A different person with
+the same first name is then read as you, and that follow-up is `todo` and in
+view. The poll prints this line one time:
+
+```text
+Owner names are not configured; using the login name.
+```
+
+Set `fathom.owner_names` to stop this line. A stored follow-up is never
+changed by a later poll, so a wrong status stays until you edit it.
 
 ### Due dates
 
@@ -210,8 +229,11 @@ and 01:00 in Africa/Lagos, that is the day before the Lagos day.
 | --- | --- |
 | "today", "by EOD today" | The day of the meeting |
 | "tomorrow", "by tomorrow" | The day after the meeting |
-| "by Friday", "by Fri", "on Friday", "this Friday" | The next Friday after the meeting. If the meeting is on a Friday, the date is 7 days later. A short day name counts only after "by". |
+| "by Friday", "by Fri", "on Friday", "this Friday" | The next Friday after the meeting. A short day name counts only after "by". |
+| The same at a meeting on a Friday | 7 days later. With "EOD", "COB", "end of day" or "today" in the text ("by EOD Friday"), the day of the meeting. |
 | "next week" | The Monday after the meeting |
+| "next week (Thursday)", "Thursday next week" | The Thursday of the week after the meeting |
+| "by Wed 9 Dec", "on Wednesday, Dec 9" | 9 December, if that day is a Wednesday. If the day of the week does not agree, there is no date. |
 | "by end of week", "EOW" | The Friday of the week of the meeting. On a Saturday or a Sunday there is no date. |
 | "by Dec 5", "(Dec 5)", "due: December 5th", "Friday, Dec 5", "by 5 December" | The next such day on or after the meeting, not more than six months later. The month and day must follow "by", "on", "before", "until", "due", a colon, a comma or a bracket, or must end a clause. |
 | The same with a year, "Dec 5, 2026" | That day, if it is not before the meeting |
@@ -222,6 +244,11 @@ next month", "Q1", "in two weeks", "the 5th", "by next Friday" and "Tuesday
 next week". A day that describes a thing gives no date: "the Dec 20
 conference", "on Tuesday meeting notes". If a text has two phrases that give
 different days, there is no date. The poll does not guess.
+
+There is also no date when the text says that the day is not the deadline: a
+negation before the phrase in the same clause ("do not send on Friday", "not
+before Dec 5"), or "after", "until after" or "no earlier than" directly before
+it ("after Dec 5").
 
 A date from the text is not confirmed. The follow-up stores it with
 `dueAuthority: "candidate"`. The date does not count as a deadline until you
@@ -238,8 +265,11 @@ thing, the poll keeps only the action item. Two texts say the same thing when:
 
 - they are equal after the poll ignores upper case, punctuation, spaces, an
   owner name at the start and a "to" at the start, or
-- the action item contains the Next Steps text as full words, and the Next
-  Steps text has 20 characters or more.
+- the action item contains the Next Steps text as full words, the Next Steps
+  text has 20 characters or more, and the contained words end where a clause
+  of the action item ends. "Send the list to Bola" is not contained in "Send
+  the list to Bola's lawyer". A negation in the four words before the
+  contained words ("do not send ...") also keeps the two apart.
 
 A Next Steps text that contains the action item and has more words is kept,
 because the added words can be a second commitment ("... and book the call").
@@ -248,7 +278,8 @@ month names or two different owners. One action item replaces at most one
 Next Steps commitment. If the poll is not sure, it keeps the two follow-ups.
 
 If the action item has no owner and the Next Steps text names one, the
-follow-up of the action item gets that owner.
+follow-up of the action item gets that owner. If the Next Steps text has a
+date, the follow-up of the action item gets that date, as an unconfirmed date.
 
 ### Identity, and what the poll never does
 
@@ -307,10 +338,23 @@ harnessy jarvis tasks capture-note --note /absolute/path/to/note.md --apply
 it prints the follow-ups and writes nothing. With `--apply`, it stores them
 and sends them to the task service or to the queue, as the poll does. The
 command uses the `Fingerprint:` line of the note, so the identities are the
-same as in the poll and a second run adds nothing. A file with no
-`Fingerprint:` line is refused. Use `--owner-names` or
-`HARNESSY_TASKS_OWNER_NAMES` to give your names; this command does not read
-`fathom.owner_names`.
+same as in the poll and a second run adds nothing.
+
+The command reads the same settings as the poll: `fathom.owner_names`,
+`fathom.next_steps`, the other name sources and the `Recorded By:` line of the
+note. Use `--target` to name the project of the Jarvis configuration.
+
+The command does not trust the file. It refuses a file that:
+
+- is larger than 2 MB (`note_too_large`),
+- has no `## Metadata` section before `## Executive Summary`,
+- has no `Date:` line, or no `Fingerprint:` line of the form
+  `fathom:<digits>:<ISO time>`, in that section (`note_without_fingerprint`).
+
+The link of the follow-ups comes from the `- Recording:` metadata line. A note
+from before that line gets the first summary link that is exactly a Fathom
+share address. The title line is never read for a link. The action items are
+read only from the `## Action Items` section at the end of the note.
 
 ### Turn Next Steps capture off
 
@@ -331,20 +375,38 @@ replays the queue once through `POST /v1/followups/ingest`. If the VPS is not
 available, the queue keeps the changes for the next poll or for
 `harnessy jarvis tasks sync`.
 
-A batch with Next Steps commitments, or with the fields `captureKind`,
-`status`, `waitingOn`, `due` or `dueAuthority`, needs a task service that
-lists the capability `meeting-next-steps` in `GET /v1/health`. An older
-service does not store these fields. If the service does not list the
-capability, the sync does not send the batch. The batch and all later changes
-stay in the queue, in their order, and the sync result shows `heldBack`.
-Changes that are before the batch in the queue are sent. The follow-ups are in
-the local store during this time. After you deploy the newer service, the
-next sync sends the queue.
+The order of an upgrade is: install the new release on the Mac first, then
+deploy the task service. Follow-ups with Next Steps, or with the fields
+`captureKind`, `status`, `waitingOn`, `due` or `dueAuthority`, need a task
+service that lists the capability `meeting-next-steps` in `GET /v1/health`.
+An older service does not store these fields. The poll handles the time
+between the two steps:
 
-Thus, deploy the task service before you install this version on a Mac with
-task sync, or set `fathom.next_steps: false` until the service is deployed. A
-batch in the earlier form (action items only, `next_steps: false`) needs no
-capability and works with an older service.
+1. Before capture, the poll reads `GET /v1/health` one time. It does this only
+   when there is a note to capture. If the service gives no answer, the poll
+   uses the last answer, which it keeps in `tasks.json.service-capabilities.json`.
+   If there is no last answer, the poll acts as for an older service.
+2. If the service does not list the capability, the poll captures as the
+   release before this one did: open action items only, each with the status
+   `todo` and no newer field. Thus, the queue holds nothing that the service
+   cannot take, and all other task changes continue to sync.
+3. The poll adds the note to `meeting-capture-pending.json`, which is next to
+   `tasks.json` and has mode `0600`. The file holds the path and the
+   fingerprint of each note, and no meeting text. The poll prints the number
+   of pending notes.
+4. When a later poll finds that the service lists the capability, it first
+   captures the pending notes from their files, as `capture-note --apply`
+   does, and removes each note from the list after its capture. The action
+   items from step 2 keep their rows, because the identities are the same.
+   The Next Steps follow-ups are added.
+
+No manual step is necessary. A pending note stays in the list if its file is
+gone or changed; the poll output shows the number that stay.
+
+If a batch with the newer fields is in the queue and the service does not
+list the capability (for example after a service rollback), the sync does not
+send it. That batch and all later changes stay in the queue, in their order,
+and the sync result shows `heldBack`.
 
 When the daily brief is published, its "Delegated or Waiting" items become
 follow-ups that wait on the person named before the dash ("Name — action") or

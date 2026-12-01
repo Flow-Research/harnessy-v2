@@ -151,8 +151,9 @@ Install order: install a new release on the Mac first, then deploy the task
 service. The new Mac release works with the old service for every earlier
 operation. An old Mac release cannot install the items that the new service
 sends, so its commands fail after the write has arrived on the service.
-Meeting follow-ups from "Next Steps" are an exception: deploy the service
-first, or the meeting batches wait in the queue (see "Meeting follow-ups").
+Meeting follow-ups use the same order. Until the service is new, the poll
+captures action items as before and keeps the notes in a pending list (see
+"Meeting follow-ups").
 
 - **Timeout.** A request to the hosted store has 10 seconds. A slower answer
   counts as "not reachable": the change is applied to the cache and queued.
@@ -294,13 +295,22 @@ follow-ups, queues them when sync is configured, replays the queue one time
 and prints `result` and `tasksSync`. A second run creates nothing, because
 the identities come from the `Fingerprint:` line of the note. Refusals are
 `note_unreadable` and `note_without_fingerprint`. There is no command that
-captures all older notes.
+captures all older notes. Other refusals are `note_too_large` (more than 2
+MB). The command reads `fathom.owner_names` and `fathom.next_steps` from the
+Jarvis configuration of `--target`.
 
-A batch with Next Steps follow-ups or the newer fields needs the service
-capability `meeting-next-steps`. If the service does not list it, the batch
-waits in the queue with all later changes (`heldBack` in the sync result).
-Deploy the newer service, then sync. `fathom.next_steps: false` turns Next
-Steps capture off and gives batches that an older service accepts.
+Next Steps follow-ups and the newer fields need the service capability
+`meeting-next-steps`. The poll and `capture-note --apply` read
+`GET /v1/health` before capture. If the service does not list the capability,
+they capture the action items as the earlier release did, add the note to
+`meeting-capture-pending.json` (next to `tasks.json`, mode `0600`, paths and
+fingerprints only) and print the number of pending notes. A later poll
+captures the pending notes when the service lists the capability. No change
+waits in the queue for this reason, so other task changes continue to sync.
+`fathom.next_steps: false` turns Next Steps capture off.
+
+The poll keeps the last capabilities of the service in
+`tasks.json.service-capabilities.json`, for a pass with no connection.
 
 ## Close-out (for the 18:30 routine)
 
