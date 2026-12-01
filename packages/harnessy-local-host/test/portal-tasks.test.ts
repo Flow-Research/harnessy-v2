@@ -1280,9 +1280,11 @@ describe("the focus view of the tasks tile", () => {
 			expect(titles("nextUp")).toEqual(["Mine with no date"]);
 			expect(focus.counts).toMatchObject({ overdue: 1, dueToday: 1, chase: 1, mineOpen: 3, unplaced: 0 });
 			// A reminder that is only a line in its Markdown file is in the list, in no group, and in the count.
-			const markdownOnly = data.tasks.filter(
-				(row) => !row.inStore && row.status !== "done" && row.status !== "dropped",
+			// The count has the filter of the Mine tab: the user's open rows that do not wait on another person.
+			const markdownOnly = (data.tasks as unknown as ReadonlyArray<Row & { readonly mine: boolean }>).filter(
+				(row) => !row.inStore && row.mine && row.status === "todo",
 			);
+			expect(data.tasks.some((row) => !row.inStore && row.status === "waiting")).toBe(true);
 			expect(markdownOnly.some((row) => row.title.startsWith("Call the bank"))).toBe(true);
 			const placed = Object.values(focus.groups).flat();
 			expect(placed).toHaveLength(4);
@@ -1432,7 +1434,8 @@ describe("the focus view of the tasks tile", () => {
 					.find((row) => row.id === date),
 			).toMatchObject({ dateConfirmed: false, dueAuthority: "candidate", reason: "Yours, date unconfirmed" });
 
-			// Done, then Undo: the outcome `carried` reopens the item with its date.
+			// Done, then the outcome `carried`, which reopens the item with its date. (Undo on the page
+			// sends nothing: it cancels a Done that was not sent yet.)
 			let focus = await send({ action: "complete", id: finish });
 			expect(focusIds(focus, "overdue")).toEqual([]);
 			expect(find(remote, finish)).toMatchObject({ status: "done", outcome: "done" });
@@ -1483,7 +1486,7 @@ describe("the focus view of the tasks tile", () => {
 			expect(focusIds(focus, "chase")).toEqual([]);
 			expect(find(remote, chase)).toMatchObject({ chasedAt: DAY.today, chaseCount: 1, snoozedUntil: "2026-10-19" });
 
-			// Drop, then Undo. A row that was waiting gets its status back with a second change.
+			// Drop, then reopen. A reopened item that was waiting gets its status back with an edit.
 			focus = await send({ action: "outcome", id: drop, outcome: "dropped" });
 			expect(
 				Object.values(focus.groups)

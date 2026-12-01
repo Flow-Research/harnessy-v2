@@ -296,7 +296,10 @@ export const FocusSchema = Type.Object(
 			},
 			strict,
 		),
-		/** Open rows of the list that exist only as lines in Markdown files. They are in no group. */
+		/**
+		 * The user's open rows that exist only as lines in Markdown files and do not wait on another
+		 * person. They are in no group. The Mine tab shows them with Other sources on.
+		 */
 		otherSources: count,
 	},
 	strict,

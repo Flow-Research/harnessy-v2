@@ -293,8 +293,15 @@ export const readTaskFocus = (
 			later: [...built.groups.later],
 		},
 		counts: { ...built.counts },
-		otherSources: list.tasks.filter((task) => !task.inStore && task.status !== "done" && task.status !== "dropped")
-			.length,
+		// The same rows as the Mine tab shows with Other sources on, less the stored ones.
+		otherSources: list.tasks.filter(
+			(task) =>
+				!task.inStore &&
+				task.mine &&
+				task.status !== "done" &&
+				task.status !== "dropped" &&
+				task.status !== "waiting",
+		).length,
 	};
 };
 
