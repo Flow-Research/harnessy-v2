@@ -19,18 +19,25 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 
+import { parseFathomNote } from "../jarvis/fathom/import-notes.ts";
 import {
 	appendCloseoutNote,
 	applyMutation,
 	type CloseoutEntry,
+	captureMeetingFollowups,
+	defaultMeetingOwnerNames,
 	defaultTasksFile,
 	type FollowupInput,
 	type FollowupView,
+	flushTasksQueue,
 	followupsForView,
 	ingestBriefFile,
 	lagosCalendarDate,
+	type MeetingFollowupNote,
 	parseTaskEdit,
+	planMeetingCapture,
 	type ResolveEntry,
+	renderMeetingNotePlan,
 	resolveSyncConfig,
 	snoozeDay,
 	syncTasks,
@@ -889,6 +896,94 @@ export const jarvisTasksSyncCommand = Command.make(
 		}),
 );
 
+const ownerNamesOption = Options.String("owner-names").pipe(
+	Options.optional,
+	Options.withDescription(
+		'Comma-separated names that mean "me" in an owner field. Default: HARNESSY_TASKS_OWNER_NAMES, then the login name.',
+	),
+);
+
+/** Names from `--owner-names`, or the default when the option is absent or empty. */
+const ownerNamesFrom = (value: Option.Option<string>): ReadonlyArray<string> => {
+	const given = (Option.getOrUndefined(value) ?? "")
+		.split(",")
+		.map((name) => name.trim())
+		.filter((name) => name.length > 0);
+	return given.length > 0 ? given : defaultMeetingOwnerNames();
+};
+
+/**
+ * Capture the follow-ups of one existing meeting note: its action items and
+ * the commitments under "Next Steps". The ids come from the note's own
+ * `Fingerprint:` line, as in the poll, so a second run creates nothing.
+ */
+export const jarvisTasksCaptureNoteCommand = Command.make(
+	"capture-note",
+	{
+		...shared,
+		note: Options.String("note").pipe(
+			Options.withDescription("Path of one meeting note that the Fathom import wrote."),
+		),
+		apply: Options.Boolean("apply").pipe(
+			Options.withDefault(false),
+			Options.withDescription("Store the follow-ups. Without this option the command only prints them."),
+		),
+		dryRun: Options.Boolean("dry-run").pipe(
+			Options.withDefault(false),
+			Options.withDescription(
+				"Print the follow-ups and store nothing. This is the default, and it wins over --apply.",
+			),
+		),
+		ownerNames: ownerNamesOption,
+	},
+	({ homeRoot, stateDir, tasksFile, endpoint, tokenFile, syncConfig, note, apply, dryRun, ownerNames }) =>
+		runAsync(async () => {
+			const file = resolveFile(homeRoot, stateDir, tasksFile);
+			// The same spelling of the path as the poll stores: resolved, with links not followed.
+			const path = resolve(note);
+			const content = Result.getOrUndefined(Result.try(() => readFileSync(path, "utf8")));
+			if (content === undefined) throw new TaskRefused("note_unreadable");
+			const parsed = parseFathomNote(content);
+			// Without the fingerprint line the ids of the poll cannot be derived, so nothing is captured.
+			if (parsed === null)
+				throw new TaskRefused(
+					"note_without_fingerprint",
+					"The note has no Fingerprint or Date metadata line. Only notes that the Fathom import wrote can be captured.",
+				);
+			const followupNote: MeetingFollowupNote = { path, ...parsed };
+			const names = ownerNamesFrom(ownerNames);
+			const [plan] = planMeetingCapture([followupNote], { tasksFile: file, ownerNames: names });
+			const report = {
+				note: { path, title: parsed.title, date: parsed.date, fingerprint: parsed.fingerprint },
+				ownerNames: names,
+				lines: renderMeetingNotePlan(plan!),
+				items: plan!.items.map(({ item, dueText, state }) => ({
+					state,
+					id: item.id,
+					kind: item.captureKind ?? "action",
+					title: item.title,
+					owner: item.owner,
+					status: item.status ?? "todo",
+					due: item.due ?? null,
+					dueAuthority: item.dueAuthority ?? null,
+					dueText,
+				})),
+				duplicates: plan!.duplicates,
+				suggestions: plan!.suggestions,
+			};
+			if (!apply || dryRun) return { mode: "dry-run", ...report };
+			const config = configFrom(endpoint, tokenFile, syncConfig);
+			const store = { tasksFile: file, ...(config === undefined ? {} : { syncConfig: config }) };
+			const result = captureMeetingFollowups([followupNote], { ...store, ownerNames: names });
+			const tasksSync = await flushTasksQueue(store);
+			return { mode: "applied", ...report, result, tasksSync };
+		}),
+).pipe(
+	Command.withDescription(
+		"Capture the follow-ups of one existing meeting note (action items and Next Steps). Prints by default; --apply stores them. Closes nothing.",
+	),
+);
+
 export const jarvisTasksRejectedListCommand = Command.make(
 	"list",
 	{ homeRoot: homeRootOption, stateDir: stateDirOption, tasksFile: tasksFileOption },
@@ -999,6 +1094,7 @@ export const jarvisTasksCommand = Command.make("tasks").pipe(
 		jarvisTasksCloseoutCommand,
 		jarvisFollowupCommand,
 		jarvisTasksSyncCommand,
+		jarvisTasksCaptureNoteCommand,
 		jarvisTasksRejectedCommand,
 		jarvisTasksQueueCommand,
 		taskPriorityCommand,
