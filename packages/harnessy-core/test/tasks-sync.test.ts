@@ -5,11 +5,12 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-
+import { flushTasksQueue } from "../src/jarvis/tasks/capture.ts";
 import { startTasksHttpServer, type TasksHttpServer } from "../src/jarvis/tasks/http.ts";
-import { TaskRefused, TasksState } from "../src/jarvis/tasks/store.ts";
+import { TASK_PERMANENT_REFUSAL_CODES, TaskRefused, TasksState } from "../src/jarvis/tasks/store.ts";
 import {
 	applyMutation,
+	applyQueuedLocally,
 	createFetchTransport,
 	defaultQueuePath,
 	defaultRejectedPath,
@@ -325,33 +326,108 @@ describe("capability handshake", () => {
 	});
 	const edit: QueuedMutation = { op: "edit", id: ID, set: { owner: "Ada" } };
 
-	it("keeps the whole queue and reports service_too_old when the service does not list the capability", async () => {
-		const { localFile, tokenFile } = await start();
+	/** A real service that answers like the old release: no capabilities, and no edit or promote route. */
+	const oldServiceOver = (calls: string[]): TasksTransport => ({
+		request: async (request) => {
+			calls.push(`${request.method} ${request.path}`);
+			if (request.path === "/v1/health") return { status: 200, body: { ok: true } };
+			if (request.path === "/v1/tasks/edit" || request.path === "/v1/tasks/promote")
+				return { status: 404, body: { ok: false, error: "not_found" } };
+			return fetchTransport.request(request);
+		},
+	});
+	const OTHER = "abababab-abab-4bab-8bab-abababababab";
+
+	it("replays the queue up to the first mutation that the service cannot take, and holds back the rest", async () => {
+		const { server, remoteFile, localFile, tokenFile } = await start();
+		const config = { endpoint: server.url, tokenFile };
 		const state = new TasksState(localFile);
 		const queuePath = defaultQueuePath(localFile);
+		const later: QueuedMutation = { op: "add", fields: { id: OTHER, title: "After the edit" } };
 		state.add({ id: ID, title: "Queued add" });
 		enqueueMutation(queuePath, { op: "add", fields: { id: ID, title: "Queued add" } }, state);
 		state.edit(ID, { owner: "Ada" });
 		enqueueMutation(queuePath, edit, state);
-		const queued = readFileSync(queuePath, "utf8");
-		const cache = readFileSync(localFile, "utf8");
+		state.add({ id: OTHER, title: "After the edit" });
+		enqueueMutation(queuePath, later, state);
 		const calls: string[] = [];
-		const failed = await syncTasks({
-			tasksFile: localFile,
-			config: { endpoint: "http://127.0.0.1:9", tokenFile },
-			transport: oldService(calls),
-		}).then(
-			() => undefined,
-			(error: unknown) => error,
-		);
-		expect(failed).toBeInstanceOf(TaskServiceTooOld);
-		expect(failed).toBeInstanceOf(TaskRefused);
-		expect(failed).toMatchObject({ code: "service_too_old", missing: ["edit"] });
-		expect((failed as Error).message).toContain("edit");
-		expect(calls).toEqual(["GET /v1/health"]);
-		expect(readFileSync(queuePath, "utf8")).toBe(queued);
-		expect(readFileSync(localFile, "utf8")).toBe(cache);
+		const synced = await syncTasks({ tasksFile: localFile, config, transport: oldServiceOver(calls) });
+		expect(synced).toMatchObject({
+			ok: true,
+			replayed: 1,
+			remaining: 2,
+			rejected: 0,
+			heldBack: { count: 2, missing: ["edit"] },
+		});
+		expect(calls.filter((call) => call === "GET /v1/health")).toHaveLength(1);
+		expect(calls).not.toContain("POST /v1/tasks/edit");
+		// The service has the first add. The edit and the add after it wait, in their order.
+		expect(new TasksState(remoteFile).read().items.map((item) => [item.title, item.owner])).toEqual([
+			["Queued add", null],
+		]);
+		expect(readQueue(queuePath).items).toEqual([edit, later]);
+		// The cache is the pulled copy with the waiting changes applied again.
+		expect(new TasksState(localFile).read().items.map((item) => [item.title, item.owner])).toEqual([
+			["Queued add", "Ada"],
+			["After the edit", null],
+		]);
 		expect(existsSync(defaultRejectedPath(localFile))).toBe(false);
+		expect(lastSuccessfulSync(localFile)).toBeNull();
+
+		// After the service is upgraded, the rest goes through.
+		const done = await syncTasks({ tasksFile: localFile, config });
+		expect(done).toMatchObject({ replayed: 2, remaining: 0, rejected: 0 });
+		expect(done.heldBack).toBeUndefined();
+		expect(new TasksState(remoteFile).read().items.map((item) => [item.title, item.owner])).toEqual([
+			["Queued add", "Ada"],
+			["After the edit", null],
+		]);
+	});
+
+	it("does not block an unrelated write when the queue holds an edit for an old service", async () => {
+		const { server, remoteFile, localFile, tokenFile } = await start();
+		const config = { endpoint: server.url, tokenFile };
+		const state = new TasksState(localFile);
+		const queuePath = defaultQueuePath(localFile);
+		state.add({ id: ID, title: "Cached" });
+		enqueueMutation(queuePath, { op: "add", fields: { id: ID, title: "Cached" } }, state);
+		state.edit(ID, { owner: "Ada" });
+		enqueueMutation(queuePath, edit, state);
+		const calls: string[] = [];
+		const added = await applyMutation({
+			tasksFile: localFile,
+			config,
+			transport: oldServiceOver(calls),
+			mutation: { op: "add", fields: { id: OTHER, title: "Unrelated add" } },
+			applyLocal: (local) => local.add({ id: OTHER, title: "Unrelated add" }),
+		});
+		// It stays behind the waiting edit, so it is applied to the cache and queued. Nothing is thrown.
+		expect(added).toMatchObject({ mode: "queued", rejected: 0, heldBack: { count: 2, missing: ["edit"] } });
+		const outcome = await applyMutation({
+			tasksFile: localFile,
+			config,
+			transport: oldServiceOver(calls),
+			mutation: { op: "outcome", id: ID, outcome: "done" },
+			applyLocal: (local) => local.applyOutcome(ID, "done"),
+		});
+		expect(outcome).toMatchObject({ mode: "queued", heldBack: { count: 3, missing: ["edit"] } });
+		expect(calls.every((call) => call === "GET /v1/health")).toBe(true);
+		expect(new TasksState(localFile).read().items.map((item) => [item.title, item.status])).toEqual([
+			["Cached", "done"],
+			["Unrelated add", "todo"],
+		]);
+		expect(readQueue(queuePath).items.map((item) => item.op)).toEqual(["add", "edit", "add", "outcome"]);
+		expect(new TasksState(remoteFile).read().items).toHaveLength(0);
+		// A sync sends what the old service can take and reports the rest.
+		const synced = await syncTasks({ tasksFile: localFile, config, transport: oldServiceOver(calls) });
+		expect(synced).toMatchObject({ replayed: 1, remaining: 3, heldBack: { count: 3, missing: ["edit"] } });
+		// With the upgraded service, everything arrives in order.
+		await syncTasks({ tasksFile: localFile, config });
+		expect(new TasksState(remoteFile).read().items.map((item) => [item.title, item.owner, item.status])).toEqual([
+			["Cached", "Ada", "done"],
+			["Unrelated add", null, "todo"],
+		]);
+		expect(new TasksState(localFile).read()).toEqual(new TasksState(remoteFile).read());
 	});
 
 	it("refuses a new edit or promote against an old service without a local write", async () => {
@@ -384,6 +460,7 @@ describe("capability handshake", () => {
 					throw new Error("must not apply locally");
 				},
 			});
+			await expect(applied).rejects.toBeInstanceOf(TaskServiceTooOld);
 			await expect(applied).rejects.toMatchObject({ code: "service_too_old", missing: [mutation.op] });
 			expect(calls).toEqual(["GET /v1/health"]);
 		}
@@ -542,16 +619,24 @@ describe("rejected mutations", () => {
 		expect(readRejected(defaultRejectedPath(localFile)).items).toMatchObject([{ code: "task_missing" }]);
 	});
 
-	it("keeps the queue for a failure that a retry can solve", async () => {
-		const transient: Array<{ status: number; body: { ok: false; error?: string; unparsed?: boolean } }> = [
+	it("keeps the queue for every failure that is not a known permanent refusal", async () => {
+		const answers: Array<{ status: number; body: { ok: false; error?: string; unparsed?: boolean } }> = [
 			{ status: 500, body: { ok: false, error: "unwritable" } },
+			{ status: 500, body: { ok: false, error: "failed" } },
 			{ status: 423, body: { ok: false, error: "tasks_busy" } },
 			{ status: 502, body: { ok: false, error: "invalid_body", unparsed: true } },
 			// A proxy can answer 404 with a page that is not from the task service.
 			{ status: 404, body: { ok: false, error: "invalid_body", unparsed: true } },
 			{ status: 400, body: { ok: false } },
+			// A 400 with a code that is not on the list: an older service sent `failed` this way.
+			{ status: 400, body: { ok: false, error: "failed" } },
+			{ status: 400, body: { ok: false, error: "a_code_from_a_later_version" } },
+			{ status: 400, body: { ok: false, error: "revision_required" } },
+			{ status: 404, body: { ok: false, error: "not_found" } },
+			// A permanent code with a server status is not trusted either.
+			{ status: 500, body: { ok: false, error: "task_missing" } },
 		];
-		for (const answer of transient) {
+		for (const answer of answers) {
 			const { localFile, tokenFile } = await start();
 			const state = new TasksState(localFile);
 			const queuePath = defaultQueuePath(localFile);
@@ -564,22 +649,276 @@ describe("rejected mutations", () => {
 			await expect(
 				syncTasks({ tasksFile: localFile, config: { endpoint: "http://127.0.0.1:9", tokenFile }, transport }),
 				JSON.stringify(answer),
-			).rejects.toBeInstanceOf(TaskRefused);
-			expect(readQueue(queuePath).items).toHaveLength(2);
+			).rejects.toThrow();
+			expect(readQueue(queuePath).items, JSON.stringify(answer)).toHaveLength(2);
 			expect(existsSync(defaultRejectedPath(localFile))).toBe(false);
 		}
 	});
 
-	it("does not remove a refused mutation from the queue when the rejected file cannot be read", async () => {
-		const { server, localFile, tokenFile } = await start();
+	it("moves the mutation for each code on the permanent list", async () => {
+		expect(TASK_PERMANENT_REFUSAL_CODES.size).toBe(27);
+		for (const code of TASK_PERMANENT_REFUSAL_CODES) {
+			const { localFile, tokenFile } = await start();
+			const queuePath = defaultQueuePath(localFile);
+			enqueueMutation(queuePath, { op: "resolve", id: MISSING, note: null }, new TasksState(localFile));
+			const transport: TasksTransport = {
+				request: async ({ method }) =>
+					method === "GET"
+						? { status: 200, body: { ok: true, revision: 0, items: [] } }
+						: { status: code === "task_missing" ? 404 : 400, body: { ok: false, error: code } },
+			};
+			const synced = await syncTasks({
+				tasksFile: localFile,
+				config: { endpoint: "http://127.0.0.1:9", tokenFile },
+				transport,
+			});
+			expect(synced, code).toMatchObject({ rejected: 1, remaining: 0 });
+			expect(readRejected(defaultRejectedPath(localFile)).items).toMatchObject([{ code }]);
+		}
+	});
+
+	it("treats a proxy error page as not reachable, so an add is applied locally and queued", async () => {
+		const { localFile, tokenFile } = await start();
+		for (const failOn of ["GET", "POST"]) {
+			const transport: TasksTransport = {
+				request: async ({ method }) =>
+					method === failOn
+						? { status: 502, body: { ok: false, error: "invalid_body", unparsed: true } }
+						: { status: 200, body: { ok: true, revision: 0, items: [] } },
+			};
+			const id = failOn === "GET" ? A : B;
+			const applied = await applyMutation({
+				tasksFile: localFile,
+				config: { endpoint: "http://127.0.0.1:9", tokenFile },
+				transport,
+				mutation: { op: "add", fields: { id, title: `Behind a bad proxy (${failOn})` } },
+				applyLocal: (state) => state.add({ id, title: `Behind a bad proxy (${failOn})` }),
+			});
+			expect(applied.mode, failOn).toBe("queued");
+		}
+		expect(new TasksState(localFile).read().items).toHaveLength(2);
+		expect(readQueue(defaultQueuePath(localFile)).items).toHaveLength(2);
+		expect(existsSync(defaultRejectedPath(localFile))).toBe(false);
+	});
+
+	it("removes a rejected entry when the same mutation later succeeds", async () => {
+		const { server, remoteFile, localFile, tokenFile } = await start();
+		const config = { endpoint: server.url, tokenFile };
+		const state = new TasksState(localFile);
 		const queuePath = defaultQueuePath(localFile);
-		writeFileSync(defaultRejectedPath(localFile), "not json");
-		enqueueMutation(queuePath, { op: "resolve", id: MISSING, note: null }, new TasksState(localFile));
-		await expect(
-			syncTasks({ tasksFile: localFile, config: { endpoint: server.url, tokenFile } }),
-		).rejects.toMatchObject({ code: "invalid_rejected" });
-		expect(readQueue(queuePath).items).toHaveLength(1);
-		expect(readFileSync(defaultRejectedPath(localFile), "utf8")).toBe("not json");
+		const add: QueuedMutation = { op: "add", fields: { id: A, title: "First" } };
+		const other: QueuedMutation = { op: "resolve", id: MISSING, note: null };
+		// As after a crash between the two writes: the entry exists and the mutation is still in the queue.
+		const entry = (mutation: QueuedMutation) => ({
+			mutation,
+			code: "task_missing",
+			message: "old",
+			at: "2026-12-01T09:00:00.000Z",
+		});
+		writeFileSync(defaultRejectedPath(localFile), JSON.stringify({ version: 1, items: [entry(add), entry(other)] }));
+		enqueueMutation(queuePath, add, state);
+		const synced = await syncTasks({ tasksFile: localFile, config });
+		expect(synced).toMatchObject({ replayed: 1, rejected: 0, remaining: 0 });
+		expect(new TasksState(remoteFile).read().items).toHaveLength(1);
+		expect(readRejected(defaultRejectedPath(localFile)).items).toEqual([entry(other)]);
+		// When the last entry succeeds, the file goes away.
+		writeFileSync(defaultRejectedPath(localFile), JSON.stringify({ version: 1, items: [entry(add)] }));
+		const applied = await applyMutation({
+			tasksFile: localFile,
+			config,
+			mutation: add,
+			applyLocal: () => {
+				throw new Error("unexpected local fallback");
+			},
+		});
+		expect(applied).toMatchObject({ mode: "remote", rejected: 0 });
+		expect(existsSync(defaultRejectedPath(localFile))).toBe(false);
+	});
+
+	it("sets a damaged rejected file aside, records the new refusal and does not resend applied mutations", async () => {
+		const { server, remoteFile, localFile, tokenFile } = await start();
+		const config = { endpoint: server.url, tokenFile };
+		const queuePath = defaultQueuePath(localFile);
+		const rejectedPath = defaultRejectedPath(localFile);
+		const state = new TasksState(localFile);
+		writeFileSync(rejectedPath, "not json");
+		enqueueMutation(queuePath, { op: "add", fields: { id: A, title: "First" } }, state);
+		enqueueMutation(queuePath, { op: "resolve", id: MISSING, note: null }, state);
+		const synced = await syncTasks({ tasksFile: localFile, config });
+		expect(synced).toMatchObject({ replayed: 1, rejected: 1, remaining: 0 });
+		const quarantined = synced.rejectedQuarantined!;
+		expect(basename(quarantined)).toMatch(/^local\.json\.sync-rejected\.damaged-\d{8}T\d{9}Z\.json$/u);
+		expect(readFileSync(quarantined, "utf8")).toBe("not json");
+		expect(readRejected(rejectedPath).items).toMatchObject([{ code: "task_missing" }]);
+		expect(readQueue(queuePath).items).toHaveLength(0);
+		// The applied add is not sent again.
+		const posts: string[] = [];
+		const transport: TasksTransport = {
+			request: async (request) => {
+				if (request.method === "POST") posts.push(request.path);
+				return fetchTransport.request(request);
+			},
+		};
+		const again = await syncTasks({ tasksFile: localFile, config, transport });
+		expect(again).toMatchObject({ replayed: 0, rejected: 0 });
+		expect(again.rejectedQuarantined).toBeUndefined();
+		expect(posts).toEqual([]);
+		expect(new TasksState(remoteFile).read().items).toHaveLength(1);
+	});
+
+	it("returns the rejected count from applyMutation and from the queue flush of the capture jobs", async () => {
+		const { server, localFile, tokenFile } = await start();
+		const config = { endpoint: server.url, tokenFile };
+		const state = new TasksState(localFile);
+		const queuePath = defaultQueuePath(localFile);
+		enqueueMutation(queuePath, { op: "resolve", id: MISSING, note: null }, state);
+		const applied = await applyMutation({
+			tasksFile: localFile,
+			config,
+			mutation: { op: "add", fields: { id: A, title: "Direct" } },
+			applyLocal: () => {
+				throw new Error("unexpected local fallback");
+			},
+		});
+		expect(applied).toMatchObject({ mode: "remote", rejected: 1 });
+		enqueueMutation(queuePath, { op: "outcome", id: MISSING, outcome: "done" }, state);
+		enqueueMutation(queuePath, { op: "add", fields: { id: B, title: "Captured" } }, state);
+		expect(await flushTasksQueue({ tasksFile: localFile, syncConfig: config })).toEqual({
+			state: "synced",
+			replayed: 1,
+			remaining: 0,
+			rejected: 1,
+		});
+		expect(readRejected(defaultRejectedPath(localFile)).items).toHaveLength(2);
+	});
+});
+
+describe("replay after a lost answer, and two syncs at once", () => {
+	it("does not duplicate or repeat a change when the service applied it and the answer timed out", async () => {
+		const { server, remoteFile, localFile, tokenFile } = await start();
+		const config = { endpoint: server.url, tokenFile };
+		const id = "e5e5e5e5-e5e5-4e5e-8e5e-e5e5e5e5e5e5";
+		const followupId = "f6f6f6f6-f6f6-4f6f-8f6f-f6f6f6f6f6f6";
+		/** The service gets each new change and applies it; the client then sees a timeout, once for each change. */
+		const lost = new Set<string>();
+		const lossy: TasksTransport = {
+			request: async (request) => {
+				const response = await fetchTransport.request(request);
+				const key = `${request.path} ${JSON.stringify(request.body)}`;
+				if (request.method === "POST" && !lost.has(key)) {
+					lost.add(key);
+					expect(response.body.ok).toBe(true);
+					throw new DOMException("The operation timed out.", "TimeoutError");
+				}
+				return response;
+			},
+		};
+		const today = new Date().toISOString().slice(0, 10);
+		const steps: Array<{ mutation: QueuedMutation; applyLocal: (state: TasksState) => unknown }> = [
+			{
+				mutation: { op: "add", fields: { id, title: "Minted id", due: "2026-12-05" } },
+				applyLocal: (state) => state.add({ id, title: "Minted id", due: "2026-12-05" }),
+			},
+			{
+				mutation: { op: "addFollowup", fields: { id: followupId, title: "Follow-up", owner: "Ada" } },
+				applyLocal: (state) => state.addFollowup({ id: followupId, title: "Follow-up", owner: "Ada" }),
+			},
+			{
+				mutation: { op: "edit", id: followupId, set: { chased: today, importance: "I2" } },
+				applyLocal: (state) => state.edit(followupId, { chased: today, importance: "I2" }),
+			},
+			{
+				mutation: { op: "outcome", id, outcome: "delegated", owner: "Seyi" },
+				applyLocal: (state) => state.applyOutcome(id, "delegated", { owner: "Seyi" }),
+			},
+			{
+				mutation: { op: "resolve", id: followupId, note: "Paid." },
+				applyLocal: (state) => state.resolve(followupId, "Paid."),
+			},
+		];
+		for (const step of steps) {
+			const applied = await applyMutation({ tasksFile: localFile, config, transport: lossy, ...step });
+			expect(applied.mode).toBe("queued");
+		}
+		// The service already has every change, and the queue still holds all five.
+		const before = new TasksState(remoteFile).read();
+		expect(before.items).toHaveLength(2);
+		expect(readQueue(defaultQueuePath(localFile)).items).toHaveLength(5);
+		const synced = await syncTasks({ tasksFile: localFile, config });
+		expect(synced).toMatchObject({ replayed: 5, rejected: 0, remaining: 0 });
+		const after = new TasksState(remoteFile).read();
+		// No second item, no second count, no moved times: the replay changed nothing on the service.
+		expect(after).toEqual(before);
+		expect(
+			after.items.map((item) => [item.title, item.status, item.owner, item.chaseCount, item.resolution]),
+		).toEqual([
+			["Minted id", "waiting", "Seyi", 0, null],
+			["Follow-up", "done", "Ada", 1, "Paid."],
+		]);
+		expect(new TasksState(localFile).read()).toEqual(after);
+		expect(existsSync(defaultRejectedPath(localFile))).toBe(false);
+	});
+
+	it("keeps every queued mutation and whole files when two syncs run at the same time", async () => {
+		const { server, remoteFile, localFile, tokenFile } = await start();
+		const config = { endpoint: server.url, tokenFile };
+		const state = new TasksState(localFile);
+		const queuePath = defaultQueuePath(localFile);
+		const ids = Array.from({ length: 6 }, (_, index) => `0000000${index}-0000-4000-8000-000000000000`);
+		for (const id of ids.slice(0, 4)) {
+			await applyMutation({
+				tasksFile: localFile,
+				config: { endpoint: "http://127.0.0.1:1", tokenFile },
+				mutation: { op: "add", fields: { id, title: `Queued ${id.slice(7, 8)}` } },
+				applyLocal: (local) => local.add({ id, title: `Queued ${id.slice(7, 8)}` }),
+			});
+		}
+		// Two more changes are queued while both syncs are in flight.
+		let posts = 0;
+		const transport: TasksTransport = {
+			request: async (request) => {
+				if (request.method === "POST") {
+					posts += 1;
+					const late = posts === 2 ? ids[4] : posts === 5 ? ids[5] : undefined;
+					if (late !== undefined)
+						applyQueuedLocally(state, () => {
+							state.add({ id: late, title: `Queued ${late.slice(7, 8)}` });
+							enqueueMutation(
+								queuePath,
+								{ op: "add", fields: { id: late, title: `Queued ${late.slice(7, 8)}` } },
+								state,
+							);
+						});
+				}
+				return fetchTransport.request(request);
+			},
+		};
+		const results = await Promise.allSettled([
+			syncTasks({ tasksFile: localFile, config, transport }),
+			syncTasks({ tasksFile: localFile, config, transport }),
+		]);
+		// Two replays can collide on the revision. A sync that loses the race twice stops with a
+		// conflict that the next sync solves; it must not fail in another way.
+		for (const result of results)
+			if (result.status === "rejected") expect(result.reason).toMatchObject({ code: "stale_revision" });
+		// Both files are whole JSON documents.
+		expect(() => JSON.parse(readFileSync(localFile, "utf8"))).not.toThrow();
+		const titles = (file: string) =>
+			new TasksState(file)
+				.read()
+				.items.map((item) => item.title)
+				.sort();
+		const all = ids.map((id) => `Queued ${id.slice(7, 8)}`);
+		// Nothing queued is lost: each change is on the service or still in the queue, and all are in the cache.
+		expect(titles(localFile)).toEqual(all);
+		const waiting = readQueue(queuePath).items.map((item) => (item.op === "add" ? item.fields.title : item.op));
+		expect([...new Set([...titles(remoteFile), ...waiting])].sort()).toEqual(all);
+		await syncTasks({ tasksFile: localFile, config });
+		expect(titles(remoteFile)).toEqual(all);
+		expect(new TasksState(remoteFile).read().items).toHaveLength(6);
+		expect(new TasksState(localFile).read()).toEqual(new TasksState(remoteFile).read());
+		expect(readQueue(queuePath).items).toHaveLength(0);
+		expect(readdirSync(dirname(localFile)).filter((name) => name.includes(".pre-sync-"))).toEqual([]);
 	});
 });
 
@@ -622,6 +961,99 @@ describe("safety copy before a snapshot replaces unqueued local changes", () => 
 		// The next sync finds the cache as the last sync left it.
 		await syncTasks({ tasksFile: localFile, config });
 		expect(copies(localFile)).toHaveLength(1);
+	});
+
+	it("copies a direct change even when the queue holds other work", async () => {
+		const { server, remoteFile, localFile, tokenFile } = await start();
+		const config = { endpoint: server.url, tokenFile };
+		const kept = new TasksState(remoteFile).add({ title: "On the VPS" });
+		await syncTasks({ tasksFile: localFile, config });
+		// The portal of today writes to the cache directly: one item done and one item added.
+		const state = new TasksState(localFile);
+		state.applyOutcome(kept.id, "done");
+		state.add({ title: "Typed in the portal, never queued" });
+		const unqueued = readFileSync(localFile);
+		// A capture job then queues its own change and starts the sync.
+		const queuedId = "c3c3c3c3-c3c3-4c3c-8c3c-c3c3c3c3c3c3";
+		enqueueMutation(defaultQueuePath(localFile), { op: "add", fields: { id: queuedId, title: "Queued" } }, state);
+		const synced = await syncTasks({ tasksFile: localFile, config });
+		expect(synced).toMatchObject({ replayed: 1, remaining: 0 });
+		expect(new TasksState(localFile).read().items.map((item) => [item.title, item.status])).toEqual([
+			["On the VPS", "todo"],
+			["Queued", "todo"],
+		]);
+		const made = copies(localFile);
+		expect(made).toHaveLength(1);
+		expect(readFileSync(join(dirname(localFile), made[0]!)).equals(unqueued)).toBe(true);
+	});
+
+	it("copies when a direct change comes before or after a queued change", async () => {
+		const offlineAdd = (file: string, tokenFile: string, id: string) =>
+			applyMutation({
+				tasksFile: file,
+				config: { endpoint: "http://127.0.0.1:1", tokenFile },
+				mutation: { op: "add", fields: { id, title: "Queued offline" } },
+				applyLocal: (state) => state.add({ id, title: "Queued offline" }),
+			});
+		for (const order of ["direct first", "queued first"]) {
+			const { server, remoteFile, localFile, tokenFile } = await start();
+			const config = { endpoint: server.url, tokenFile };
+			new TasksState(remoteFile).add({ title: "On the VPS" });
+			await syncTasks({ tasksFile: localFile, config });
+			if (order === "direct first") new TasksState(localFile).add({ title: "Direct" });
+			await offlineAdd(localFile, tokenFile, "c3c3c3c3-c3c3-4c3c-8c3c-c3c3c3c3c3c3");
+			if (order === "queued first") new TasksState(localFile).add({ title: "Direct" });
+			await syncTasks({ tasksFile: localFile, config });
+			expect(copies(localFile), order).toHaveLength(1);
+			expect(readFileSync(join(dirname(localFile), copies(localFile)[0]!), "utf8")).toContain("Direct");
+			expect(new TasksState(localFile).read().items.map((item) => item.title)).toEqual([
+				"On the VPS",
+				"Queued offline",
+			]);
+		}
+	});
+
+	it("makes no copy for syncs of queued changes only, however many", async () => {
+		const { server, remoteFile, localFile, tokenFile } = await start();
+		const config = { endpoint: server.url, tokenFile };
+		const offline = { endpoint: "http://127.0.0.1:1", tokenFile };
+		for (let round = 0; round < 4; round += 1) {
+			const id = `1000000${round}-0000-4000-8000-000000000000`;
+			await applyMutation({
+				tasksFile: localFile,
+				config: offline,
+				mutation: { op: "add", fields: { id, title: `Queued ${round}` } },
+				applyLocal: (state) => state.add({ id, title: `Queued ${round}` }),
+			});
+			await applyMutation({
+				tasksFile: localFile,
+				config: offline,
+				mutation: { op: "edit", id, set: { owner: "Ada" } },
+				applyLocal: (state) => state.edit(id, { owner: "Ada" }),
+			});
+			// One sync replays a part of the queue while a new change arrives; the next one finishes.
+			let inserted = false;
+			const lateId = `2000000${round}-0000-4000-8000-000000000000`;
+			const transport: TasksTransport = {
+				request: async (request) => {
+					if (request.method === "POST" && !inserted) {
+						inserted = true;
+						await applyMutation({
+							tasksFile: localFile,
+							config: offline,
+							mutation: { op: "add", fields: { id: lateId, title: `Late ${round}` } },
+							applyLocal: (state) => state.add({ id: lateId, title: `Late ${round}` }),
+						});
+					}
+					return fetchTransport.request(request);
+				},
+			};
+			expect(await syncTasks({ tasksFile: localFile, config, transport })).toMatchObject({ remaining: 1 });
+			expect(await syncTasks({ tasksFile: localFile, config })).toMatchObject({ remaining: 0 });
+			expect(copies(localFile), `round ${round}`).toEqual([]);
+		}
+		expect(new TasksState(remoteFile).read().items).toHaveLength(8);
+		expect(new TasksState(localFile).read()).toEqual(new TasksState(remoteFile).read());
 	});
 
 	it("copies on the first sync of a cache that has no install record, unless it equals the snapshot", async () => {
