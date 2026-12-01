@@ -559,6 +559,54 @@ restart of the portal clears both, so `heldBack` is `null` until the next
 change or sync. The code of `lastError` is `unreachable` when a change was
 queued because the hosted store did not answer.
 
+### The Focus tab
+
+The Tasks page opens on the Focus tab. The tab shows the stored items in the
+groups and the order of `buildFocus`, which is the function that
+`harnessy jarvis tasks focus` and the digest use (see "Focus and digest"). The
+page does not sort or filter the rows again. The other tabs keep their own
+rules.
+
+- The tasks response has an optional `focus` object in the tasks tile:
+  `snapshotId`, `revision`, `day`, `policyVersion`, `evaluatedAt`,
+  `ownerNamesSource`, `warnings`, `groups`, `counts` and `otherSources`. It is
+  absent when the portal has no task store or when the store cannot be read.
+  The page then opens on Mine.
+- The portal reads the owner names as the digest does: `ownerNames` of the sync
+  settings, then `HARNESSY_TASKS_OWNER_NAMES`, then the login name. With the
+  login name or no name, `warnings` contains `owner_names_not_configured` and
+  the tab shows one notice.
+- Only stored items are in a group. A row that exists only as a line in a
+  Markdown file is not ranked. `otherSources` is the number of such open rows,
+  and the footer of the tab links to Mine with Other sources on
+  (`#/tasks/mine/other`).
+- The portal caches the tasks response for a short time. A change of the store
+  file or of the Lagos calendar day makes the next request read it again.
+
+Each action of a row uses an action that the page already had:
+
+| Action on the row | Portal action |
+| --- | --- |
+| Done | `complete` |
+| Drop | `outcome` with `dropped` |
+| Undo, after Done or Drop | `outcome` with `carried`. For a row that was `doing` or `waiting`, an `edit` with that `status` follows. |
+| Snooze (Tomorrow, Monday) | `edit` with `snoozedUntil` |
+| Set date | `edit` with `due` and `dueAuthority: "human"`. Clear sends `due: null`. |
+| Confirm date | `edit` with the same `due` and `dueAuthority: "human"` |
+| Delegate | `outcome` with `delegated` and `owner` |
+| Chased | `edit` with `chased` (today in Lagos) and `snoozedUntil` (two days later) |
+| Pin to top, Unpin | `edit` with `manualPriority: 1` and `pinExpiresAt` 7 days ahead, or both `null` |
+| Importance | `edit` with `importance` (`I1` to `I4`, or `null`) |
+
+The outcome `carried` is the store's way to reopen an item. It sets the status
+`todo`, the outcome `carried` and `carriedFrom` to the current day. Thus an
+item that you reopen with Undo shows "carried from" on the other tabs.
+
+Keys of the Focus tab (off while a field has the focus): `j`/`k` or the arrow
+keys move the cursor, Enter opens the detail, `x` done, `s` then `t` or `m`
+snooze until tomorrow or Monday, `d` set a date, `a` delegate, `c` chased,
+`#` drop, `e` edit, `n` add a task, `?` shows the list of keys.
+
 ## Follow-ups
 
 A follow-up is a store item with `kind: "followup"`: something you are waiting
