@@ -218,14 +218,18 @@
   reports `accepted` (exit 0), or `rejected` or `needs_revision` (exit 2),
   records the decision so a re-run neither asks again nor notifies again, and
   reports `submitted` as before while the review is open.
-- `harnessy jarvis tasks focus` prints the open stored tasks in six ranked
-  groups: overdue, due today, chase, next up, needs attention and new. Each
-  row has a fixed reason code and a short reason phrase. `harnessy jarvis
-  tasks digest --slot morning|midday|evening|now` prints the reminder text
-  for one time of the day, as plain text or JSON. The two commands only read
-  the store and send nothing. `ownerNames` in the task sync config,
-  `HARNESSY_TASKS_OWNER_NAMES` or `--owner-names` give the names that mean
-  "me". See "Focus and digest" in `docs/tasks-local-store.md`.
+- `harnessy jarvis tasks focus` prints the open stored tasks in eight ranked
+  groups: overdue, due today, chase, next up, needs attention, new, waiting
+  and later. Each open item that is not snoozed is in one group. Each row has
+  a fixed reason code and a short reason phrase. `harnessy jarvis tasks
+  digest --slot morning|midday|evening|now` prints the reminder text for one
+  time of the day, as plain text or JSON, with a `push` title and body for a
+  later phone notification. The two commands only read the store and send
+  nothing. They always report a failed sync, a sync config that is not valid
+  and owner names that are not set, and they fail when there is no task
+  store. The names that mean "me" come from the first of `--owner-names`,
+  `ownerNames` in the task sync config, `HARNESSY_TASKS_OWNER_NAMES` and the
+  login name. See "Focus and digest" in `docs/tasks-local-store.md`.
 - `harnessy jarvis tasks edit`, `snooze`, `chased`, `pin` and `unpin` change
   one stored task. They write to the hosted store first and queue the change
   when it is not reachable. The tasks service adds `POST /v1/tasks/edit` and
