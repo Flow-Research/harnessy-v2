@@ -20,10 +20,17 @@ import {
 	type TasksStore,
 	taskDayAfter,
 } from "./store.ts";
-import { actionFromStoredTask, dueIsConfirmed, storedPinIsActive, type TaskOwnerClass } from "./store-action.ts";
+import {
+	actionFromStoredTask,
+	dueIsConfirmed,
+	isRealDay,
+	storedPinIsActive,
+	type TaskOwnerClass,
+} from "./store-action.ts";
 
 export type FocusSlot = "morning" | "midday" | "evening" | "now";
-export type FocusGroup = "overdue" | "dueToday" | "chase" | "nextUp" | "needsAttention" | "new";
+export type FocusGroup = "overdue" | "dueToday" | "chase" | "nextUp" | "needsAttention" | "new" | "waiting" | "later";
+/** The groups in match order. An open item that is not snoozed is in exactly one of them. */
 export const FOCUS_GROUPS: ReadonlyArray<FocusGroup> = [
 	"overdue",
 	"dueToday",
@@ -31,12 +38,21 @@ export const FOCUS_GROUPS: ReadonlyArray<FocusGroup> = [
 	"nextUp",
 	"needsAttention",
 	"new",
+	"waiting",
+	"later",
 ];
-/** How many rows the Next up group holds. `counts.nextUp` holds the number before this limit. */
+/** How many rows the Next up group holds. */
 export const FOCUS_NEXT_UP_MAX = 7;
 /** An undated follow-up that another person owns asks for a date only when it is older than this many days. */
 export const FOCUS_UNDATED_FOLLOWUP_DAYS = 7;
-export const FOCUS_POLICY_VERSION = `focus-1/${PRIORITY_POLICY_VERSION}`;
+export const FOCUS_POLICY_VERSION = `focus-2/${PRIORITY_POLICY_VERSION}`;
+
+/** Where the caller got the owner names. `login` and `none` give the warning `owner_names_not_configured`. */
+export type FocusOwnerNamesSource = "flag" | "config" | "env" | "login" | "none";
+export type FocusWarningCode = "owner_names_not_configured";
+export const FOCUS_WARNING_TEXT: Readonly<Record<FocusWarningCode, string>> = {
+	owner_names_not_configured: "Owner names are not set. Items may be sorted under the wrong person.",
+};
 
 /** The fixed reasons a row can show. `focusReason` turns a code into its phrase. */
 export type FocusReasonCode =
@@ -49,17 +65,24 @@ export type FocusReasonCode =
 	| "yours_brief"
 	| "yours"
 	| "no_date"
+	| "date_invalid"
 	| "owner_unknown"
+	| "owner_unknown_late"
 	| "date_unconfirmed"
+	| "waiting_dated"
+	| "waiting_undated"
 	| "new";
 
 export interface FocusReasonDetail {
 	/** Days late, days until the due date, or days with no date, as the code needs. */
 	readonly days?: number;
-	readonly owner?: string | null;
-	/** The Lagos day (YYYY-MM-DD) on which a pin ends. */
+	/** The person the item waits on. */
+	readonly name?: string | null;
+	/** A Lagos day (YYYY-MM-DD): the day a pin ends, or a due date. */
 	readonly until?: string | null;
 	readonly dateConfirmed?: boolean;
+	/** True for a pinned item that is not the user's. The phrase then ends with ", pinned". */
+	readonly pinnedNote?: boolean;
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -67,9 +90,9 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 export const shortDay = (day: string): string => `${Number(day.slice(8, 10))} ${MONTHS[Number(day.slice(5, 7)) - 1]}`;
 const dayCount = (days: number): string => `${days} ${days === 1 ? "day" : "days"}`;
 
-/** The one short phrase for a reason code. Every reason phrase is built here. */
-export const focusReason = (code: FocusReasonCode, detail: FocusReasonDetail = {}): string => {
+const phrase = (code: FocusReasonCode, detail: FocusReasonDetail): string => {
 	const days = detail.days ?? 0;
+	const name = detail.name || "Someone";
 	switch (code) {
 		case "overdue":
 			return `Overdue ${dayCount(days)}`;
@@ -77,10 +100,8 @@ export const focusReason = (code: FocusReasonCode, detail: FocusReasonDetail = {
 			return "Due today";
 		case "due_soon":
 			return days === 1 ? "Due tomorrow" : `Due in ${dayCount(days)}`;
-		case "other_late": {
-			const late = detail.owner ? `${detail.owner} is ${dayCount(days)} late` : `${dayCount(days)} late`;
-			return detail.dateConfirmed === false ? `${late}, date unconfirmed` : late;
-		}
+		case "other_late":
+			return `${name} is ${dayCount(days)} late${detail.dateConfirmed === false ? ", date unconfirmed" : ""}`;
 		case "pinned":
 			return detail.until ? `Pinned until ${shortDay(detail.until)}` : "Pinned";
 		case "yours_meeting":
@@ -91,14 +112,26 @@ export const focusReason = (code: FocusReasonCode, detail: FocusReasonDetail = {
 			return "Yours";
 		case "no_date":
 			return days > 0 ? `No date for ${dayCount(days)}` : "No date";
+		case "date_invalid":
+			return "Date is not valid";
 		case "owner_unknown":
 			return "Owner unknown";
+		case "owner_unknown_late":
+			return `Owner unknown, ${dayCount(days)} late`;
 		case "date_unconfirmed":
 			return "Date unconfirmed";
+		case "waiting_dated":
+			return `Waiting on ${name}, due ${days === 0 || !detail.until ? "today" : shortDay(detail.until)}`;
+		case "waiting_undated":
+			return `Waiting on ${name}, no date yet`;
 		case "new":
 			return days === 0 ? "Added today" : "Added yesterday";
 	}
 };
+
+/** The one short phrase for a reason code. Every reason phrase is built here. */
+export const focusReason = (code: FocusReasonCode, detail: FocusReasonDetail = {}): string =>
+	`${phrase(code, detail)}${detail.pinnedNote ? ", pinned" : ""}`;
 
 export interface FocusRow {
 	readonly id: string;
@@ -106,13 +139,18 @@ export interface FocusRow {
 	readonly kind: TaskKind;
 	readonly status: TaskStatus;
 	readonly owner: string | null;
+	readonly waitingOn: string | null;
 	readonly ownerClass: TaskOwnerClass;
+	/** For an item that is not the user's: the owner, else `waitingOn`, else null. */
+	readonly counterparty: string | null;
+	/** The stored due date. When `dueValid` is false it is not a real calendar day and counts as no date. */
 	readonly due: string | null;
+	readonly dueValid: boolean;
 	/** Null when there is no due date. A date stored with no authority reads as `human`. */
 	readonly dueAuthority: TaskDueAuthority | null;
-	/** True when the due date is set and confirmed. */
+	/** True when the due date is a real day and is confirmed. */
 	readonly dateConfirmed: boolean;
-	/** Whole Lagos days after the due date. 0 when the item is not late or has no date. */
+	/** Whole Lagos days after the due date. 0 when the item is not late or has no valid date. */
 	readonly daysLate: number;
 	/** Whole Lagos days since the item was created. */
 	readonly ageDays: number;
@@ -129,8 +167,8 @@ export interface FocusRow {
 	readonly reason: string;
 	/** Created since the start of yesterday (Lagos). */
 	readonly isNew: boolean;
-	/** Created or changed since 08:00 Lagos on the focus day. */
-	readonly sinceMorning: boolean;
+	/** A chase row that became late today (due yesterday) or was created since 08:00 Lagos today. */
+	readonly newToChase: boolean;
 	readonly chaseCount: number;
 	readonly chasedAt: string | null;
 	readonly createdAt: string;
@@ -140,13 +178,19 @@ export interface FocusRow {
 
 export interface FocusOptions {
 	readonly ownerNames: ReadonlyArray<string>;
+	/** Where `ownerNames` came from. Defaults to `flag` when names are given and `none` when the list is empty. */
+	readonly ownerNamesSource?: FocusOwnerNamesSource;
 	/** Recorded on the result. It does not change a group. */
 	readonly slot?: FocusSlot;
 	readonly policyVersion?: string;
 }
 
 export interface Focus {
-	/** sha256 of the store revision, the Lagos day, the policy version and the owner names. */
+	/**
+	 * sha256 of the view: the day, the policy version, each group's ordered rows
+	 * (ID, rank, reason), the due-tomorrow IDs and the counts. Two results with
+	 * the same ID show the same view. The store revision is not part of it.
+	 */
 	readonly snapshotId: string;
 	readonly revision: number;
 	/** The Lagos calendar day of `at` (YYYY-MM-DD). */
@@ -154,15 +198,25 @@ export interface Focus {
 	readonly policyVersion: string;
 	readonly evaluatedAt: string;
 	readonly slot: FocusSlot;
+	readonly ownerNamesSource: FocusOwnerNamesSource;
+	readonly warnings: ReadonlyArray<FocusWarningCode>;
 	readonly groups: Readonly<Record<FocusGroup, ReadonlyArray<FocusRow>>>;
 	/**
 	 * The user's items with a confirmed due date of tomorrow that are not
-	 * snoozed. This is a second view for the evening digest: a row here can
-	 * also be in a group.
+	 * snoozed. This is a second view for the evening digest: each row here is
+	 * also in a group.
 	 */
 	readonly dueTomorrow: ReadonlyArray<FocusRow>;
-	/** Group totals before any limit, the number of open items and the number of snoozed items. */
-	readonly counts: Readonly<Record<FocusGroup, number>> & { readonly snoozed: number; readonly open: number };
+	/**
+	 * The number of rows in each group, the open items and the snoozed items.
+	 * Each open item that is not snoozed counts in one group. `unplaced` is the
+	 * number of such items in no group, and it is always 0.
+	 */
+	readonly counts: Readonly<Record<FocusGroup, number>> & {
+		readonly snoozed: number;
+		readonly open: number;
+		readonly unplaced: number;
+	};
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -174,6 +228,14 @@ const byId = (a: FocusRow, b: FocusRow): number => {
 	return left < right ? -1 : left > right ? 1 : 0;
 };
 const oldestFirst = (a: FocusRow, b: FocusRow): number => Date.parse(a.createdAt) - Date.parse(b.createdAt);
+const pinnedFirst = (a: FocusRow, b: FocusRow): number => Number(b.pinned) - Number(a.pinned);
+const byRank = (a: FocusRow, b: FocusRow): number => a.effectivePriority - b.effectivePriority;
+/** The earliest valid due date first. A row with no valid date comes last. */
+const byDue = (a: FocusRow, b: FocusRow): number => {
+	const left = a.dueValid ? (a.due ?? "~") : "~";
+	const right = b.dueValid ? (b.due ?? "~") : "~";
+	return left < right ? -1 : left > right ? 1 : 0;
+};
 
 interface Candidate {
 	readonly task: StoredTask;
@@ -189,9 +251,7 @@ export const buildFocus = (store: TasksStore, at: Date, options: FocusOptions): 
 	const morning = Date.parse(`${day}T07:00:00.000Z`);
 	const policyVersion = options.policyVersion ?? FOCUS_POLICY_VERSION;
 	const ownerNames = options.ownerNames.map((name) => name.trim()).filter((name) => name.length > 0);
-	const snapshotId = createHash("sha256")
-		.update(JSON.stringify([store.revision, day, policyVersion, ownerNames.map((name) => name.toLowerCase()).sort()]))
-		.digest("hex");
+	const ownerNamesSource = options.ownerNamesSource ?? (ownerNames.length > 0 ? "flag" : "none");
 
 	const open = store.items.filter(
 		(task) => task.status === "todo" || task.status === "doing" || task.status === "waiting",
@@ -199,7 +259,8 @@ export const buildFocus = (store: TasksStore, at: Date, options: FocusOptions): 
 	const candidates: Candidate[] = [];
 	let snoozed = 0;
 	for (const task of open) {
-		if (task.snoozedUntil !== null && task.snoozedUntil > day) {
+		// A snooze day that is not a real calendar day does not snooze.
+		if (isRealDay(task.snoozedUntil) && task.snoozedUntil > day) {
 			snoozed += 1;
 			continue;
 		}
@@ -208,17 +269,22 @@ export const buildFocus = (store: TasksStore, at: Date, options: FocusOptions): 
 		const pinned = storedPinIsActive(task, at);
 		const effectivePriority = pinned ? task.manualPriority! : score.computed;
 		const createdDay = lagosCalendarDate(new Date(task.createdAt));
+		const dueValid = isRealDay(task.due);
+		const daysLate = isRealDay(task.due) && task.due < day ? daysBetween(day, task.due) : 0;
 		const row: FocusRow = {
 			id: task.id,
 			title: task.title,
 			kind: task.kind,
 			status: task.status,
 			owner: task.owner,
+			waitingOn: task.waitingOn,
 			ownerClass: action.owner,
+			counterparty: action.owner === "self" ? null : task.owner?.trim() || task.waitingOn?.trim() || null,
 			due: task.due,
-			dueAuthority: task.due === null ? null : dueIsConfirmed(task) ? "human" : "candidate",
+			dueValid,
+			dueAuthority: task.due === null ? null : task.dueAuthority === "candidate" ? "candidate" : "human",
 			dateConfirmed: dueIsConfirmed(task),
-			daysLate: task.due !== null && task.due < day ? daysBetween(day, task.due) : 0,
+			daysLate,
 			ageDays: Math.max(0, daysBetween(day, createdDay)),
 			project: task.project,
 			link: task.link,
@@ -231,7 +297,8 @@ export const buildFocus = (store: TasksStore, at: Date, options: FocusOptions): 
 			reasonCode: "yours",
 			reason: "",
 			isNew: createdDay >= yesterday,
-			sinceMorning: Math.max(Date.parse(task.createdAt), Date.parse(task.updatedAt)) >= morning,
+			newToChase:
+				action.owner === "other" && daysLate > 0 && (daysLate === 1 || Date.parse(task.createdAt) >= morning),
 			chaseCount: task.chaseCount,
 			chasedAt: task.chasedAt,
 			createdAt: task.createdAt,
@@ -260,7 +327,8 @@ export const buildFocus = (store: TasksStore, at: Date, options: FocusOptions): 
 	): FocusRow => ({
 		...row,
 		reasonCode,
-		reason: focusReason(reasonCode, detail),
+		// A pin never makes another person's item the user's. The phrase only says that the pin exists.
+		reason: focusReason(reasonCode, { ...detail, pinnedNote: row.pinned && row.ownerClass !== "self" }),
 		...(needs === undefined ? {} : { needs }),
 	});
 	const groups: Record<FocusGroup, FocusRow[]> = {
@@ -270,6 +338,8 @@ export const buildFocus = (store: TasksStore, at: Date, options: FocusOptions): 
 		nextUp: [],
 		needsAttention: [],
 		new: [],
+		waiting: [],
+		later: [],
 	};
 	const placed = new Set<string>();
 	const place = (group: FocusGroup, row: FocusRow): void => {
@@ -287,17 +357,17 @@ export const buildFocus = (store: TasksStore, at: Date, options: FocusOptions): 
 				"chase",
 				withReason(row, "other_late", {
 					days: row.daysLate,
-					owner: row.owner,
+					name: row.counterparty,
 					dateConfirmed: row.dateConfirmed,
 				}),
 			);
 	}
 
 	// The engine's comparator: effective rank, pinned first on a tie, the due date, the oldest item, then the ID.
+	// An item whose date is not a real day asks for a date instead.
 	const mine = candidates
-		.filter((candidate) => candidate.row.ownerClass === "self" && !placed.has(candidate.row.id))
+		.filter(({ row }) => row.ownerClass === "self" && !placed.has(row.id) && (row.due === null || row.dueValid))
 		.sort((a, b) => compareTasks(a.ranked, b.ranked));
-	const nextUpTotal = mine.length;
 	for (const { row, task } of mine.slice(0, FOCUS_NEXT_UP_MAX)) {
 		if (row.pinned)
 			place(
@@ -320,7 +390,14 @@ export const buildFocus = (store: TasksStore, at: Date, options: FocusOptions): 
 
 	for (const { row } of candidates) {
 		if (placed.has(row.id)) continue;
-		if (row.ownerClass === "unknown") place("needsAttention", withReason(row, "owner_unknown", {}, "owner"));
+		if (row.ownerClass === "unknown")
+			place(
+				"needsAttention",
+				row.dateConfirmed && row.daysLate > 0
+					? withReason(row, "owner_unknown_late", { days: row.daysLate }, "owner")
+					: withReason(row, "owner_unknown", {}, "owner"),
+			);
+		else if (row.due !== null && !row.dueValid) place("needsAttention", withReason(row, "date_invalid", {}, "date"));
 		else if (row.due !== null && !row.dateConfirmed)
 			place("needsAttention", withReason(row, "date_unconfirmed", {}, "confirm-date"));
 		else if (
@@ -328,18 +405,65 @@ export const buildFocus = (store: TasksStore, at: Date, options: FocusOptions): 
 			(row.ownerClass === "self" || row.kind !== "followup" || row.ageDays > FOCUS_UNDATED_FOLLOWUP_DAYS)
 		)
 			place("needsAttention", withReason(row, "no_date", { days: row.ageDays }, "date"));
+		// What is left is on track: the user's dated item below the Next up limit, another person's item
+		// that is dated today or later, or another person's young follow-up with no date.
+		else if (row.isNew) place("new", withReason(row, "new", { days: row.ageDays }));
+		else if (row.due === null) place("waiting", withReason(row, "waiting_undated", { name: row.counterparty }));
+		else if (row.ownerClass === "self")
+			place("later", withReason(row, "due_soon", { days: daysBetween(row.due, day) }));
+		else
+			place(
+				"waiting",
+				withReason(row, "waiting_dated", {
+					name: row.counterparty,
+					days: daysBetween(row.due, day),
+					until: row.due,
+				}),
+			);
 	}
 
-	for (const { row } of candidates)
-		if (!placed.has(row.id) && row.isNew) place("new", withReason(row, "new", { days: row.ageDays }));
+	const lateNoOwner = (row: FocusRow): number => (row.reasonCode === "owner_unknown_late" ? row.daysLate : 0);
+	groups.overdue.sort((a, b) => b.daysLate - a.daysLate || byRank(a, b) || byId(a, b));
+	groups.dueToday.sort((a, b) => byRank(a, b) || oldestFirst(a, b) || byId(a, b));
+	groups.chase.sort((a, b) => pinnedFirst(a, b) || b.daysLate - a.daysLate || byId(a, b));
+	groups.needsAttention.sort(
+		(a, b) => pinnedFirst(a, b) || lateNoOwner(b) - lateNoOwner(a) || oldestFirst(a, b) || byId(a, b),
+	);
+	groups.new.sort((a, b) => pinnedFirst(a, b) || oldestFirst(b, a) || byId(a, b));
+	groups.waiting.sort((a, b) => pinnedFirst(a, b) || byDue(a, b) || byId(a, b));
+	groups.later.sort((a, b) => byDue(a, b) || byRank(a, b) || byId(a, b));
 
-	const priority = (a: FocusRow, b: FocusRow): number => a.effectivePriority - b.effectivePriority;
-	groups.overdue.sort((a, b) => b.daysLate - a.daysLate || priority(a, b) || byId(a, b));
-	groups.dueToday.sort((a, b) => priority(a, b) || oldestFirst(a, b) || byId(a, b));
-	groups.chase.sort((a, b) => b.daysLate - a.daysLate || byId(a, b));
-	groups.needsAttention.sort((a, b) => oldestFirst(a, b) || byId(a, b));
-	groups.new.sort((a, b) => oldestFirst(b, a) || byId(a, b));
-
+	const dueTomorrow = FOCUS_GROUPS.flatMap((group) => groups[group])
+		.filter((row) => row.ownerClass === "self" && row.dateConfirmed && row.due === tomorrow)
+		.map((row) => withReason(row, "due_soon", { days: 1 }))
+		.sort((a, b) => byRank(a, b) || oldestFirst(a, b) || byId(a, b));
+	const counts = {
+		overdue: groups.overdue.length,
+		dueToday: groups.dueToday.length,
+		chase: groups.chase.length,
+		nextUp: groups.nextUp.length,
+		needsAttention: groups.needsAttention.length,
+		new: groups.new.length,
+		waiting: groups.waiting.length,
+		later: groups.later.length,
+		snoozed,
+		open: open.length,
+		unplaced: candidates.filter(({ row }) => !placed.has(row.id)).length,
+	};
+	// The ID is built from the view, so one ID cannot stand for two different views.
+	const snapshotId = createHash("sha256")
+		.update(
+			JSON.stringify([
+				day,
+				policyVersion,
+				FOCUS_GROUPS.map((group) =>
+					groups[group].map((row) => [row.id.toLowerCase(), row.effectivePriority, row.reasonCode, row.reason]),
+				),
+				dueTomorrow.map((row) => row.id.toLowerCase()),
+				counts,
+			]),
+		)
+		.digest("hex");
 	return {
 		snapshotId,
 		revision: store.revision,
@@ -347,20 +471,10 @@ export const buildFocus = (store: TasksStore, at: Date, options: FocusOptions): 
 		policyVersion,
 		evaluatedAt: at.toISOString(),
 		slot: options.slot ?? "now",
+		ownerNamesSource,
+		warnings: ownerNamesSource === "login" || ownerNamesSource === "none" ? ["owner_names_not_configured"] : [],
 		groups,
-		dueTomorrow: candidates
-			.filter(({ row }) => row.ownerClass === "self" && row.dateConfirmed && row.due === tomorrow)
-			.map(({ row }) => withReason(row, "due_soon", { days: 1 }))
-			.sort((a, b) => priority(a, b) || oldestFirst(a, b) || byId(a, b)),
-		counts: {
-			overdue: groups.overdue.length,
-			dueToday: groups.dueToday.length,
-			chase: groups.chase.length,
-			nextUp: nextUpTotal,
-			needsAttention: groups.needsAttention.length,
-			new: groups.new.length,
-			snoozed,
-			open: open.length,
-		},
+		dueTomorrow,
+		counts,
 	};
 };

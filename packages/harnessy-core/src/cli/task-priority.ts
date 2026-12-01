@@ -20,7 +20,7 @@ export const taskPriorityCommand = Command.make(
 		ownerNames: Flag.String("owner-names").pipe(
 			Flag.optional,
 			Flag.withDescription(
-				'Comma-separated names that mean "me" for a task with no reviewed evidence. Defaults to the sync config, HARNESSY_TASKS_OWNER_NAMES and the login name.',
+				'Comma-separated names that mean "me" for a task with no reviewed evidence. The first of these that gives a name is used: this option, ownerNames in the sync config, HARNESSY_TASKS_OWNER_NAMES, the login name.',
 			),
 		),
 		view: Flag.String("view").pipe(
@@ -48,7 +48,7 @@ export const taskPriorityCommand = Command.make(
 			// A sync config that cannot be read must not stop a local preview.
 			const config =
 				explicit === undefined ? Result.getOrUndefined(Result.try(() => resolveSyncConfig({}))) : undefined;
-			const owners = resolveOwnerNames({ explicit, config });
+			const owners = resolveOwnerNames({ explicit, config }).names;
 			const snapshot = await rankSnapshot(store, evidence, at, undefined, undefined, owners);
 			const view = z.enum(["all", "mine", "waiting", "candidates"]).parse(Option.getOrElse(flags.view, () => "all"));
 			if (view !== "all" && flags.apply) throw new Error("Write-back requires the full preview");

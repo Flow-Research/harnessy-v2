@@ -273,33 +273,40 @@ export const homeTasksSyncConfig = (homeRoot: string, env: NodeJS.ProcessEnv = p
 		configFile: env.HARNESSY_TASKS_SYNC_CONFIG?.trim() || join(homeRoot, ".config", "harnessy", "tasks-sync.json"),
 	});
 
+export type OwnerNamesSource = "flag" | "config" | "env" | "login" | "none";
+
 /**
- * The names that mean "me" in an owner field.
+ * The names that mean "me" in an owner field, and where they came from.
  *
- * `explicit` (a comma-separated list) replaces every other source. Otherwise
- * the result joins `ownerNames` of the sync config, `HARNESSY_TASKS_OWNER_NAMES`
- * (comma-separated) and the login name (`FLOW_USER`, then `USER`), as the
- * portal uses the login name for "mine". A first name matches a full name.
+ * The first source that gives a name wins, and sources are never joined:
+ * `explicit` (the `--owner-names` flag, comma-separated), `ownerNames` of the
+ * sync config, `HARNESSY_TASKS_OWNER_NAMES` (comma-separated), then the login
+ * name (`FLOW_USER`, then `USER`). The login name is a last resort: it differs
+ * between machines, so a caller warns when the source is `login` or `none`.
  */
 export const resolveOwnerNames = (input: {
 	readonly explicit?: string;
 	readonly config?: TasksSyncConfig;
 	readonly env?: NodeJS.ProcessEnv;
-}): string[] => {
+}): { readonly names: string[]; readonly source: OwnerNamesSource } => {
 	const env = input.env ?? process.env;
-	const list = (value: string | undefined): string[] => (value ?? "").split(",");
-	const names =
-		input.explicit === undefined
-			? [
-					...(input.config?.ownerNames ?? []),
-					...list(env.HARNESSY_TASKS_OWNER_NAMES),
-					env.FLOW_USER ?? env.USER ?? "",
-				]
-			: list(input.explicit);
-	const seen = new Set<string>();
-	return names
-		.map((name) => name.trim())
-		.filter((name) => name.length > 0 && !seen.has(name.toLowerCase()) && !!seen.add(name.toLowerCase()));
+	const clean = (values: ReadonlyArray<string>): string[] => {
+		const seen = new Set<string>();
+		return values
+			.map((name) => name.trim().replace(/\s+/gu, " "))
+			.filter((name) => name.length > 0 && !seen.has(name.toLowerCase()) && !!seen.add(name.toLowerCase()));
+	};
+	const sources: ReadonlyArray<readonly [OwnerNamesSource, ReadonlyArray<string>]> = [
+		["flag", (input.explicit ?? "").split(",")],
+		["config", input.config?.ownerNames ?? []],
+		["env", (env.HARNESSY_TASKS_OWNER_NAMES ?? "").split(",")],
+		["login", [env.FLOW_USER?.trim() || env.USER || ""]],
+	];
+	for (const [source, values] of sources) {
+		const names = clean(values);
+		if (names.length > 0) return { names, source };
+	}
+	return { names: [], source: "none" };
 };
 
 export const readSyncToken = (tokenFile: string): string => {

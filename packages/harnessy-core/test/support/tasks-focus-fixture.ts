@@ -113,3 +113,24 @@ export const realisticStore = (): TasksStore => {
 		}),
 	]);
 };
+
+/**
+ * The same store after three dates are confirmed: one of the user's items is
+ * 3 days overdue on 1 December 2026, one is due that day, and Seyi's roadmap
+ * is 5 days late.
+ */
+export const realisticStoreWithDates = (): TasksStore => {
+	const dates: Readonly<Record<string, string>> = {
+		[taskId(1)]: "2026-11-28",
+		[taskId(2)]: "2026-12-01",
+		[taskId(7)]: "2026-11-26",
+	};
+	const store = realisticStore();
+	return {
+		...store,
+		revision: 44,
+		items: store.items.map((item) =>
+			dates[item.id] === undefined ? item : { ...item, due: dates[item.id]!, dueAuthority: "human" as const },
+		),
+	};
+};

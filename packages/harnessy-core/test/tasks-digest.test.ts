@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { buildFocus, type FocusSlot, renderDigest, renderFocusText } from "../src/jarvis/tasks/index.ts";
-import { realisticStore, storedTask, storeOf } from "./support/tasks-focus-fixture.ts";
+import { buildFocus, cutTitle, type FocusSlot, renderDigest, renderFocusText } from "../src/jarvis/tasks/index.ts";
+import { realisticStore, realisticStoreWithDates, storedTask, storeOf } from "./support/tasks-focus-fixture.ts";
 
 // 10:00 in Africa/Lagos on 1 December 2026.
 const at = new Date("2026-12-01T09:00:00.000Z");
@@ -43,7 +43,7 @@ describe("renderDigest", () => {
 				"To chase (2)",
 				"• Signed SOW · Tjaart is 5 days late",
 				"• Dated roadmap · Seyi is 1 day late",
-				"Next up (4)",
+				"Next up (3)",
 				"• Book the venue · Due tomorrow",
 				"• Draft the hiring plan · Yours, from a meeting",
 				"• Read the audit report · Yours, from the daily brief",
@@ -172,7 +172,7 @@ describe("renderDigest", () => {
 		}
 	});
 
-	it("json: the digest fields and the whole focus result", () => {
+	it("json: the digest fields, the push object and the whole focus result", () => {
 		const focus = buildFocus(storeOf(day), at, { ownerNames: me });
 		const digest = renderDigest(focus, "evening", "json");
 		const parsed = JSON.parse(digest.output) as Record<string, unknown>;
@@ -185,6 +185,8 @@ describe("renderDigest", () => {
 					empty: false,
 					lines: digest.lines,
 					text: digest.text,
+					push: digest.push,
+					warnings: [],
 					focus,
 				}),
 			),
@@ -192,12 +194,147 @@ describe("renderDigest", () => {
 		expect(digest.text).toBe(renderDigest(focus, "evening", "text").output);
 	});
 
+	it("gives a push object with the summary and at most 6 item lines, in at most 900 bytes", () => {
+		const many = Array.from({ length: 9 }, (_, i) =>
+			storedTask(i + 1, {
+				title: `Item ${i + 1} about the plan`,
+				due: "2026-11-30",
+				project: "secret-project",
+				link: "https://example.com/private",
+			}),
+		);
+		const digest = text(many, "morning");
+		expect(digest.push.title).toBe("Tasks this morning · 1 Dec");
+		const body = digest.push.body.split("\n");
+		expect(body[0]).toBe(digest.summary);
+		// Five overdue lines are shown, then the Next up header and lines are not items of this store.
+		expect(body.slice(1).every((line) => line.startsWith("• "))).toBe(true);
+		expect(body.length).toBeLessThanOrEqual(7);
+		expect(digest.push.body).not.toMatch(/secret-project|example\.com|Revision|snapshot|list/u);
+		// Long titles with characters of several bytes: the body stops on a line boundary.
+		const wide = Array.from({ length: 8 }, (_, i) =>
+			storedTask(i + 1, { title: "é".repeat(200), due: "2026-12-01" }),
+		);
+		const long = text(wide, "morning").push.body;
+		expect(Buffer.byteLength(long, "utf8")).toBeLessThanOrEqual(900);
+		expect(long.split("\n").length).toBeGreaterThan(1);
+		expect(
+			long
+				.split("\n")
+				.slice(1)
+				.every((line) => line.endsWith("· Due today")),
+		).toBe(true);
+		expect(text([], "midday").push).toEqual({ title: "Tasks at midday · 1 Dec", body: "Nothing due at midday" });
+	});
+
+	it("names up to 3 late items that have no owner in the morning", () => {
+		const late = Array.from({ length: 4 }, (_, i) =>
+			storedTask(i + 1, { title: `Unowned ${i + 1}`, sourceKind: "meeting", due: `2026-11-2${i}` }),
+		);
+		const digest = text([...late, storedTask(9, { title: "No owner, no date", sourceKind: "meeting" })], "morning");
+		expect(digest.lines).toEqual([
+			"Late with no owner (4)",
+			"• Unowned 1 · Owner unknown, 11 days late",
+			"• Unowned 2 · Owner unknown, 10 days late",
+			"• Unowned 3 · Owner unknown, 9 days late",
+			"+1 more",
+			"5 need a date or an owner",
+		]);
+		expect(digest.empty).toBe(false);
+		expect(text(late, "midday").empty).toBe(true);
+	});
+
+	it("counts the Waiting group in the morning summary and does not list it or the Later group", () => {
+		const digest = text(
+			[
+				storedTask(1, { title: "Board pack", owner: "Seyi", due: "2026-12-10" }),
+				storedTask(2, {
+					title: "Venue quote",
+					kind: "followup",
+					owner: "Abiola",
+					createdAt: "2026-11-27T09:00:00.000Z",
+				}),
+				...Array.from({ length: 7 }, (_, i) => storedTask(10 + i, { sourceKind: "meeting", owner: "Julian" })),
+				storedTask(20, { title: "Far away", due: "2026-12-30" }),
+				storedTask(21, { title: "Also far away", due: "2026-12-31" }),
+			],
+			"morning",
+		);
+		expect(digest.summary).toBe("Nothing overdue, due today or to chase · 2 waiting on others");
+		// Three items are shown. Four more are in Next up and two are in Later.
+		expect(digest.lines).toEqual([
+			"Next up (3)",
+			"• Item 10 · Yours, from a meeting",
+			"• Item 11 · Yours, from a meeting",
+			"• Item 12 · Yours, from a meeting",
+			"+6 more",
+		]);
+		expect(digest.output).not.toMatch(/Board pack|Venue quote|Far away/u);
+		expect(text([storedTask(1, { owner: "Seyi", due: "2026-12-10" })], "evening").summary).toBe(
+			"Nothing open for today or tomorrow",
+		);
+	});
+
+	it("prints the owner warning and extra notices before the footer", () => {
+		const store = storeOf([storedTask(1, { owner: "Julian Duru", due: "2026-11-28" })]);
+		const focus = buildFocus(store, at, { ownerNames: ["root"], ownerNamesSource: "login" });
+		const digest = renderDigest(focus, "morning", "text", {
+			notices: ["Sync failed (timeout). Showing the local copy."],
+		});
+		expect(digest.output.split("\n")).toEqual([
+			"1 to chase",
+			"To chase (1)",
+			"• Item 1 · Julian Duru is 3 days late",
+			"Owner names are not set. Items may be sorted under the wrong person.",
+			"Sync failed (timeout). Showing the local copy.",
+			expect.stringMatching(/^Revision 41 · snapshot [a-f0-9]{8}$/u),
+		]);
+		expect(digest.lines).toHaveLength(2);
+		expect((JSON.parse(renderDigest(focus, "morning", "json").output) as { warnings: string[] }).warnings).toEqual([
+			"owner_names_not_configured",
+		]);
+		expect(
+			renderFocusText(focus, { notices: ["A notice."] })
+				.split("\n")
+				.slice(-3, -1),
+		).toEqual(["Owner names are not set. Items may be sorted under the wrong person.", "A notice."]);
+		const configured = buildFocus(store, at, { ownerNames: me, ownerNamesSource: "config" });
+		expect(renderDigest(configured, "morning", "text").output).not.toContain("Owner names");
+	});
+
+	it("cuts a title between whole characters, also with emoji", () => {
+		const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}";
+		const flag = "\u{1F1F3}\u{1F1EC}";
+		const points = (value: string) => Array.from(value).length;
+		for (let pad = 70; pad <= 80; pad++) {
+			for (const emoji of [family, flag, "\u{1F44D}\u{1F3FD}", "e\u0301", "\u{1F600}"]) {
+				const cut = cutTitle(`${"a".repeat(pad)}${emoji}${emoji}${emoji} and the rest of a long title`);
+				expect(points(cut)).toBeLessThanOrEqual(80);
+				// With the u flag this class matches only half of a surrogate pair.
+				expect(cut).not.toMatch(/[\uD800-\uDFFF]/u);
+				expect(cut.endsWith("…")).toBe(true);
+				// No joiner, half of a flag or lone skin tone or accent is left before the cut mark.
+				const body = cut.slice(0, -1);
+				expect(body.endsWith("\u200D") || body.endsWith("\uFE0F")).toBe(false);
+				// What follows the padding is whole emoji, then plain text of the title.
+				let rest = body.slice(pad);
+				while (rest.startsWith(emoji)) rest = rest.slice(emoji.length);
+				expect(" and the rest of a long title".startsWith(rest)).toBe(true);
+			}
+		}
+		// A short title with emoji is not changed, and the joiner inside it stays.
+		expect(cutTitle(`Call ${family}`)).toBe(`Call ${family}`);
+		expect(points(cutTitle("\u{1F600}".repeat(80)))).toBe(80);
+		expect(cutTitle("\u{1F600}".repeat(81))).toBe(`${"\u{1F600}".repeat(79)}…`);
+		expect(cutTitle("Left\u202Eright\u0007 mark")).toBe("Leftright mark");
+	});
+
 	it("gives a readable morning text for a store like the real one", () => {
-		const focus = buildFocus(realisticStore(), at, { ownerNames: ["Julian Duru", "julian"] });
+		const focus = buildFocus(realisticStore(), at, { ownerNames: ["Julian Duru"], ownerNamesSource: "config" });
 		expect(renderDigest(focus, "morning", "text").output).toBe(
 			[
-				"Nothing overdue, due today or to chase",
-				"Next up (6)",
+				"Nothing overdue, due today or to chase · 3 waiting on others",
+				"Next up (3)",
 				"• Send the terminal specifications to Ugo · Yours, from a meeting",
 				"• Price incident support for Tjaart · Yours, from a meeting",
 				"• Finish the funding review and restate the January target · Yours, from the daily brief",
@@ -208,5 +345,32 @@ describe("renderDigest", () => {
 			].join("\n"),
 		);
 		expect(renderDigest(focus, "midday", "text").empty).toBe(true);
+	});
+
+	it("gives a readable morning text after three dates are confirmed", () => {
+		const focus = buildFocus(realisticStoreWithDates(), at, {
+			ownerNames: ["Julian Duru"],
+			ownerNamesSource: "config",
+		});
+		expect(focus.counts).toMatchObject({ overdue: 1, dueToday: 1, chase: 1, nextUp: 4, unplaced: 0 });
+		expect(renderDigest(focus, "morning", "text").output).toBe(
+			[
+				"1 overdue · 1 due today · 1 to chase · 3 waiting on others",
+				"Overdue (1)",
+				"• Finish the funding review and restate the January target · Overdue 3 days",
+				"Due today (1)",
+				"• Close the Compound Bridge commercial response · Due today",
+				"To chase (1)",
+				"• Dated roadmap and agent settings note · Seyi is 5 days late",
+				"Next up (3)",
+				"• Send the terminal specifications to Ugo · Yours, from a meeting",
+				"• Price incident support for Tjaart · Yours, from a meeting",
+				"• Resolve the outstanding capital and ownership answers · Yours, from the daily brief",
+				"+1 more",
+				"5 need a date or an owner",
+				"1 new since yesterday",
+				`Revision 44 · snapshot ${focus.snapshotId.slice(0, 8)}`,
+			].join("\n"),
+		);
 	});
 });

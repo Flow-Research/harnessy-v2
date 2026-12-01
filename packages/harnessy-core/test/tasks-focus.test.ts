@@ -25,16 +25,39 @@ const rowOf = (focus: Focus, n: number) =>
 	FOCUS_GROUPS.flatMap((group) => focus.groups[group]).find((row) => row.id === taskId(n))!;
 
 describe("actionFromStoredTask", () => {
-	it("classifies the owner by name, first name and null-owner rules", () => {
-		expect(ownerIsSelf("  julian duru ", me)).toBe(true);
-		expect(ownerIsSelf("Julian", me)).toBe(true);
-		expect(ownerIsSelf("Julian Duru", ["julian"])).toBe(true);
-		expect(ownerIsSelf("Julian Smith", me)).toBe(false);
-		expect(ownerIsSelf("Seyi", me)).toBe(false);
-		expect(ownerIsSelf("Julian", [])).toBe(false);
+	it("matches an owner to the user by exact name, or by a first name in one direction only", () => {
+		// Each row: the owner text, the configured names, and whether the owner is the user.
+		const table: ReadonlyArray<readonly [string, ReadonlyArray<string>, boolean]> = [
+			["  julian   DURU ", ["Julian Duru"], true],
+			["Julian", ["Julian Duru"], true],
+			["julian", ["julian"], true],
+			["Julian Duru", ["julian"], false],
+			["Julian Okafor", ["Julian Duru"], false],
+			["Julian Okafor", ["Julian Duru", "julian"], false],
+			["Julian Okafor", ["julian"], false],
+			["Julian and Seyi", ["julian"], false],
+			["Julian and Seyi", ["Julian Duru"], false],
+			["Julian, Seyi", ["Julian Duru", "julian"], false],
+			["Julian & Seyi", ["Julian Duru", "julian"], false],
+			["Julian / Seyi", ["Julian Duru", "julian"], false],
+			["Julian/Seyi", ["Julian Duru", "julian"], false],
+			["Rapture and Destiny", ["rapture"], false],
+			["Rapture and Destiny", ["Rapture and Destiny"], true],
+			["Flow Research", ["flow"], false],
+			["Flow", ["flow"], true],
+			["Seyi", ["Julian Duru"], false],
+			["Julian", [], false],
+			["Duru", ["Julian Duru"], false],
+		];
+		for (const [owner, names, self] of table)
+			expect([owner, names, ownerIsSelf(owner, names)]).toEqual([owner, names, self]);
+	});
+
+	it("classifies the owner by name and by the null-owner rules", () => {
 		const owner = (over: Parameters<typeof storedTask>[1]) => classifyTaskOwner(storedTask(1, over), me);
 		expect(owner({ owner: "JULIAN" })).toBe("self");
 		expect(owner({ owner: "Seyi" })).toBe("other");
+		expect(owner({ owner: "Julian and Seyi" })).toBe("other");
 		expect(owner({ sourceKind: "brief" })).toBe("self");
 		expect(owner({ sourceKind: "native" })).toBe("self");
 		expect(owner({ sourceKind: "meeting" })).toBe("unknown");
@@ -99,7 +122,8 @@ describe("actionFromStoredTask", () => {
 describe("buildFocus", () => {
 	it("returns empty groups and zero counts for an empty store", () => {
 		const focus = focusOf([]);
-		expect(focus).toMatchObject({ revision: 41, day: "2026-12-01", dueTomorrow: [] });
+		expect(focus).toMatchObject({ revision: 41, day: "2026-12-01", dueTomorrow: [], warnings: [] });
+		expect(Object.keys(focus.groups)).toEqual(FOCUS_GROUPS);
 		expect(Object.values(focus.groups).flat()).toEqual([]);
 		expect(focus.counts).toEqual({
 			overdue: 0,
@@ -108,8 +132,11 @@ describe("buildFocus", () => {
 			nextUp: 0,
 			needsAttention: 0,
 			new: 0,
+			waiting: 0,
+			later: 0,
 			snoozed: 0,
 			open: 0,
+			unplaced: 0,
 		});
 	});
 
@@ -128,6 +155,8 @@ describe("buildFocus", () => {
 			storedTask(11, { status: "done", due: "2026-11-01" }),
 			storedTask(12, { status: "dropped", due: "2026-11-01" }),
 			storedTask(13, { status: "doing", due: "2026-11-30" }),
+			storedTask(14, { owner: "Abiola", due: "2026-12-01" }),
+			storedTask(15, { kind: "followup", waitingOn: "Vazi Legal", createdAt: "2026-11-27T09:00:00.000Z" }),
 		]);
 		expect(ids(focus, "overdue")).toEqual([1, 13]);
 		expect(ids(focus, "dueToday")).toEqual([2]);
@@ -135,15 +164,33 @@ describe("buildFocus", () => {
 		expect(ids(focus, "nextUp")).toEqual([4, 5]);
 		expect(ids(focus, "needsAttention")).toEqual([6, 7, 8]);
 		expect(ids(focus, "new")).toEqual([9]);
-		// Item 10 is another person's, dated in the future and not new: it is in no group.
-		expect(groupOf(focus, 10)).toEqual([]);
+		// Other people's items that are on track: dated today or later, or a young follow-up with no date.
+		expect(ids(focus, "waiting")).toEqual([14, 10, 15]);
+		expect(ids(focus, "later")).toEqual([]);
 		const all = Object.values(focus.groups).flat();
 		expect(new Set(all.map((row) => row.id)).size).toBe(all.length);
-		expect(focus.counts).toMatchObject({ open: 11, snoozed: 0, overdue: 2, chase: 1, nextUp: 2, new: 1 });
+		expect(focus.counts).toEqual({
+			overdue: 2,
+			dueToday: 1,
+			chase: 1,
+			nextUp: 2,
+			needsAttention: 3,
+			new: 1,
+			waiting: 3,
+			later: 0,
+			snoozed: 0,
+			open: 13,
+			unplaced: 0,
+		});
 		expect(focus.groups.needsAttention.map((row) => [row.needs, row.reason])).toEqual([
 			["owner", "Owner unknown"],
 			["date", "No date for 11 days"],
 			["confirm-date", "Date unconfirmed"],
+		]);
+		expect(focus.groups.waiting.map((row) => row.reason)).toEqual([
+			"Waiting on Abiola, due today",
+			"Waiting on Seyi, due 9 Dec",
+			"Waiting on Vazi Legal, no date yet",
 		]);
 		expect(focus.groups.overdue.map((row) => row.reason)).toEqual(["Overdue 3 days", "Overdue 1 day"]);
 		expect(focus.groups.dueToday[0]).toMatchObject({ reasonCode: "due_today", reason: "Due today", daysLate: 0 });
@@ -157,6 +204,57 @@ describe("buildFocus", () => {
 		});
 		expect(focus.groups.nextUp.map((row) => row.reason)).toEqual(["Due in 4 days", "Yours"]);
 		expect(focus.groups.new[0]).toMatchObject({ isNew: true, reason: "Added yesterday" });
+	});
+
+	it("places every open item that is not snoozed in exactly one group", () => {
+		const owners = [
+			{ owner: "Julian Duru" },
+			{ owner: "Seyi" },
+			{ owner: null, sourceKind: "brief" },
+			{ owner: null, sourceKind: "meeting" },
+			{ owner: null, waitingOn: "Vazi Legal" },
+			{ owner: "Julian and Seyi" },
+		] as const;
+		const dues = [null, "2026-11-10", "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-20", "2026-02-30"];
+		const created = ["2026-10-01T09:00:00.000Z", "2026-11-27T09:00:00.000Z", "2026-12-01T08:00:00.000Z"];
+		const items = [];
+		let n = 0;
+		for (const owner of owners)
+			for (const due of dues)
+				for (const dueAuthority of due === null ? [null] : (["human", "candidate", null] as const))
+					for (const kind of ["task", "followup"] as const)
+						for (const status of ["todo", "waiting"] as const)
+							for (const createdAt of created)
+								for (const pin of [null, 3])
+									items.push(
+										storedTask(++n, {
+											...owner,
+											due,
+											dueAuthority,
+											kind,
+											status,
+											createdAt,
+											manualPriority: pin,
+											snoozedUntil: n % 11 === 0 ? "2026-12-09" : n % 13 === 0 ? "2026-13-45" : null,
+										}),
+									);
+		expect(items.length).toBeGreaterThan(1000);
+		for (const when of [at, new Date("2026-12-01T23:30:00.000Z")]) {
+			const focus = buildFocus(storeOf(items.slice(0, 500)), when, { ownerNames: me });
+			const rest = buildFocus(storeOf(items.slice(500)), when, { ownerNames: me });
+			for (const part of [focus, rest]) {
+				const rows = Object.values(part.groups).flat();
+				expect(part.counts.unplaced).toBe(0);
+				expect(new Set(rows.map((row) => row.id)).size).toBe(rows.length);
+				expect(rows.length).toBe(part.counts.open - part.counts.snoozed);
+				expect(FOCUS_GROUPS.reduce((sum, group) => sum + part.counts[group], 0)).toBe(rows.length);
+				expect(part.groups.nextUp.length).toBeLessThanOrEqual(7);
+				for (const row of rows) {
+					expect(row.reason).not.toMatch(/NaN|undefined|null/u);
+					expect(Number.isInteger(row.daysLate) && Number.isInteger(row.ageDays)).toBe(true);
+				}
+			}
+		}
 	});
 
 	it("uses the Africa/Lagos day: 23:30 UTC is already the next day", () => {
@@ -234,13 +332,21 @@ describe("buildFocus", () => {
 		]);
 	});
 
-	it("limits Next up to 7 and keeps the true total in counts", () => {
-		const focus = focusOf(Array.from({ length: 10 }, (_, i) => storedTask(i + 1, { sourceKind: "brief" })));
-		expect(ids(focus, "nextUp")).toEqual([1, 2, 3, 4, 5, 6, 7]);
-		expect(focus.counts.nextUp).toBe(10);
-		// The rest has no date, so it asks for one.
-		expect(ids(focus, "needsAttention")).toEqual([8, 9, 10]);
+	it("limits Next up to 7, sends the rest to Needs attention or Later, and counts each row once", () => {
+		const focus = focusOf([
+			...Array.from({ length: 9 }, (_, i) => storedTask(i + 1, { sourceKind: "meeting", owner: "Julian" })),
+			storedTask(20, { due: "2026-12-30" }),
+			storedTask(21, { due: "2026-12-25" }),
+			storedTask(22, { due: "2026-12-25", importance: "I1" }),
+		]);
+		// The important item is in Q2, so it ranks first. Meeting items (180) rank above native items (80).
+		expect(ids(focus, "nextUp")).toEqual([22, 1, 2, 3, 4, 5, 6]);
+		expect(focus.counts).toMatchObject({ nextUp: 7, needsAttention: 3, later: 2, unplaced: 0, open: 12 });
+		// An item with no date asks for one. A dated item waits in Later, the earliest date first.
+		expect(ids(focus, "needsAttention")).toEqual([7, 8, 9]);
 		expect(focus.groups.needsAttention.every((row) => row.needs === "date")).toBe(true);
+		expect(ids(focus, "later")).toEqual([21, 20]);
+		expect(focus.groups.later.map((row) => row.reason)).toEqual(["Due in 24 days", "Due in 29 days"]);
 	});
 
 	it("asks another owner's undated follow-up for a date only after 7 days", () => {
@@ -252,7 +358,94 @@ describe("buildFocus", () => {
 		]);
 		expect(ids(focus, "needsAttention")).toEqual([1, 3]);
 		expect(rowOf(focus, 1)).toMatchObject({ needs: "date", ageDays: 8, reason: "No date for 8 days" });
-		expect(groupOf(focus, 2)).toEqual([]);
+		expect(groupOf(focus, 2)).toEqual(["waiting"]);
+		expect(rowOf(focus, 2)).toMatchObject({ reasonCode: "waiting_undated", reason: "Waiting on Seyi, no date yet" });
+	});
+
+	it("shows the lateness of an item with no owner, and puts it first in Needs attention", () => {
+		const focus = focusOf([
+			storedTask(1, { sourceKind: "meeting", createdAt: "2026-10-01T09:00:00.000Z" }),
+			storedTask(2, { sourceKind: "meeting", due: "2026-11-25" }),
+			storedTask(3, { sourceKind: "meeting", due: "2026-11-20" }),
+			storedTask(4, { sourceKind: "meeting", due: "2026-11-20", dueAuthority: "candidate" }),
+		]);
+		expect(ids(focus, "needsAttention")).toEqual([3, 2, 1, 4]);
+		expect(focus.groups.needsAttention.map((row) => [row.needs, row.reasonCode, row.reason])).toEqual([
+			["owner", "owner_unknown_late", "Owner unknown, 11 days late"],
+			["owner", "owner_unknown_late", "Owner unknown, 6 days late"],
+			["owner", "owner_unknown", "Owner unknown"],
+			["owner", "owner_unknown", "Owner unknown"],
+		]);
+	});
+
+	it("treats a date that is not a real day as no date", () => {
+		const focus = focusOf([
+			storedTask(1, { due: "2026-13-45" }),
+			storedTask(2, { owner: "Seyi", due: "2026-02-30" }),
+			storedTask(3, { due: "2026-11-28", snoozedUntil: "2026-12-45" }),
+			storedTask(4, { sourceKind: "meeting", due: "2026-02-30" }),
+		]);
+		expect(ids(focus, "overdue")).toEqual([3]);
+		expect(focus.counts.snoozed).toBe(0);
+		expect(ids(focus, "needsAttention")).toEqual([1, 2, 4]);
+		expect(rowOf(focus, 1)).toMatchObject({
+			needs: "date",
+			reason: "Date is not valid",
+			due: "2026-13-45",
+			dueValid: false,
+			dateConfirmed: false,
+			daysLate: 0,
+			effectivePriority: 9660,
+		});
+		expect(rowOf(focus, 2)).toMatchObject({ needs: "date", reason: "Date is not valid" });
+		expect(rowOf(focus, 4)).toMatchObject({ needs: "owner", reason: "Owner unknown" });
+		expect(JSON.stringify(focus)).not.toMatch(/NaN|Invalid/u);
+	});
+
+	it("names the person a chase waits on, and marks a chase that is new today", () => {
+		const focus = focusOf([
+			storedTask(1, { kind: "followup", waitingOn: "Vazi Legal", due: "2026-11-20" }),
+			storedTask(2, { kind: "followup", status: "waiting", due: "2026-11-20" }),
+			storedTask(3, { owner: "Seyi", due: "2026-11-30", updatedAt: "2026-11-30T10:00:00.000Z" }),
+			storedTask(4, { owner: "Seyi", due: "2026-11-25", updatedAt: "2026-12-01T08:30:00.000Z" }),
+			storedTask(5, { owner: "Seyi", due: "2026-11-25", createdAt: "2026-12-01T07:00:00.000Z" }),
+			storedTask(6, { owner: "Seyi", due: "2026-11-25", createdAt: "2026-12-01T06:59:59.000Z" }),
+		]);
+		expect(focus.groups.chase.map((row) => [Number(row.id.slice(-4)), row.reason, row.newToChase])).toEqual([
+			[1, "Vazi Legal is 11 days late", false],
+			[2, "Someone is 11 days late", false],
+			// An edit today does not make an old chase new.
+			[4, "Seyi is 6 days late", false],
+			[5, "Seyi is 6 days late", true],
+			[6, "Seyi is 6 days late", false],
+			// Due yesterday: it became late today.
+			[3, "Seyi is 1 day late", true],
+		]);
+		expect(rowOf(focus, 1)).toMatchObject({ owner: null, counterparty: "Vazi Legal" });
+	});
+
+	it("keeps a pinned item of another person in its own group, first, with a note", () => {
+		const pin = { manualPriority: 1, pinExpiresAt: null };
+		const focus = focusOf([
+			storedTask(1, { owner: "Seyi", due: "2026-11-20" }),
+			storedTask(2, { owner: "Seyi", due: "2026-11-30", ...pin }),
+			storedTask(3, { owner: "Seyi", due: "2026-12-05" }),
+			storedTask(4, { owner: "Seyi", due: "2026-12-09", ...pin }),
+			storedTask(5, { sourceKind: "meeting", createdAt: "2026-10-01T09:00:00.000Z" }),
+			storedTask(6, { sourceKind: "meeting", ...pin }),
+			storedTask(7, {}),
+		]);
+		expect(ids(focus, "nextUp")).toEqual([7]);
+		expect(ids(focus, "chase")).toEqual([2, 1]);
+		expect(ids(focus, "waiting")).toEqual([4, 3]);
+		expect(ids(focus, "needsAttention")).toEqual([6, 5]);
+		expect(
+			[2, 4, 6].map((n) => [rowOf(focus, n).pinned, rowOf(focus, n).effectivePriority, rowOf(focus, n).reason]),
+		).toEqual([
+			[true, 1, "Seyi is 1 day late, pinned"],
+			[true, 1, "Waiting on Seyi, due 9 Dec, pinned"],
+			[true, 1, "Owner unknown, pinned"],
+		]);
 	});
 
 	it("marks rows created since the start of yesterday in Lagos", () => {
@@ -261,10 +454,13 @@ describe("buildFocus", () => {
 			storedTask(1, { due: "2026-11-28", createdAt: "2026-11-29T23:30:00.000Z" }),
 			storedTask(2, { due: "2026-11-28", createdAt: "2026-11-29T22:30:00.000Z" }),
 			storedTask(3, { owner: "Seyi", due: "2026-12-20", createdAt: "2026-12-01T08:00:00.000Z" }),
+			storedTask(4, { owner: "Seyi", due: "2026-12-20", createdAt: "2026-11-29T22:30:00.000Z" }),
 		]);
 		expect(focus.groups.overdue.map((row) => row.isNew)).toEqual([true, false]);
 		expect(focus.groups.new).toHaveLength(1);
-		expect(focus.groups.new[0]).toMatchObject({ id: taskId(3), reason: "Added today", sinceMorning: true });
+		expect(focus.groups.new[0]).toMatchObject({ id: taskId(3), reason: "Added today" });
+		// The same item, when it is not new, is in Waiting.
+		expect(groupOf(focus, 4)).toEqual(["waiting"]);
 	});
 
 	it("sorts each group by its rule and breaks ties on the ID", () => {
@@ -300,18 +496,75 @@ describe("buildFocus", () => {
 		expect(focusOf([...items].reverse()).groups).toEqual(focus.groups);
 	});
 
-	it("gives the same snapshot ID for the same inputs, and a new one for a new revision, day or owner list", () => {
-		const items = [storedTask(1, { due: "2026-11-28" })];
+	it("builds the snapshot ID from the view: the same view gives the same ID at any revision", () => {
+		const items = [storedTask(1, { due: "2026-11-28" }), storedTask(2, { owner: "Seyi", due: "2026-11-20" })];
 		const a = buildFocus(storeOf(items), at, { ownerNames: me });
-		const b = buildFocus(storeOf(items), new Date("2026-12-01T15:00:00.000Z"), { ownerNames: ["julian duru "] });
 		expect(a.snapshotId).toMatch(/^[a-f0-9]{64}$/u);
+		// The same items at another revision, a later time of the same day and another spelling of the name.
+		const b = buildFocus(storeOf(items, 99), new Date("2026-12-01T15:00:00.000Z"), { ownerNames: ["julian duru "] });
+		expect(b.revision).toBe(99);
+		expect(b.groups).toEqual(a.groups);
 		expect(b.snapshotId).toBe(a.snapshotId);
-		expect({ ...b, evaluatedAt: a.evaluatedAt }).toEqual(a);
+		// The login name is not part of the ID: two machines with the same view get the same ID.
+		const c = buildFocus(storeOf(items), at, { ownerNames: ["Julian Duru", "root"], ownerNamesSource: "config" });
+		expect(c.snapshotId).toBe(a.snapshotId);
 		const other = (focus: Focus) => expect(focus.snapshotId).not.toBe(a.snapshotId);
-		other(buildFocus(storeOf(items, 42), at, { ownerNames: me }));
+		// The same revision with different items is a different view.
+		other(buildFocus(storeOf([items[0]!]), at, { ownerNames: me }));
 		other(buildFocus(storeOf(items), new Date("2026-12-02T09:00:00.000Z"), { ownerNames: me }));
-		other(buildFocus(storeOf(items), at, { ownerNames: [...me, "JD"] }));
+		other(buildFocus(storeOf(items), at, { ownerNames: ["Seyi"] }));
 		other(buildFocus(storeOf(items), at, { ownerNames: me, policyVersion: "test-2" }));
+	});
+
+	it("changes the snapshot ID when a pin expires inside the day", () => {
+		const store = storeOf([
+			storedTask(1, {}),
+			storedTask(2, { manualPriority: 5, pinExpiresAt: "2026-12-01T12:00:00.000Z" }),
+		]);
+		const before = buildFocus(store, new Date("2026-12-01T11:59:00.000Z"), { ownerNames: me });
+		const after = buildFocus(store, new Date("2026-12-01T12:00:00.000Z"), { ownerNames: me });
+		expect(after.day).toBe(before.day);
+		expect(ids(before, "nextUp")).toEqual([2, 1]);
+		expect(ids(after, "nextUp")).toEqual([1, 2]);
+		expect(after.snapshotId).not.toBe(before.snapshotId);
+	});
+
+	it("changes the snapshot ID when an item crosses a full week of age inside the day", () => {
+		// Created at 12:00 UTC on 17 November: two full weeks old at 12:00 UTC on 1 December.
+		const store = storeOf([storedTask(1, { createdAt: "2026-11-17T12:00:00.000Z" })]);
+		const before = buildFocus(store, new Date("2026-12-01T11:59:00.000Z"), { ownerNames: me });
+		const after = buildFocus(store, new Date("2026-12-01T12:00:00.000Z"), { ownerNames: me });
+		expect([before.day, before.groups.nextUp[0]!.effectivePriority]).toEqual(["2026-12-01", 9660]);
+		expect([after.day, after.groups.nextUp[0]!.effectivePriority]).toEqual(["2026-12-01", 9650]);
+		expect(after.snapshotId).not.toBe(before.snapshotId);
+	});
+
+	it("warns when the owner names are not configured", () => {
+		const items = [storedTask(1, { owner: "Julian Duru", due: "2026-11-28" })];
+		const from = (ownerNames: string[], ownerNamesSource?: "flag" | "config" | "env" | "login" | "none") =>
+			buildFocus(storeOf(items), at, { ownerNames, ownerNamesSource });
+		expect(from(me, "config")).toMatchObject({ ownerNamesSource: "config", warnings: [] });
+		expect(from(me)).toMatchObject({ ownerNamesSource: "flag", warnings: [] });
+		expect(from(me, "env").warnings).toEqual([]);
+		// On a server the login name is "root". The user's own late item then shows under Chase, with a warning.
+		const server = from(["root"], "login");
+		expect(server).toMatchObject({ ownerNamesSource: "login", warnings: ["owner_names_not_configured"] });
+		expect(server.groups.chase[0]).toMatchObject({ reason: "Julian Duru is 3 days late" });
+		expect(from([])).toMatchObject({ ownerNamesSource: "none", warnings: ["owner_names_not_configured"] });
+	});
+
+	it("does not let a first name claim another person's late item", () => {
+		// The config has the full name. The login name "julian" is not joined to it.
+		const focus = focusOf(
+			[
+				storedTask(1, { owner: "Julian Okafor", due: "2026-11-28" }),
+				storedTask(2, { owner: "Julian", due: "2026-11-28" }),
+			],
+			at,
+			["Julian Duru"],
+		);
+		expect(ids(focus, "overdue")).toEqual([2]);
+		expect(focus.groups.chase[0]).toMatchObject({ id: taskId(1), reason: "Julian Okafor is 3 days late" });
 	});
 
 	it("does not change the store it reads", () => {
@@ -325,18 +578,27 @@ describe("buildFocus", () => {
 	it("builds every reason phrase in one function", () => {
 		expect(focusReason("overdue", { days: 3 })).toBe("Overdue 3 days");
 		expect(focusReason("due_soon", { days: 1 })).toBe("Due tomorrow");
-		expect(focusReason("other_late", { days: 5, owner: "Seyi" })).toBe("Seyi is 5 days late");
-		expect(focusReason("other_late", { days: 1, owner: null })).toBe("1 day late");
+		expect(focusReason("other_late", { days: 5, name: "Seyi" })).toBe("Seyi is 5 days late");
+		expect(focusReason("other_late", { days: 1, name: null })).toBe("Someone is 1 day late");
+		expect(focusReason("other_late", { days: 2, name: "Seyi", dateConfirmed: false, pinnedNote: true })).toBe(
+			"Seyi is 2 days late, date unconfirmed, pinned",
+		);
 		expect(focusReason("pinned", { until: "2026-12-08" })).toBe("Pinned until 8 Dec");
 		expect(focusReason("no_date", { days: 9 })).toBe("No date for 9 days");
 		expect(focusReason("no_date")).toBe("No date");
+		expect(focusReason("date_invalid")).toBe("Date is not valid");
+		expect(focusReason("owner_unknown_late", { days: 11 })).toBe("Owner unknown, 11 days late");
+		expect(focusReason("waiting_undated", { name: "Seyi" })).toBe("Waiting on Seyi, no date yet");
+		expect(focusReason("waiting_dated", { name: null, days: 3, until: "2026-12-04" })).toBe(
+			"Waiting on Someone, due 4 Dec",
+		);
 		expect(focusReason("yours_brief")).toBe("Yours, from the daily brief");
 	});
 });
 
 describe("buildFocus on a store like the real one", () => {
 	it("gives a sensible focus when no item has a due date", () => {
-		const focus = buildFocus(realisticStore(), at, { ownerNames: ["Julian Duru", "julian"] });
+		const focus = buildFocus(realisticStore(), at, { ownerNames: ["Julian Duru"], ownerNamesSource: "config" });
 		expect(focus.counts).toEqual({
 			overdue: 0,
 			dueToday: 0,
@@ -344,9 +606,13 @@ describe("buildFocus on a store like the real one", () => {
 			nextUp: 6,
 			needsAttention: 6,
 			new: 1,
+			waiting: 3,
+			later: 0,
 			snoozed: 0,
 			open: 16,
+			unplaced: 0,
 		});
+		expect(focus.warnings).toEqual([]);
 		// The two meeting items of the user (request, 180) rank above the four brief tasks (plan, 80).
 		expect(ids(focus, "nextUp")).toEqual([12, 13, 1, 2, 3, 4]);
 		for (const n of [1, 2, 3, 4])
@@ -368,8 +634,13 @@ describe("buildFocus on a store like the real one", () => {
 			[14, "date", "No date for 11 days"],
 			[15, "owner", "Owner unknown"],
 		]);
-		// Younger follow-ups of other people are in no group yet. The one added today is new.
-		for (const n of [8, 9, 11]) expect(groupOf(focus, n)).toEqual([]);
+		// Younger follow-ups of other people wait, with no date yet. The one added today is new.
+		expect(focus.groups.waiting.map((row) => [Number(row.id.slice(-4)), row.reason])).toEqual([
+			[8, "Waiting on Bashir, no date yet"],
+			[9, "Waiting on Tjaart, no date yet"],
+			[11, "Waiting on Ugo, no date yet"],
+		]);
 		expect(ids(focus, "new")).toEqual([16]);
+		expect(focus.groups.overdue).toEqual([]);
 	});
 });
