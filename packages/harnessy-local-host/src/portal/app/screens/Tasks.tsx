@@ -830,6 +830,8 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 	}, [wantsOther]);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | undefined>(undefined);
+	// The error is about a delayed Done or Drop, not about the row whose detail is open.
+	const [commitFailed, setCommitFailed] = useState(false);
 	const toggle = (id: string) => setExpanded(expanded === id ? undefined : id);
 	const phone = usePhoneLayout();
 	const tile = tasks.data?.tiles.tasks;
@@ -840,11 +842,16 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 		TASK_TABS.find((id) => id === rest[0]) ??
 		(rest[0] !== "focus" && tile?.state === "ok" && focus === undefined ? "mine" : "focus");
 	const tab: TaskTab = view === "focus" ? "mine" : view;
-	/** Send each change in order, stopping at the first refusal; refresh after any success. */
+	/**
+	 * Send each change in order, stopping at the first refusal, then read the list again. The page
+	 * stays busy until the new list is shown, so no control can act on a row that the list no longer
+	 * has. After a refusal the answer does not wait for that read.
+	 */
 	const sendAll = (bodies: ReadonlyArray<Record<string, unknown>>): Promise<boolean> => {
 		if (client === undefined) return Promise.resolve(false);
 		setBusy(true);
 		setError(undefined);
+		setCommitFailed(false);
 		const run = async () => {
 			let changed = false;
 			let saved = true;
@@ -863,8 +870,8 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 				if (typeof stored === "string" && typeof body.id === "string" && stored !== body.id)
 					setExpanded((current) => (current === body.id ? stored : current));
 			}
-			setBusy(false);
-			if (changed) tasks.refresh();
+			const shown = (changed ? tasks.refresh() : Promise.resolve()).then(() => setBusy(false));
+			if (saved) await shown;
 			return saved;
 		};
 		return run();
@@ -872,14 +879,31 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 	// A Done or a Drop on the Focus tab waits for its Undo time. When the page is hidden or closed,
 	// or the screen goes away, it is sent with `keepalive`, which does not need the page to stay.
 	const commit = usePendingCommit(
-		(body) => sendAll([body]),
+		(body) =>
+			sendAll([body]).then((saved) => {
+				if (!saved) setCommitFailed(true);
+				return saved;
+			}),
 		client === undefined
 			? undefined
-			: (body) => void client.taskAction(body, { keepalive: true }).then(() => tasks.refresh()),
+			: async (body) => {
+					const result = await client.taskAction(body, { keepalive: true });
+					// The user is away. The alert and the row are there when the user comes back.
+					if (result.kind === "error") {
+						setError(result.message);
+						setCommitFailed(true);
+					}
+					await tasks.refresh();
+					return result.kind === "ok";
+				},
 	);
 	/** A waiting Done or Drop goes first, so the store gets the changes in the order the user made them. */
-	const actAll = async (bodies: ReadonlyArray<Record<string, unknown>>): Promise<boolean> =>
-		(await commit.flush()) ? sendAll(bodies) : false;
+	const actAll = async (bodies: ReadonlyArray<Record<string, unknown>>): Promise<boolean> => {
+		if (await commit.flush()) return sendAll(bodies);
+		// The waiting change was refused, so the change that the user just made was not sent. Say so.
+		setError((message) => (message === undefined ? message : `${message} Your other change was not sent.`));
+		return false;
+	};
 	const act = (body: Record<string, unknown>) => actAll([body]);
 	// Another tab does not show the Undo control, so the waiting change is sent when the Focus tab is left.
 	const flushPending = useRef(commit.flush);
@@ -887,7 +911,9 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 	useEffect(() => {
 		if (view !== "focus") void flushPending.current();
 	}, [view]);
-	const counts = focus === undefined ? undefined : focusHeaderCounts(focus, commit.pending?.id);
+	const counts = focus === undefined ? undefined : focusHeaderCounts(focus, commit.hidden);
+	// A row whose Done or Drop waits, or is on its way, is in no tab and in no count.
+	const listed = commit.hidden.size === 0 ? all : all.filter((task) => !commit.hidden.has(task.id));
 	const move = (id: string, direction: -1 | 1) => {
 		// The neighbour is the next stored row you can see in this view and group;
 		// primary rows always sort above other-source rows, so a move never crosses.
@@ -936,8 +962,11 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 			</div>
 			<div className="screen-header task-header-actions">
 				{client !== undefined ? <AddForm onAdd={act} busy={busy} open={adding} onOpenChange={setAdding} /> : null}
-				{/* A refusal for a row with an open detail shows in that detail. The Focus tab shows its own. */}
-				{error !== undefined && view !== "focus" && !all.some((task) => task.id === expanded) ? (
+				{/*
+				 * A refusal for a row with an open detail shows in that detail. A refused Done or Drop of
+				 * the Focus tab is about another row, so it shows here. The Focus tab shows its own.
+				 */}
+				{error !== undefined && view !== "focus" && (commitFailed || !all.some((task) => task.id === expanded)) ? (
 					<p className="form-error" role="alert">
 						{error}
 					</p>
@@ -947,7 +976,7 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 				label="Task views"
 				items={[
 					{ id: "focus", label: "Focus" },
-					...TABS.map((item) => ({ ...item, count: tasksForView(all, item.id, otherSources).length })),
+					...TABS.map((item) => ({ ...item, count: tasksForView(listed, item.id, otherSources).length })),
 				]}
 				current={view}
 				hrefOf={(id) => routeHref("tasks", id)}
@@ -967,13 +996,14 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 							) : (
 								<FocusView
 									focus={data.focus}
-									tasks={data.tasks}
+									tasks={listed}
 									writable={client !== undefined}
 									busy={busy}
 									error={error}
 									phone={phone}
 									adding={adding}
 									pending={commit.pending}
+									hidden={commit.hidden}
 									act={actAll}
 									onCommit={commit.start}
 									onUndo={commit.undo}
@@ -1011,7 +1041,7 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 					{tasks.status === "loading" ? <p className="muted">Loading</p> : null}
 					<WithTile tile={tile}>
 						{(data) => {
-							const shown = tasksForView(data.tasks, tab, otherSources);
+							const shown = tasksForView(listed, tab, otherSources);
 							const canReorder = tab === "mine" || tab === "waiting";
 							return (
 								<>
@@ -1047,7 +1077,7 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 																	onAct={act}
 																	onMove={move}
 																	busy={busy}
-																	error={expanded === task.id ? error : undefined}
+																	error={expanded === task.id && !commitFailed ? error : undefined}
 																	canMove={false}
 																/>
 															))}
@@ -1066,7 +1096,7 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 															onAct={act}
 															onMove={move}
 															busy={busy}
-															error={expanded === task.id ? error : undefined}
+															error={expanded === task.id && !commitFailed ? error : undefined}
 															canMove={canReorder && task.inStore}
 														/>
 													))}
@@ -1113,7 +1143,7 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 																	onAct={act}
 																	onMove={move}
 																	busy={busy}
-																	error={expanded === task.id ? error : undefined}
+																	error={expanded === task.id && !commitFailed ? error : undefined}
 																	canMove={false}
 																/>
 															))}
@@ -1131,7 +1161,7 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 																onAct={act}
 																onMove={move}
 																busy={busy}
-																error={expanded === task.id ? error : undefined}
+																error={expanded === task.id && !commitFailed ? error : undefined}
 																canMove={canReorder && task.inStore}
 															/>
 														))}

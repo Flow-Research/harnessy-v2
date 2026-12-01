@@ -42,6 +42,7 @@ export const FOCUS_KEYS = {
 	drop: "#",
 	edit: "e",
 	add: "n",
+	undo: "z",
 	help: "?",
 } as const;
 
@@ -70,41 +71,65 @@ export interface PendingCommit {
  *   and when the Focus tab is left. It resolves to false when the commit was refused.
  * - When the page is hidden or closed, or the Tasks screen goes away, the held commit is sent with
  *   `leave`, which must not need the page to stay open.
+ *
+ * `send` and `leave` must resolve only after the list was read again. `hidden` is the held row and
+ * each row whose write is on its way: a row is in it from the moment its commit is held until the
+ * write has an answer and the new list is shown. So the row cannot be acted on a second time while
+ * the old list still has it. A refused write takes the row out of `hidden`, so it comes back.
  */
 export const usePendingCommit = (
 	send: (body: Body) => Promise<boolean>,
-	leave: ((body: Body) => void) | undefined,
+	leave: ((body: Body) => Promise<boolean>) | undefined,
 ): {
 	readonly pending: PendingCommit | null;
+	readonly hidden: ReadonlySet<string>;
 	readonly start: (commit: PendingCommit) => void;
 	readonly undo: () => void;
 	readonly flush: () => Promise<boolean>;
 } => {
 	const [pending, setPending] = useState<PendingCommit | null>(null);
+	const [settling, setSettling] = useState<ReadonlyArray<string>>([]);
 	const held = useRef<PendingCommit | null>(null);
 	const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 	const sender = useRef(send);
 	sender.current = send;
 	const leaver = useRef(leave);
 	leaver.current = leave;
+	/** Take the held commit to send it. Its row stays hidden until `settled` runs. */
 	const take = (): PendingCommit | null => {
 		const commit = held.current;
 		held.current = null;
 		clearTimeout(timer.current);
+		if (commit !== null) setSettling((ids) => [...ids, commit.id]);
 		setPending(null);
 		return commit;
 	};
+	const settled = (id: string) =>
+		setSettling((ids) => {
+			const at = ids.indexOf(id);
+			return at === -1 ? ids : [...ids.slice(0, at), ...ids.slice(at + 1)];
+		});
+	const deliver = (commit: PendingCommit, run: (body: Body) => Promise<boolean>): Promise<boolean> =>
+		run(commit.body)
+			.catch(() => false)
+			.then((saved) => {
+				settled(commit.id);
+				return saved;
+			});
 	const flush = (): Promise<boolean> => {
 		const commit = take();
-		return commit === null ? Promise.resolve(true) : sender.current(commit.body);
+		return commit === null ? Promise.resolve(true) : deliver(commit, sender.current);
 	};
 	const flusher = useRef(flush);
 	flusher.current = flush;
-	// biome-ignore lint/correctness/useExhaustiveDependencies: `take` reads refs only; the listeners are set one time
+	// biome-ignore lint/correctness/useExhaustiveDependencies: `take` and `deliver` read refs only; the listeners are set one time
 	useEffect(() => {
 		const left = () => {
 			const commit = take();
-			if (commit !== null) leaver.current?.(commit.body);
+			if (commit === null) return;
+			const run = leaver.current;
+			if (run === undefined) settled(commit.id);
+			else void deliver(commit, run);
 		};
 		const hidden = () => {
 			if (document.visibilityState === "hidden") left();
@@ -118,39 +143,43 @@ export const usePendingCommit = (
 			left();
 		};
 	}, []);
+	const hidden = new Set(settling);
+	if (pending !== null) hidden.add(pending.id);
 	return {
 		pending,
+		hidden,
 		start: (commit) => {
 			const earlier = take();
 			held.current = commit;
 			setPending(commit);
 			timer.current = setTimeout(() => void flusher.current(), FOCUS_UNDO_MS);
-			if (earlier !== null) void sender.current(earlier.body);
+			if (earlier !== null) void deliver(earlier, sender.current);
 		},
 		undo: () => {
-			take();
+			held.current = null;
+			clearTimeout(timer.current);
+			setPending(null);
 		},
 		flush,
 	};
 };
 
-/** The four counts of the header, less a row that waits for its commit. */
+/** The four counts of the header, less the rows that wait for their commit or whose write is on its way. */
 export const focusHeaderCounts = (
 	focus: Focus,
-	pendingId: string | undefined,
+	hidden: ReadonlySet<string>,
 ): { readonly overdue: number; readonly dueToday: number; readonly chase: number; readonly mineOpen: number } => {
-	const holds = (group: FocusGroupId): number =>
-		pendingId !== undefined && focus.groups[group].some((row) => row.id === pendingId) ? 1 : 0;
-	const mine =
-		pendingId !== undefined &&
-		FOCUS_SECTIONS.some((section) =>
-			focus.groups[section.id].some((row) => row.id === pendingId && row.ownerClass === "self"),
-		);
+	const holds = (group: FocusGroupId): number => focus.groups[group].filter((row) => hidden.has(row.id)).length;
+	const mine = FOCUS_SECTIONS.reduce(
+		(count, section) =>
+			count + focus.groups[section.id].filter((row) => hidden.has(row.id) && row.ownerClass === "self").length,
+		0,
+	);
 	return {
 		overdue: focus.counts.overdue - holds("overdue"),
 		dueToday: focus.counts.dueToday - holds("dueToday"),
 		chase: focus.counts.chase - holds("chase"),
-		mineOpen: focus.counts.mineOpen - (mine ? 1 : 0),
+		mineOpen: focus.counts.mineOpen - mine,
 	};
 };
 
@@ -225,6 +254,7 @@ const HELP: ReadonlyArray<readonly [string, string]> = [
 	[FOCUS_KEYS.drop, "Drop"],
 	[FOCUS_KEYS.edit, "Edit"],
 	[FOCUS_KEYS.add, "Add a task"],
+	[FOCUS_KEYS.undo, "Undo a Done, a Drop or a snooze, while its notice shows"],
 	[FOCUS_KEYS.help, "Show or hide this list"],
 ];
 
@@ -752,6 +782,7 @@ export const FocusView = ({
 	phone,
 	adding,
 	pending,
+	hidden,
 	act,
 	onCommit,
 	onUndo,
@@ -770,8 +801,10 @@ export const FocusView = ({
 	act: (bodies: ReadonlyArray<Body>) => Promise<boolean>;
 	/** The add form is open. The action keys are off while it is. */
 	adding: boolean;
-	/** The Done or Drop that waits to be sent. Its row is not shown. */
+	/** The Done or Drop that waits to be sent, for the Undo notice. */
 	pending: PendingCommit | null;
+	/** The rows that are not shown: the one that waits, and each one whose write is on its way. */
+	hidden: ReadonlySet<string>;
 	/** Hold a Done or a Drop until the Undo time ends. */
 	onCommit: (commit: PendingCommit) => void;
 	onUndo: () => void;
@@ -789,9 +822,9 @@ export const FocusView = ({
 	const pane = useRef<HTMLDivElement>(null);
 	const lastIndex = useRef(0);
 
-	// A row whose Done or Drop waits to be sent is not shown, also after the page reads the list again.
+	// A row whose Done or Drop waits, or is on its way, is not shown until the list has its result.
 	const rowsOf = (id: FocusGroupId): ReadonlyArray<FocusRow> =>
-		pending === null ? focus.groups[id] : focus.groups[id].filter((row) => row.id !== pending.id);
+		hidden.size === 0 ? focus.groups[id] : focus.groups[id].filter((row) => !hidden.has(row.id));
 	const calm = URGENT.every((id) => rowsOf(id).length === 0);
 	const sections = FOCUS_SECTIONS.filter(
 		(section) => !(calm && URGENT.includes(section.id)) && !(section.id === "new" && rowsOf("new").length === 0),
@@ -912,6 +945,17 @@ export const FocusView = ({
 		},
 	};
 
+	const canUndo = pending !== null || (notice?.undo !== undefined && !busy);
+	const undo = () => {
+		if (pending !== null) onUndo();
+		else if (notice?.undo !== undefined) {
+			const bodies = notice.undo;
+			setNotice(null);
+			void act(bodies);
+		}
+	};
+	const message = pending?.text ?? notice?.text;
+
 	useScreenKeys((event) => {
 		if (event.metaKey || event.ctrlKey || event.altKey || isTyping(event.target)) return;
 		const target = event.target instanceof Element ? event.target : null;
@@ -923,6 +967,13 @@ export const FocusView = ({
 					: 0;
 		// A key that is held down repeats. Only a move may repeat; an action runs one time for each press.
 		if (event.repeat && step === 0) return;
+		// Undo works from anywhere on the tab while its notice shows.
+		if (event.key === FOCUS_KEYS.undo) {
+			if (!canUndo) return;
+			event.preventDefault();
+			undo();
+			return;
+		}
 		// The snooze menu has the focus while it is open, so its two day keys are read first.
 		if (
 			menu?.kind === "snooze" &&
@@ -1014,31 +1065,23 @@ export const FocusView = ({
 					the tasks sync configuration.
 				</p>
 			) : null}
-			{pending !== null ? (
-				<output className="focus-notice">
-					<span>{pending.text}</span>
-					<button type="button" className="button button-sm" onClick={onUndo}>
-						Undo
-					</button>
-				</output>
-			) : notice === null ? null : (
-				<output className="focus-notice">
-					<span>{notice.text}</span>
-					{notice.undo === undefined ? null : (
+			{/* One live region for the whole life of the tab: only its text changes, so a screen reader says it. */}
+			<output className="visually-hidden focus-live">{message ?? ""}</output>
+			{message === undefined ? null : (
+				<div className="focus-notice">
+					<span aria-hidden="true">{message}</span>
+					{pending !== null || notice?.undo !== undefined ? (
 						<button
 							type="button"
 							className="button button-sm"
-							disabled={busy}
-							onClick={() => {
-								const undo = notice.undo!;
-								setNotice(null);
-								void act(undo);
-							}}
+							title={`Undo (${FOCUS_KEYS.undo})`}
+							disabled={!canUndo}
+							onClick={undo}
 						>
 							Undo
 						</button>
-					)}
-				</output>
+					) : null}
+				</div>
 			)}
 			{error !== undefined && detailEntry === undefined ? (
 				<p className="form-error" role="alert">

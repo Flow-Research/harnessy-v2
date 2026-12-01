@@ -84,6 +84,10 @@ const portal = (
 		readonly derived?: number;
 		/** Each write waits for this before the portal answers. */
 		readonly gate?: () => Promise<void>;
+		/** Each read takes its answer when it starts, then waits for this before it returns it. */
+		readonly readGate?: () => Promise<void>;
+		/** The portal answers this write with 401: the session is over. */
+		readonly signedOut?: (body: Record<string, unknown>) => boolean;
 	} = {},
 ) => {
 	const state = new TasksState(join(tempDir("focus-app"), "tasks.json"), () => NOW);
@@ -144,8 +148,12 @@ const portal = (
 		};
 	};
 	const client = {
-		get: async (path: string): Promise<ApiResult> =>
-			path === "/v1/tasks" ? { kind: "ok", body: envelope() } : { kind: "error", message: path },
+		get: async (path: string): Promise<ApiResult> => {
+			if (path !== "/v1/tasks") return { kind: "error", message: path };
+			const body = envelope();
+			await options.readGate?.();
+			return { kind: "ok", body };
+		},
 		taskAction: async (
 			body: Record<string, unknown>,
 			sendOptions: { readonly keepalive?: boolean } = {},
@@ -153,6 +161,7 @@ const portal = (
 			calls.push(body);
 			sent.push({ body, keepalive: sendOptions.keepalive === true });
 			await options.gate?.();
+			if (options.signedOut?.(body) === true) return { kind: "signed_out" };
 			const refused = options.refuse?.(body);
 			if (refused !== undefined) return { kind: "error", message: refused };
 			const id = body.id as string;
@@ -478,8 +487,19 @@ it("takes a done or dropped row off the page at once, and Undo brings it back wi
 	expect(fake.calls).toEqual([]);
 	const notice = container.querySelector(".focus-notice")!;
 	expect(notice.textContent).toBe(`Done: ${T.overdue}Undo`);
-	expect(notice.tagName).toBe("OUTPUT");
+	// The Mine tab counts the same rows as the header.
+	const mineCount = () => container.querySelector('.tabs a[href="#/tasks/mine"] .tab-count')?.textContent;
+	expect(mineCount()).toBe("6");
+	// One live region says the notice. It is the same element before, during and after, and it does not take the focus.
+	const live = container.querySelector(".focus-live")!;
+	expect(live.tagName).toBe("OUTPUT");
+	expect(live.textContent).toBe(`Done: ${T.overdue}`);
+	expect(notice.querySelector("span")?.getAttribute("aria-hidden")).toBe("true");
+	expect(document.activeElement?.closest(".focus-notice, .focus-live")).toBeNull();
 	await click(named("Undo"));
+	expect(container.querySelector(".focus-live")).toBe(live);
+	expect(live.textContent).toBe("");
+	expect(mineCount()).toBe("7");
 	expect(rowOf(T.overdue)).toBeDefined();
 	expect(groups()[0]!.rows).toEqual([T.overdue]);
 	expect(stats()[0]).toBe("1Overdue");
@@ -582,7 +602,11 @@ it("does not send the next write when the waiting change is refused", async () =
 	await render(fake.client);
 	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
 	await click(inRow(T.unconfirmed, "Fri 4 Dec unconfirmed"));
-	await waitFor(() => expect(container.querySelector('.focus [role="alert"]')?.textContent).toBe("Refused."));
+	await waitFor(() =>
+		expect(container.querySelector('.focus [role="alert"]')?.textContent).toBe(
+			"Refused. Your other change was not sent.",
+		),
+	);
 	expect(fake.calls).toEqual([{ action: "complete", id: taskId(1) }]);
 	expect(rowOf(T.overdue)).toBeDefined();
 	expect(fake.item(13).dueAuthority).toBe("candidate");
@@ -1102,7 +1126,7 @@ it("moves the cursor with the keys and runs each key action on the row under it"
 	expect(document.activeElement).toBe(container.querySelector(".focus-pane .task-edit input"));
 	await click(named("Close", container.querySelector(".focus-pane")!));
 	// A key that has no action is left alone.
-	expect((await press("z")).defaultPrevented).toBe(false);
+	expect((await press("q")).defaultPrevented).toBe(false);
 	expect((await press("Escape")).defaultPrevented).toBe(false);
 	expect(fake.calls).toHaveLength(sent);
 });
@@ -1300,7 +1324,20 @@ it("opens the add form with n and the list of keys with ?", async () => {
 	await press(FOCUS_KEYS.help);
 	const help = container.querySelector(".focus-help")!;
 	expect(help.getAttribute("aria-label")).toBe("Keyboard shortcuts");
-	for (const expected of ["j / k or the arrow keys", "Enter", "x", "s then t or m", "d", "a", "c", "#", "e", "n", "?"])
+	for (const expected of [
+		"z",
+		"j / k or the arrow keys",
+		"Enter",
+		"x",
+		"s then t or m",
+		"d",
+		"a",
+		"c",
+		"#",
+		"e",
+		"n",
+		"?",
+	])
 		expect([...help.querySelectorAll("kbd")].map((entry) => entry.textContent)).toContain(expected);
 	await press(FOCUS_KEYS.help);
 	expect(container.querySelector(".focus-help")).toBeNull();
@@ -1464,4 +1501,232 @@ it("names the owner of a row", () => {
 	expect(focusOwnerText(row("other", "Seyi"))).toBe("Seyi");
 	expect(focusOwnerText(row("other", null))).toBe("someone else");
 	expect(lagosCalendarDate(NOW)).toBe(TODAY);
+});
+
+it("keeps the row away while its write is on its way and until the new list is shown", async () => {
+	const writes: Array<() => void> = [];
+	const reads: Array<() => void> = [];
+	let holdReads = false;
+	const fake = portal(richStore(), {
+		gate: () => new Promise<void>((resolve) => writes.push(resolve)),
+		readGate: () => (holdReads ? new Promise<void>((resolve) => reads.push(resolve)) : Promise.resolve()),
+	});
+	await render(fake.client);
+	const stats = () => [...container.querySelectorAll(".task-head .stat")].map((stat) => stat.textContent);
+	const mineCount = () => container.querySelector('.tabs a[href="#/tasks/mine"] .tab-count')?.textContent;
+	expect(mineCount()).toBe("7");
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	// A second Done sends the first one now. Its write has no answer yet.
+	await click(inRow(T.today, `Mark ${T.today} done`));
+	expect(fake.calls).toEqual([{ action: "complete", id: taskId(1) }]);
+	const away = () => {
+		expect(rowOf(T.overdue)).toBeUndefined();
+		expect(rowOf(T.today)).toBeUndefined();
+		expect(stats().slice(0, 2)).toEqual(["0Overdue", "0Due today"]);
+		expect(stats()[3]).toBe("4Open for me");
+		expect(mineCount()).toBe("5");
+		expect(container.querySelector(`button[aria-label="Mark ${T.overdue} done"]`)).toBeNull();
+	};
+	away();
+	// The write is stored, and the read that follows it has no answer yet: the old list still has the row.
+	holdReads = true;
+	await act(async () => {
+		for (const release of writes.splice(0)) release();
+	});
+	await waitFor(() => expect(reads.length).toBeGreaterThan(0));
+	expect(fake.item(1).status).toBe("done");
+	away();
+	// The page is still busy, so no other row can be changed on the old list either.
+	expect((inRow(T.chase, `Mark ${T.chase} done`) as HTMLButtonElement).disabled).toBe(true);
+	await press("j");
+	await press(FOCUS_KEYS.done);
+	expect(rowOf(T.chase)).toBeDefined();
+	// The new list is shown: the first row is gone for good and the second one still waits.
+	holdReads = false;
+	await act(async () => {
+		for (const release of reads.splice(0)) release();
+	});
+	await waitFor(() => expect((inRow(T.chase, `Mark ${T.chase} done`) as HTMLButtonElement).disabled).toBe(false));
+	away();
+	expect(named("Undo")).toBeDefined();
+	expect(fake.calls).toEqual([{ action: "complete", id: taskId(1) }]);
+});
+
+it("sends nothing more when the time of the first Done ends after a second Done", async () => {
+	const fake = portal(richStore());
+	await render(fake.client);
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const settle = async (ms: number) =>
+		act(async () => {
+			await vi.advanceTimersByTimeAsync(ms);
+		});
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	await settle(3_000);
+	await click(inRow(T.today, `Mark ${T.today} done`));
+	await settle(10);
+	expect(fake.calls).toEqual([{ action: "complete", id: taskId(1) }]);
+	// 6.5 seconds after the first Done: its time is over, and it was sent one time only.
+	await settle(3_500);
+	expect(fake.calls).toHaveLength(1);
+	expect(named("Undo")).toBeDefined();
+	// 6 seconds after the second Done.
+	await settle(3_000);
+	expect(fake.calls).toEqual([
+		{ action: "complete", id: taskId(1) },
+		{ action: "complete", id: taskId(2) },
+	]);
+	await settle(FOCUS_UNDO_MS * 2);
+	expect(fake.calls).toHaveLength(2);
+	expect(rowOf(T.overdue)).toBeUndefined();
+	expect(rowOf(T.today)).toBeUndefined();
+});
+
+it("shows the alert and the row again when a change that was sent on page hide is refused", async () => {
+	const fake = portal(richStore(), { refuse: () => "The task service refused the change." });
+	await render(fake.client);
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+	onTestFinished(() => {
+		delete (document as { visibilityState?: unknown }).visibilityState;
+	});
+	// The page is hidden and then closed: the one held change is sent one time.
+	await act(async () => {
+		document.dispatchEvent(new Event("visibilitychange"));
+		window.dispatchEvent(new Event("pagehide"));
+	});
+	expect(fake.sent).toEqual([{ body: { action: "complete", id: taskId(1) }, keepalive: true }]);
+	await waitFor(() =>
+		expect(container.querySelector('.focus [role="alert"]')?.textContent).toBe(
+			"The task service refused the change.",
+		),
+	);
+	await waitFor(() => expect(rowOf(T.overdue)).toBeDefined());
+	expect(fake.item(1).status).toBe("todo");
+	expect(fake.sent).toHaveLength(1);
+});
+
+it("brings the row back with no alert when the session ended before the delayed write", async () => {
+	const fake = portal(richStore(), { signedOut: () => true });
+	await render(fake.client);
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(FOCUS_UNDO_MS + 50);
+	});
+	expect(fake.calls).toEqual([{ action: "complete", id: taskId(1) }]);
+	expect(rowOf(T.overdue)).toBeDefined();
+	expect(container.querySelector('[role="alert"]')).toBeNull();
+	expect(container.querySelector(".focus-notice")).toBeNull();
+	expect(fake.item(1).status).toBe("todo");
+	// Nothing is sent a second time.
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(FOCUS_UNDO_MS * 2);
+	});
+	expect(fake.calls).toHaveLength(1);
+});
+
+it("shows the result of a write, not the answer of a read that started before it", async () => {
+	const reads: Array<() => void> = [];
+	let holdReads = false;
+	const fake = portal(richStore(), {
+		readGate: () => (holdReads ? new Promise<void>((resolve) => reads.push(resolve)) : Promise.resolve()),
+	});
+	await render(fake.client);
+	// A periodic read starts and takes the list as it is now. Its answer is slow.
+	holdReads = true;
+	let periodic: Promise<void> | undefined;
+	await act(async () => {
+		periodic = dataStore.refresh("/v1/tasks");
+	});
+	expect(reads).toHaveLength(1);
+	// A second periodic read joins the first one.
+	expect(dataStore.refresh("/v1/tasks")).toBe(periodic);
+	holdReads = false;
+	await click(inRow(T.unconfirmed, "Fri 4 Dec unconfirmed"));
+	expect(fake.item(13).dueAuthority).toBe("human");
+	// The old answer arrives. The page then reads again, and shows the confirmed date.
+	await act(async () => {
+		for (const release of reads.splice(0)) release();
+		await periodic;
+	});
+	await waitFor(() => expect(rowOf(T.unconfirmed)!.querySelector(".focus-chip-unconfirmed")).toBeNull());
+	expect(rowOf(T.unconfirmed)!.querySelector(".focus-reason")?.textContent).toBe("Due in 3 days");
+});
+
+it("undoes a Done, a Drop or a snooze with z, and never while a field has the focus", async () => {
+	const fake = portal(richStore());
+	await render(fake.client);
+	// Nothing to undo: the key is left alone.
+	expect((await press(FOCUS_KEYS.undo)).defaultPrevented).toBe(false);
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	// In a field the key is a letter.
+	await click(named("Add task"));
+	const field = container.querySelector<HTMLInputElement>(".task-add input")!;
+	expect((await press(FOCUS_KEYS.undo, field)).defaultPrevented).toBe(false);
+	expect(rowOf(T.overdue)).toBeUndefined();
+	await click(named("Cancel"));
+	// A held key is not a press.
+	await act(async () => {
+		document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "z", repeat: true, bubbles: true }));
+	});
+	expect(rowOf(T.overdue)).toBeUndefined();
+	expect((await press(FOCUS_KEYS.undo)).defaultPrevented).toBe(true);
+	expect(rowOf(T.overdue)).toBeDefined();
+	expect(fake.calls).toEqual([]);
+	expect(container.querySelector(".focus-notice")).toBeNull();
+	expect(named("Undo")).toBeUndefined();
+	// A drop.
+	await click(inRow(T.today, "More actions"));
+	await click(named("Drop", container.querySelector(".focus-menu")!));
+	expect(named("Undo")!.getAttribute("title")).toBe("Undo (z)");
+	await press(FOCUS_KEYS.undo);
+	expect(rowOf(T.today)).toBeDefined();
+	expect(fake.calls).toEqual([]);
+	// A snooze: z sends the edit that puts the earlier day back. It works with the detail open too.
+	await click(inRow(T.today, "Snooze"));
+	await click(named("Tomorrow t", container.querySelector(".focus-menu")!));
+	await waitFor(() => expect(rowOf(T.today)).toBeUndefined());
+	await click(rowOf(T.chase)!.querySelector(".focus-title"));
+	await press(FOCUS_KEYS.undo, container.querySelector(".focus-pane")!);
+	await waitFor(() => expect(rowOf(T.today)).toBeDefined());
+	expect(fake.calls).toEqual([
+		{ action: "edit", id: taskId(2), set: { snoozedUntil: "2026-12-02" } },
+		{ action: "edit", id: taskId(2), set: { snoozedUntil: null } },
+	]);
+	// The chased notice has nothing to undo.
+	await click(named("Chased", container.querySelector(".focus-pane")!));
+	await waitFor(() =>
+		expect(container.querySelector(".focus-live")?.textContent).toBe("Marked as chased. Hidden for 2 days."),
+	);
+	expect((await press(FOCUS_KEYS.undo)).defaultPrevented).toBe(false);
+	expect(fake.calls).toHaveLength(3);
+});
+
+it("shows a refused Done on the tab that the user went to, also beside an open detail", async () => {
+	const fake = portal(richStore(), { refuse: (body) => (body.action === "complete" ? "Refused." : undefined) });
+	await render(fake.client, ["mine"]);
+	// A detail is open on Mine.
+	await click(named(T.today));
+	expect(container.querySelector(".task-detail")).not.toBeNull();
+	await show(fake.client, []);
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	// Leaving the Focus tab sends the Done. It is refused.
+	await show(fake.client, ["mine"]);
+	await waitFor(() => expect(container.querySelector('.screen-header [role="alert"]')?.textContent).toBe("Refused."));
+	// The alert is about another row, so the open detail does not show it.
+	expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1);
+	expect(container.querySelector('.task-detail [role="alert"]')).toBeNull();
+	expect(text()).toContain(T.overdue);
+	expect(fake.item(1).status).toBe("todo");
+	// A change behind a refused Done: the Done goes first, and the page says that the change was not sent.
+	await show(fake.client, []);
+	await waitFor(() => expect(rowOf(T.overdue)).toBeDefined());
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	await click(inRow(T.unconfirmed, "Fri 4 Dec unconfirmed"));
+	await waitFor(() =>
+		expect(container.querySelector('.focus [role="alert"]')?.textContent).toBe(
+			"Refused. Your other change was not sent.",
+		),
+	);
+	expect(fake.item(13).dueAuthority).toBe("candidate");
 });
