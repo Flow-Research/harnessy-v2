@@ -10,28 +10,69 @@ import type { StoredTask } from "./store.ts";
 /** Whose step an item is: the user's, another person's, or not known. */
 export type TaskOwnerClass = PriorityAction["owner"];
 
-const fold = (value: string): string => value.trim().toLowerCase().split(/\s+/u).filter(Boolean).join(" ");
+/**
+ * One spelling for a name: Unicode NFKC (so "José" typed with a separate accent
+ * equals "José"), lower case, no "@" in front, no bracketed note at the end
+ * ("Julian Duru (CEO)"), no punctuation at either end, single spaces.
+ */
+const fold = (value: string): string =>
+	value
+		.normalize("NFKC")
+		.toLowerCase()
+		.replace(/\s*[([{][^()[\]{}]*[)\]}]\s*$/u, "")
+		.replace(/^[\s\p{P}@]+|[\s\p{P}]+$/gu, "")
+		.split(/\s+/u)
+		.filter(Boolean)
+		.join(" ");
+
+/** Words that mean the user, whatever names are configured. */
+const SELF_WORDS: ReadonlySet<string> = new Set(["me", "i", "myself", "self"]);
+/** "d" or "d." gives "d". Any other word gives undefined. */
+const initialOf = (word: string): string | undefined => {
+	const letters = Array.from(word.replace(/\.$/u, ""));
+	return letters.length === 1 ? letters[0] : undefined;
+};
 
 /**
  * True when `owner` names the user.
  *
- * - An exact match always counts. Case and extra spaces do not matter.
+ * - "me", "I", "myself" and "self" always mean the user.
+ * - An exact match always counts, after the two texts get one spelling: see
+ *   `fold`.
  * - An owner of one word also matches a configured name that starts with
  *   that word: "Julian" matches the configured name "Julian Duru".
+ * - An owner of two words matches a configured name of two or more words
+ *   when one word is equal and the other is an initial: "Julian D", "Julian
+ *   D." and "J. Duru" match "Julian Duru". The words compared are the first
+ *   and the last word of the configured name.
  * - The opposite direction never matches. A configured name of one word does
  *   not claim an owner of several words, so "julian" does not match "Julian
- *   Okafor", "Julian and Seyi" or "Julian Duru".
+ *   Okafor", "Julian and Seyi", "Julian D." or "Julian Duru".
  *
  * An owner that names several people ("A and B", "A, B", "A & B", "A / B") has
- * several words or is not the first word of a name, so it matches only when the
- * whole text is a configured name.
+ * three or more words, or is not the first word of a name, so it matches only
+ * when the whole text is a configured name. Any other spelling of the user's
+ * name must be added to the configured names.
  */
 export const ownerIsSelf = (owner: string, ownerNames: ReadonlyArray<string>): boolean => {
 	const own = fold(owner);
 	if (own.length === 0) return false;
+	if (SELF_WORDS.has(own)) return true;
+	const words = own.split(" ");
 	return ownerNames.some((name) => {
 		const configured = fold(name);
-		return configured.length > 0 && (own === configured || (!own.includes(" ") && configured.startsWith(`${own} `)));
+		if (configured.length === 0) return false;
+		if (own === configured) return true;
+		const parts = configured.split(" ");
+		if (parts.length < 2) return false;
+		if (words.length === 1) return words[0] === parts[0];
+		if (words.length !== 2) return false;
+		const first = parts[0]!;
+		const last = parts[parts.length - 1]!;
+		return (
+			(words[0] === first && initialOf(words[1]!) === Array.from(last)[0]) ||
+			(words[1] === last && initialOf(words[0]!) === Array.from(first)[0])
+		);
 	});
 };
 

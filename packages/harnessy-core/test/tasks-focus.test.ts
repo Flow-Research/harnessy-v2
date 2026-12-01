@@ -48,6 +48,47 @@ describe("actionFromStoredTask", () => {
 			["Seyi", ["Julian Duru"], false],
 			["Julian", [], false],
 			["Duru", ["Julian Duru"], false],
+			// Words that always mean the user.
+			["me", ["Julian Duru"], true],
+			["Me", [], true],
+			["I", ["Julian Duru"], true],
+			["myself", [], true],
+			["Self", [], true],
+			["Me and Seyi", ["Julian Duru"], false],
+			// An initial with the other word in full.
+			["Julian D.", ["Julian Duru"], true],
+			["Julian D", ["Julian Duru"], true],
+			["julian d.", ["Julian Duru"], true],
+			["J. Duru", ["Julian Duru"], true],
+			["J Duru", ["Julian Duru"], true],
+			["Julian D.", ["Julian Chukwuma Duru"], true],
+			["Julian O.", ["Julian Duru"], false],
+			["J. Okafor", ["Julian Duru"], false],
+			["S. Duru", ["Julian Duru"], false],
+			["J. D.", ["Julian Duru"], false],
+			["Julian Du", ["Julian Duru"], false],
+			["Julian D.", ["julian"], false],
+			["Julian D. and Seyi", ["Julian Duru"], false],
+			["J. Duru, Seyi", ["Julian Duru"], false],
+			// Punctuation, a leading "@" and one bracketed note at the end.
+			["@julian", ["Julian Duru"], true],
+			["@Julian Duru", ["Julian Duru"], true],
+			["Julian Duru.", ["Julian Duru"], true],
+			["Julian Duru,", ["Julian Duru"], true],
+			["(Julian Duru)", ["Julian Duru"], false],
+			["Julian Duru (CEO)", ["Julian Duru"], true],
+			["Julian Duru [Flow Research]", ["Julian Duru"], true],
+			["Julian (CEO)", ["Julian Duru"], true],
+			["Julian Okafor (CEO)", ["Julian Duru"], false],
+			["Julian Duru (CEO) and Seyi", ["Julian Duru"], false],
+			["@julian", ["julian"], true],
+			["@Julian Okafor", ["julian"], false],
+			// Unicode: an accent typed as a separate mark, and full-width letters.
+			["Jose\u0301", ["Jos\u00E9"], true],
+			["Jos\u00E9 Silva", ["Jose\u0301 Silva"], true],
+			["Jose\u0301", ["Jos\u00E9 Silva"], true],
+			["Jose", ["Jos\u00E9"], false],
+			["\uFF2A\uFF55\uFF4C\uFF49\uFF41\uFF4E", ["Julian Duru"], true],
 		];
 		for (const [owner, names, self] of table)
 			expect([owner, names, ownerIsSelf(owner, names)]).toEqual([owner, names, self]);
@@ -136,6 +177,7 @@ describe("buildFocus", () => {
 			later: 0,
 			snoozed: 0,
 			open: 0,
+			mineOpen: 0,
 			unplaced: 0,
 		});
 	});
@@ -180,6 +222,7 @@ describe("buildFocus", () => {
 			later: 0,
 			snoozed: 0,
 			open: 13,
+			mineOpen: 5,
 			unplaced: 0,
 		});
 		expect(focus.groups.needsAttention.map((row) => [row.needs, row.reason])).toEqual([
@@ -374,7 +417,7 @@ describe("buildFocus", () => {
 			["owner", "owner_unknown_late", "Owner unknown, 11 days late"],
 			["owner", "owner_unknown_late", "Owner unknown, 6 days late"],
 			["owner", "owner_unknown", "Owner unknown"],
-			["owner", "owner_unknown", "Owner unknown"],
+			["owner", "owner_unknown", "Owner unknown, date unconfirmed"],
 		]);
 	});
 
@@ -539,6 +582,78 @@ describe("buildFocus", () => {
 		expect(after.snapshotId).not.toBe(before.snapshotId);
 	});
 
+	it("covers everything shown in the snapshot ID: titles, people, dates and warnings", () => {
+		const base = [
+			storedTask(1, { title: "Pay the invoice", due: "2026-11-28" }),
+			storedTask(2, { title: "Terms", owner: "Abiola", createdAt: "2026-10-01T09:00:00.000Z" }),
+			storedTask(3, { title: "Draft", due: "2026-12-20" }),
+		];
+		const id = (items: typeof base, source: "config" | "login" = "config") =>
+			buildFocus(storeOf(items), at, { ownerNames: me, ownerNamesSource: source }).snapshotId;
+		const edit = (n: number, over: Parameters<typeof storedTask>[1]) =>
+			base.map((item) => (item.id === taskId(n) ? { ...item, ...over } : item));
+		expect(id(base)).toBe(id(base.map((item) => ({ ...item }))));
+		// A title edit.
+		expect(id(edit(1, { title: "Pay the cloud invoice" }))).not.toBe(id(base));
+		// Another owner on a row whose reason ("No date for 61 days") does not name the owner.
+		const other = buildFocus(storeOf(edit(2, { owner: "Bashir" })), at, {
+			ownerNames: me,
+			ownerNamesSource: "config",
+		});
+		expect(other.groups.needsAttention[0]).toMatchObject({ reason: "No date for 61 days", counterparty: "Bashir" });
+		expect(other.snapshotId).not.toBe(id(base));
+		// A date that moves and keeps the group and the rank.
+		expect(id(edit(3, { due: "2026-12-21" }))).not.toBe(id(base));
+		// The same rows with a warning.
+		expect(id(base, "login")).not.toBe(id(base));
+	});
+
+	it("counts the user's open items that are not snoozed", () => {
+		const focus = focusOf([
+			storedTask(1, { due: "2026-11-28" }),
+			storedTask(2, {}),
+			storedTask(3, { owner: "me" }),
+			storedTask(4, { due: "2026-11-28", snoozedUntil: "2026-12-09" }),
+			storedTask(5, { owner: "Seyi" }),
+			storedTask(6, { status: "done" }),
+			storedTask(7, { sourceKind: "meeting" }),
+		]);
+		expect(focus.counts).toMatchObject({ mineOpen: 3, open: 6, snoozed: 1 });
+	});
+
+	it("says that a captured date is unconfirmed in every group", () => {
+		const candidate = { due: "2026-12-03", dueAuthority: "candidate" } as const;
+		const focus = focusOf([
+			storedTask(1, { sourceKind: "meeting", owner: "Julian", ...candidate }),
+			storedTask(2, { ...candidate, manualPriority: 1 }),
+			storedTask(3, { owner: "Seyi", ...candidate }),
+			storedTask(4, { owner: "Seyi", due: "2026-11-25", dueAuthority: "candidate" }),
+			storedTask(5, { owner: "Seyi", ...candidate, createdAt: "2026-12-01T08:00:00.000Z", manualPriority: 1 }),
+			storedTask(6, { due: "2026-12-03" }),
+		]);
+		expect(FOCUS_GROUPS.flatMap((group) => focus.groups[group].map((row) => [group, row.reason]))).toEqual([
+			["chase", "Seyi is 6 days late, date unconfirmed"],
+			["nextUp", "Pinned, date unconfirmed"],
+			["nextUp", "Due in 2 days"],
+			["nextUp", "Yours, from a meeting, date unconfirmed"],
+			["needsAttention", "Date unconfirmed, pinned"],
+			["needsAttention", "Date unconfirmed"],
+		]);
+		// A captured date still gives no points and no urgency.
+		expect(rowOf(focus, 1)).toMatchObject({ quadrant: "Q4", effectivePriority: 9560, dateConfirmed: false });
+	});
+
+	it("puts the user's item under a name variant in the user's groups", () => {
+		const focus = focusOf([
+			storedTask(1, { owner: "Julian D.", due: "2026-12-01" }),
+			storedTask(2, { owner: "me", due: "2026-11-28" }),
+			storedTask(3, { owner: "Julian Duru (CEO)", due: "2026-11-30" }),
+		]);
+		expect(ids(focus, "dueToday")).toEqual([1]);
+		expect(focus.groups.overdue.map((row) => row.reason)).toEqual(["Overdue 3 days", "Overdue 1 day"]);
+		expect(focus.counts).toMatchObject({ chase: 0, waiting: 0, mineOpen: 3 });
+	});
+
 	it("warns when the owner names are not configured", () => {
 		const items = [storedTask(1, { owner: "Julian Duru", due: "2026-11-28" })];
 		const from = (ownerNames: string[], ownerNamesSource?: "flag" | "config" | "env" | "login" | "none") =>
@@ -610,6 +725,7 @@ describe("buildFocus on a store like the real one", () => {
 			later: 0,
 			snoozed: 0,
 			open: 16,
+			mineOpen: 6,
 			unplaced: 0,
 		});
 		expect(focus.warnings).toEqual([]);

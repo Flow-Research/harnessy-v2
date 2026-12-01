@@ -45,7 +45,7 @@ export const FOCUS_GROUPS: ReadonlyArray<FocusGroup> = [
 export const FOCUS_NEXT_UP_MAX = 7;
 /** An undated follow-up that another person owns asks for a date only when it is older than this many days. */
 export const FOCUS_UNDATED_FOLLOWUP_DAYS = 7;
-export const FOCUS_POLICY_VERSION = `focus-2/${PRIORITY_POLICY_VERSION}`;
+export const FOCUS_POLICY_VERSION = `focus-3/${PRIORITY_POLICY_VERSION}`;
 
 /** Where the caller got the owner names. `login` and `none` give the warning `owner_names_not_configured`. */
 export type FocusOwnerNamesSource = "flag" | "config" | "env" | "login" | "none";
@@ -83,6 +83,8 @@ export interface FocusReasonDetail {
 	readonly dateConfirmed?: boolean;
 	/** True for a pinned item that is not the user's. The phrase then ends with ", pinned". */
 	readonly pinnedNote?: boolean;
+	/** True when the due date is a captured date that nobody confirmed. The phrase then says ", date unconfirmed". */
+	readonly unconfirmedNote?: boolean;
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -130,8 +132,11 @@ const phrase = (code: FocusReasonCode, detail: FocusReasonDetail): string => {
 };
 
 /** The one short phrase for a reason code. Every reason phrase is built here. */
-export const focusReason = (code: FocusReasonCode, detail: FocusReasonDetail = {}): string =>
-	`${phrase(code, detail)}${detail.pinnedNote ? ", pinned" : ""}`;
+export const focusReason = (code: FocusReasonCode, detail: FocusReasonDetail = {}): string => {
+	// Two codes already say that the date is unconfirmed.
+	const unconfirmed = detail.unconfirmedNote && code !== "other_late" && code !== "date_unconfirmed";
+	return `${phrase(code, detail)}${unconfirmed ? ", date unconfirmed" : ""}${detail.pinnedNote ? ", pinned" : ""}`;
+};
 
 export interface FocusRow {
 	readonly id: string;
@@ -188,8 +193,10 @@ export interface FocusOptions {
 export interface Focus {
 	/**
 	 * sha256 of the view: the day, the policy version, each group's ordered rows
-	 * (ID, rank, reason), the due-tomorrow IDs and the counts. Two results with
-	 * the same ID show the same view. The store revision is not part of it.
+	 * (ID, rank, reason, title, other person, quadrant, due date, pin), the
+	 * due-tomorrow IDs, the counts and the warnings. The same ID means the same
+	 * groups, order, ranks, reasons, titles and warnings. The store revision is
+	 * not part of it.
 	 */
 	readonly snapshotId: string;
 	readonly revision: number;
@@ -215,6 +222,8 @@ export interface Focus {
 	readonly counts: Readonly<Record<FocusGroup, number>> & {
 		readonly snoozed: number;
 		readonly open: number;
+		/** The user's open items that are not snoozed, in all groups together. */
+		readonly mineOpen: number;
 		readonly unplaced: number;
 	};
 }
@@ -328,7 +337,11 @@ export const buildFocus = (store: TasksStore, at: Date, options: FocusOptions): 
 		...row,
 		reasonCode,
 		// A pin never makes another person's item the user's. The phrase only says that the pin exists.
-		reason: focusReason(reasonCode, { ...detail, pinnedNote: row.pinned && row.ownerClass !== "self" }),
+		reason: focusReason(reasonCode, {
+			...detail,
+			pinnedNote: row.pinned && row.ownerClass !== "self",
+			unconfirmedNote: row.dueValid && !row.dateConfirmed,
+		}),
 		...(needs === undefined ? {} : { needs }),
 	});
 	const groups: Record<FocusGroup, FocusRow[]> = {
@@ -448,8 +461,11 @@ export const buildFocus = (store: TasksStore, at: Date, options: FocusOptions): 
 		later: groups.later.length,
 		snoozed,
 		open: open.length,
+		mineOpen: candidates.filter(({ row }) => row.ownerClass === "self").length,
 		unplaced: candidates.filter(({ row }) => !placed.has(row.id)).length,
 	};
+	const warnings: FocusWarningCode[] =
+		ownerNamesSource === "login" || ownerNamesSource === "none" ? ["owner_names_not_configured"] : [];
 	// The ID is built from the view, so one ID cannot stand for two different views.
 	const snapshotId = createHash("sha256")
 		.update(
@@ -457,10 +473,22 @@ export const buildFocus = (store: TasksStore, at: Date, options: FocusOptions): 
 				day,
 				policyVersion,
 				FOCUS_GROUPS.map((group) =>
-					groups[group].map((row) => [row.id.toLowerCase(), row.effectivePriority, row.reasonCode, row.reason]),
+					groups[group].map((row) => [
+						row.id.toLowerCase(),
+						row.effectivePriority,
+						row.reasonCode,
+						row.reason,
+						row.title,
+						row.counterparty,
+						row.quadrant,
+						row.due,
+						row.dateConfirmed,
+						row.pinned,
+					]),
 				),
 				dueTomorrow.map((row) => row.id.toLowerCase()),
 				counts,
+				[...warnings].sort(),
 			]),
 		)
 		.digest("hex");
@@ -472,7 +500,7 @@ export const buildFocus = (store: TasksStore, at: Date, options: FocusOptions): 
 		evaluatedAt: at.toISOString(),
 		slot: options.slot ?? "now",
 		ownerNamesSource,
-		warnings: ownerNamesSource === "login" || ownerNamesSource === "none" ? ["owner_names_not_configured"] : [],
+		warnings,
 		groups,
 		dueTomorrow,
 		counts,
