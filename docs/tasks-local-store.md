@@ -32,6 +32,8 @@ If that time is unavailable, `lastSuccessfulSyncAt` is `null` and the line says 
 
 ```
 harnessy jarvis tasks list [--include-done] [--tasks-file FILE]
+harnessy jarvis tasks focus [--format json|text] [--at INSTANT] [--owner-names NAMES]
+harnessy jarvis tasks digest [--slot morning|midday|evening|now] [--format text|json] [--at INSTANT] [--owner-names NAMES]
 harnessy jarvis tasks ingest --brief PATH [--date YYYY-MM-DD]
 harnessy jarvis tasks add --title TEXT [--owner NAME] [--due YYYY-MM-DD] [--project NAME] [--priority N] [--index N]
 harnessy jarvis tasks edit --id UUID [--title TEXT] [--owner NAME] [--due YYYY-MM-DD | --clear-due] [--authority human|candidate] [--project NAME] [--link URL] [--waiting-on TEXT] [--status todo|doing|waiting] [--importance I1|I2|I3|I4|none]
@@ -139,6 +141,273 @@ The reader keeps an item key that it does not know when the value is a string,
 a number, a boolean or null, the key and value are smaller than 256 bytes, and
 the item has at most 16 such keys. A larger or nested value makes the store
 unreadable, as before.
+
+## Focus and digest
+
+`focus` and `digest` show which open items need you now. The two commands
+sync first, like `tasks list`: the sync sends the changes that wait in the
+queue and can replace the local copy. Then they read the local copy. They
+change no item themselves, they do not save the rank, and they send no
+notification.
+
+```
+harnessy jarvis tasks focus --format text
+harnessy jarvis tasks digest --slot morning
+harnessy jarvis tasks digest --slot now --format json
+```
+
+`focus` prints every group with all its rows. The default format is JSON.
+`digest` prints the reminder text for one time of the day. The default slot is
+`now` and the default format is text. A day is a calendar day in Africa/Lagos.
+
+`--at` sets the time to evaluate. It must be an ISO 8601 time with a time zone
+and a real date, for example `2026-12-01T08:00:00+01:00`. A value such as
+`2026-02-30T09:00:00Z` is refused with `invalid_at`. The default is the
+current time.
+
+### Whose item it is
+
+Each item is yours, another person's, or has no known owner.
+
+- Yours: the owner is one of your names. A plain task from the daily brief,
+  or one that you added, is also yours when it has no owner.
+- Another person's: the owner is a different name. A follow-up with no owner
+  is also another person's when it has `waitingOn` or the status `waiting`.
+- Not known: all other items, for example a follow-up with no owner and no
+  `waitingOn`.
+
+Your names come from the first of these sources that gives a name. The
+sources are not joined.
+
+1. The option `--owner-names` (names with commas between them).
+2. `ownerNames` in `~/.config/harnessy/tasks-sync.json` (a list of strings).
+3. The environment variable `HARNESSY_TASKS_OWNER_NAMES` (names with commas
+   between them).
+4. Your login name (`FLOW_USER`, then `USER`).
+
+Set `ownerNames` to your full name on each machine, for example
+`"ownerNames": ["Julian Duru"]`. The login name is different on each machine,
+so it is only a last resort. When the names come from the login name, or
+there is no name, the result has the warning `owner_names_not_configured`
+and the text has the line "Owner names are not set. Items may be sorted
+under the wrong person." The result gives the source in `ownerNamesSource`:
+`flag`, `config`, `env`, `login` or `none`.
+
+An owner matches a name by these rules:
+
+- The same text matches. Upper and lower case are the same, and extra spaces
+  are ignored.
+- An owner of one word matches a name that starts with that word. The owner
+  `Julian` matches the name `Julian Duru`.
+- A name of one word does not match an owner of two or more words. The name
+  `julian` does not match the owners `Julian Okafor` or `Julian Duru`.
+- An owner that names more than one person, such as `Julian and Seyi`, is
+  another person's item unless the full text is one of your names.
+- An owner of two words matches when one word is equal and the other is an
+  initial. `Julian D`, `Julian D.` and `J. Duru` match the name `Julian
+  Duru`. `Julian O.` does not.
+- The owners `me`, `I`, `myself` and `self` are always you.
+
+Before the comparison, each text gets one spelling: accents typed in two
+ways become equal, a `@` in front is removed, punctuation at the start and
+the end is removed, and one note in brackets at the end is removed. So
+`@julian` and `Julian Duru (CEO)` match the name `Julian Duru`.
+
+The system does not know any other spelling of your name, such as a short
+name or a second language. Add each such spelling to `ownerNames`. If you do
+not, your item shows as another person's item.
+
+### The groups
+
+Each open item that is not snoozed is in one group, and only one: the first
+group whose rule it meets. Only items with the status `todo`, `doing` or
+`waiting` are used.
+
+| Group            | Rule                                                                                          |
+| ---------------- | --------------------------------------------------------------------------------------------- |
+| `overdue`        | Yours, with a confirmed due date before today.                                                |
+| `dueToday`       | Yours, with a confirmed due date of today.                                                    |
+| `chase`          | Another person's, with a due date before today. The date can be unconfirmed.                  |
+| `nextUp`         | Yours and not in a group above. The 7 items with the best rank.                               |
+| `needsAttention` | The item needs an owner, a date, or a confirmation of its date. See below.                    |
+| `new`            | Created since the start of yesterday and not in a group above.                                |
+| `waiting`        | Another person's and on track: the confirmed due date is today or later, or it is a follow-up with no date that is at most 7 days old. |
+| `later`          | Yours, with a confirmed due date after today, and not in the 7 items of `nextUp`.             |
+
+An item in `needsAttention` has a `needs` field:
+
+- `owner`: the owner is not known. When such an item also has a confirmed due
+  date before today, its reason is "Owner unknown, 11 days late" and it comes
+  first in the group.
+- `date`: the item has no due date, or its due date is not a real calendar
+  day (for example `2026-02-30`). One of yours with no date is here when it
+  is not in `nextUp`. Another person's follow-up with no date is here when it
+  is older than 7 days. The system does not make a due date for you.
+- `confirm-date`: the due date is unconfirmed, and the item is not in a group
+  above.
+
+A snoozed item is in no group until its `snoozedUntil` day. A `snoozedUntil`
+value that is not a real calendar day does not snooze.
+
+`counts` gives the number of rows in each group, `open` (all open items),
+`snoozed`, and `unplaced`. `unplaced` is the number of open items that are
+not snoozed and are in no group. It is always 0.
+
+A row with `isNew: true` was created since the start of yesterday. A pinned
+item of another person stays in its group. It comes first there, and its
+reason ends with ", pinned".
+
+`dueTomorrow` is a second list: your items with a confirmed due date of
+tomorrow. Each of its rows is also in a group.
+
+### The snapshot ID
+
+`snapshotId` is a sha256 of the view: the day, the version of the rules, the
+rows of each group in order, the IDs in `dueTomorrow`, the counts and the
+warnings of the result. For each row it uses the item ID, the rank, the
+reason, the title, the other person, the quadrant, the due date and the pin.
+The same ID means the same groups, order, ranks, reasons, titles and
+warnings. The store revision is a different field, `revision`. It is not a
+part of the ID.
+
+### The rank
+
+The rank is the number from the priority engine. A lower number comes first.
+A stored item gets these points:
+
+| Fact                                         | Points                                                                                     |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Confirmed due date, in days from today       | -7 to +1: 700. +2 to +3: 550. +4 to +7: 350. +8 to +14: 150. -14 to -8: 500. Older: 200.     |
+| Unconfirmed due date                         | 0                                                                                          |
+| The item is yours                            | 250. A follow-up of yours that waits on a person: 100.                                     |
+| The item comes from a meeting                | 180                                                                                        |
+| The item comes from the brief, or you added it | 80                                                                                       |
+| Age                                          | 10 for each full week since the item was created, to a maximum of 100.                     |
+
+Another person's item and an item with no known owner get no points. A due
+date that is not a real calendar day gives no points.
+
+The points are subtracted from the top of a range. The range is 0 to 2499
+when the item is urgent and has an `importance`, 2500 to 4999 when it only has
+an `importance`, 5000 to 7499 when it is only urgent, and 7500 to 10000 for
+all other items. An item is urgent when it is yours and its confirmed due date
+is not more than 14 days in the past and not more than 3 days in the future.
+
+A pin (`tasks pin`) replaces the computed rank until the pin ends. The rank is
+computed again on each read. It is never written to the `priority` field.
+
+### How a date becomes confirmed
+
+A due date is confirmed when a person set it. `add --due`, `followup add
+--due` and `edit --due` store the date with `dueAuthority: "human"`. A date
+that the system took from text has `dueAuthority: "candidate"`. An unconfirmed
+date gives no points, does not make an item overdue, and shows as "Date
+unconfirmed". To confirm it:
+
+```
+harnessy jarvis tasks edit --id UUID --authority human
+```
+
+A due date with no `dueAuthority` was stored before the field existed. It
+counts as confirmed, because only a person could set a date then.
+
+### The reason phrases
+
+Each row has one `reason` phrase and a fixed `reasonCode`.
+
+| Code                 | Phrase                                                          |
+| -------------------- | --------------------------------------------------------------- |
+| `overdue`            | "Overdue 3 days"                                                |
+| `due_today`          | "Due today"                                                     |
+| `due_soon`           | "Due tomorrow", "Due in 4 days"                                 |
+| `other_late`         | "Seyi is 5 days late", "Seyi is 5 days late, date unconfirmed"  |
+| `pinned`             | "Pinned until 8 Dec", "Pinned"                                  |
+| `yours_meeting`      | "Yours, from a meeting"                                         |
+| `yours_brief`        | "Yours, from the daily brief"                                   |
+| `yours`              | "Yours"                                                         |
+| `no_date`            | "No date for 9 days"                                            |
+| `date_invalid`       | "Date is not valid"                                             |
+| `owner_unknown`      | "Owner unknown"                                                 |
+| `owner_unknown_late` | "Owner unknown, 11 days late"                                   |
+| `date_unconfirmed`   | "Date unconfirmed"                                              |
+| `waiting_dated`      | "Waiting on Seyi, due 9 Dec", "Waiting on Seyi, due today"      |
+| `waiting_undated`    | "Waiting on Seyi, no date yet"                                  |
+| `new`                | "Added today", "Added yesterday"                                |
+
+For another person's item, the name is the owner. When there is no owner, the
+name is the `waitingOn` text. When there is neither, the name is "Someone".
+
+When an item has a due date that is not confirmed, the phrase ends with
+", date unconfirmed", for example "Yours, from a meeting, date unconfirmed".
+
+### What each digest slot shows
+
+| Slot      | Content                                                                                                   |
+| --------- | --------------------------------------------------------------------------------------------------------- |
+| `morning` | Overdue, due today, to chase, up to 3 late items that have no owner, the first 3 of next up, the number of items in `needsAttention`, the number of new items. |
+| `midday`  | Overdue items that are at most 3 days late, items due today, and chase items that are new to chase.       |
+| `evening` | Overdue items, items due today, your items with a confirmed due date of tomorrow, and the chase list.     |
+| `now`     | The same content as `morning`.                                                                            |
+
+A chase item is new to chase when its due date was yesterday, or when it was
+created since 08:00 today. An edit does not make an old chase item new.
+
+The text is plain, with no Markdown. The first line gives the counts, for
+example `2 overdue · 1 due today · 3 to chase · 4 waiting on others`. It says
+"Nothing ..." only when each counted group of the slot is empty. The morning
+line also counts the late items that have no owner.
+
+The `waiting` and `later` groups are not listed. The morning text gives the
+number of `waiting` items in the first line. Under "Next up", the line
+`+N more of yours` counts each of your open items that is not snoozed and
+that the text does not list: the other items of `nextUp`, the items of
+`later`, and your items in `new` and `needsAttention`. `counts.mineOpen`
+gives the number of your open items that are not snoozed.
+
+A group shows at most 5 items, then `+N more`. A title longer than 80
+characters is cut between whole characters. The last line gives the store
+revision and the first 8 characters of the snapshot ID.
+
+The JSON output has `slot`, `title`, `summary`, `empty`, `lines`, `text`,
+`push`, `warnings` and the full `focus` result. `empty` is `true` when the
+slot has no line that you must act on. A count of waiting items, new items
+or items that need a date does not make a slot not empty.
+
+`push` is for a phone notification. It has a `title` and a `body`. The body is
+the first line and at most 6 item lines, in at most 900 bytes. When there is
+a warning, the last line of the body is `Check: ...`, for example `Check:
+owner names not set; sync failed`. Item lines are removed from the end to
+make room for it. The first line always stays. The body does not carry the
+`link`, `project` or source reference fields. A title or a `waitingOn` text
+is free text, so it can contain a web address that you typed there. A sender
+must use `push`. It must not send the `focus` result.
+
+### Warnings
+
+`focus` and `digest` sync before they read, as `list` does. A reminder must
+not look complete when it is not, so these two commands always tell you about
+a problem. The `showSyncFailure` setting does not change this.
+
+| Problem                         | Text line before the last line                                                            | JSON                                      | Exit code |
+| ------------------------------- | ----------------------------------------------------------------------------------------- | ----------------------------------------- | --------- |
+| The sync failed                 | "Sync failed (unreachable). Showing the local copy from 1 Dec, 14:05 Lagos time."         | `syncWarning`, and `sync_failed` in `warnings` | 0    |
+| The sync config is not valid    | "The sync config is not valid. Tasks were not synced. Showing the local copy."            | `sync_config_invalid` in `warnings`       | 0         |
+| The owner names are not set     | "Owner names are not set. Items may be sorted under the wrong person."                    | `owner_names_not_configured` in `warnings` | 0        |
+| There is no task store file     | "No task store was found at PATH." This is the only line.                                 | `ok: false`, error `tasks_store_missing`  | 1         |
+
+When the local copy has never synced, the line says "from an unknown time".
+
+When the sync gets the new copy but local changes still wait in the queue,
+the line is "Sync incomplete: 2 local changes not yet sent." The JSON then
+has `sync_incomplete` in `warnings`, and `syncWarning` has the kind `queue
+pending` and the number in `pending`.
+
+### Priority preview without an evidence file
+
+`harnessy jarvis tasks priority` scores an item that has no entry in the
+evidence file from the same stored facts. An entry in the evidence file still
+replaces the stored facts for its item. `--apply` still refuses to write while
+an open item has no reviewed evidence.
 
 ## Sync, old services and local copies
 

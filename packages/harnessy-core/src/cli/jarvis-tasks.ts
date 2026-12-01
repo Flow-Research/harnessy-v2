@@ -8,7 +8,7 @@
  * `--write-note` is the only way a note file is appended, and only from the CLI.
  */
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import process from "node:process";
@@ -22,15 +22,22 @@ import * as Result from "effect/Result";
 import {
 	appendCloseoutNote,
 	applyMutation,
+	buildFocus,
 	type CloseoutEntry,
 	defaultTasksFile,
+	digestDocument,
+	type FocusSlot,
 	type FollowupInput,
 	type FollowupView,
 	followupsForView,
 	ingestBriefFile,
+	isRealDay,
 	lagosCalendarDate,
 	parseTaskEdit,
 	type ResolveEntry,
+	renderDigest,
+	renderFocusText,
+	resolveOwnerNames,
 	resolveSyncConfig,
 	snoozeDay,
 	syncTasks,
@@ -158,26 +165,38 @@ const classifySyncFailure = (error: unknown): SyncFailureKind => {
 	return "sync_failed";
 };
 
-const syncBeforeList = async (file: string, config: TasksSyncConfig | undefined) => {
-	if (config === undefined) return {};
+/** Sync, and describe a failure. Undefined when the sync is complete or sync is not set up. */
+const syncFailure = async (file: string, config: TasksSyncConfig | undefined) => {
+	if (config === undefined) return undefined;
 	const kind = await syncTasks({ tasksFile: file, config }).then(
 		(result): SyncFailureKind | undefined => (result.remaining > 0 ? "queue pending" : undefined),
 		classifySyncFailure,
 	);
-	if (kind === undefined) return {};
+	if (kind === undefined) return undefined;
+	const pending = Result.getOrUndefined(Result.try(() => readQueue(defaultQueuePath(file)).items.length));
+	if (kind === "queue pending" && pending === 0) return undefined;
+	const hasPending = pending !== undefined && pending > 0;
+	return {
+		kind,
+		lastSuccessfulSyncAt: lastSuccessfulSync(file),
+		...(hasPending ? { pending } : {}),
+	};
+};
+
+const syncBeforeList = async (file: string, config: TasksSyncConfig | undefined) => {
+	if (config === undefined) return {};
 	const override = process.env.HARNESSY_TASKS_SHOW_SYNC_FAILURE;
 	const enabled = override === "0" || override === "1" ? override === "1" : config.showSyncFailure === true;
-	if (!enabled) return {};
-	const pending = Result.getOrUndefined(Result.try(() => readQueue(defaultQueuePath(file)).items.length));
-	if (kind === "queue pending" && pending === 0) return {};
-	const hasPending = pending !== undefined && pending > 0;
-	const queueMessage = hasPending ? ` ${pending} local change${pending === 1 ? "" : "s"} not yet synced.` : "";
+	const failure = await syncFailure(file, config);
+	if (failure === undefined || !enabled) return {};
+	const { kind, pending, lastSuccessfulSyncAt } = failure;
+	const queueMessage =
+		pending === undefined ? "" : ` ${pending} local change${pending === 1 ? "" : "s"} not yet synced.`;
 	const status = kind === "queue pending" ? "incomplete" : "failed";
-	const lastSuccessfulSyncAt = lastSuccessfulSync(file);
 	console.warn(
 		`Warning: task sync ${status} (${kind}). Showing local cache.${queueMessage} Last successful sync: ${lastSuccessfulSyncAt ?? "unknown"}.`,
 	);
-	return { syncWarning: { kind, ...(hasPending ? { pending } : {}), lastSuccessfulSyncAt } };
+	return { syncWarning: { kind, ...(pending === undefined ? {} : { pending }), lastSuccessfulSyncAt } };
 };
 
 /** What a write must not hide: refused queued changes, and changes that wait for a newer service. */
@@ -248,6 +267,186 @@ export const jarvisTasksListCommand = Command.make(
 				.items.filter((item) => includeDone || (item.status !== "done" && item.status !== "dropped"));
 			return { items, ...warning, ...rejectedWarning(file), ...safetyCopyWarning(file) };
 		}),
+);
+
+const focusOptions = {
+	...shared,
+	format: Options.String("format").pipe(Options.optional, Options.withDescription("Output format: text or json.")),
+	at: Options.String("at").pipe(
+		Options.optional,
+		Options.withDescription("The instant to evaluate, as ISO 8601 with a time zone. Defaults to now."),
+	),
+	ownerNames: Options.String("owner-names").pipe(
+		Options.optional,
+		Options.withDescription(
+			'Comma-separated names that mean "me" in an owner field. The first of these that gives a name is used: this option, ownerNames in the sync config, HARNESSY_TASKS_OWNER_NAMES, the login name.',
+		),
+	),
+};
+
+/** A failure that the text format prints as one plain line. The exit code is not 0. */
+class PlainFailure extends TaskRefused {}
+
+const AT_FORMAT = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/u;
+
+/** A strict ISO 8601 instant with a time zone and a real calendar day. "2026-02-30T09:00:00Z" is refused. */
+const parseInstant = (value: string): Date => {
+	const parts = AT_FORMAT.exec(value);
+	const at = new Date(value);
+	if (
+		parts === null ||
+		!isRealDay(parts[1]!) ||
+		Number(parts[2]) > 23 ||
+		Number(parts[3]) > 59 ||
+		Number(parts[4] ?? 0) > 59 ||
+		!Number.isFinite(at.getTime())
+	)
+		throw new TaskRefused(
+			"invalid_at",
+			"--at must be an ISO 8601 instant with a time zone and a real date, for example 2026-12-01T08:00:00+01:00.",
+		);
+	return at;
+};
+
+const lagosMinute = new Intl.DateTimeFormat("en-GB", {
+	timeZone: "Africa/Lagos",
+	day: "numeric",
+	month: "short",
+	hour: "2-digit",
+	minute: "2-digit",
+	hour12: false,
+});
+
+/**
+ * Sync, then build the focus view of the cache. The sync replays the queue and can replace the cache,
+ * as it does for `tasks list`. The rank is not written to the store.
+ *
+ * A reminder must not look complete when it is not. So, unlike `tasks list`,
+ * a failed sync and a sync config that is not valid always give a warning,
+ * whatever the `showSyncFailure` setting, and a missing store is a failure.
+ */
+const readFocus = async (
+	flags: {
+		readonly homeRoot: Option.Option<string>;
+		readonly stateDir: Option.Option<string>;
+		readonly tasksFile: Option.Option<string>;
+		readonly endpoint: Option.Option<string>;
+		readonly tokenFile: Option.Option<string>;
+		readonly syncConfig: Option.Option<string>;
+		readonly format: Option.Option<string>;
+		readonly at: Option.Option<string>;
+		readonly ownerNames: Option.Option<string>;
+	},
+	defaultFormat: "text" | "json",
+	slot: FocusSlot,
+) => {
+	const asked = Option.getOrUndefined(flags.format)?.trim().toLowerCase() ?? defaultFormat;
+	if (asked !== "text" && asked !== "json") throw new TaskRefused("invalid_format");
+	const format: "text" | "json" = asked;
+	const instant = Option.getOrUndefined(flags.at);
+	const at = instant === undefined ? new Date() : parseInstant(instant.trim());
+	const file = resolveFile(flags.homeRoot, flags.stateDir, flags.tasksFile);
+	const codes: string[] = [];
+	const notices: string[] = [];
+	const checks: string[] = [];
+	const resolved = Result.try(() => configFrom(flags.endpoint, flags.tokenFile, flags.syncConfig));
+	const config = Result.getOrUndefined(resolved);
+	if (Result.isFailure(resolved)) {
+		codes.push("sync_config_invalid");
+		checks.push("sync config not valid");
+		notices.push("The sync config is not valid. Tasks were not synced. Showing the local copy.");
+	}
+	const failure = await syncFailure(file, config);
+	if (failure?.kind === "queue pending") {
+		// The pull succeeded and the cache is fresh. Only the local changes in the queue were not sent.
+		const pending = failure.pending ?? 0;
+		codes.push("sync_incomplete");
+		checks.push("sync incomplete");
+		notices.push(`Sync incomplete: ${pending} local change${pending === 1 ? "" : "s"} not yet sent.`);
+	} else if (failure !== undefined) {
+		codes.push("sync_failed");
+		checks.push("sync failed");
+		const last = failure.lastSuccessfulSyncAt;
+		notices.push(
+			`Sync failed (${failure.kind}). Showing the local copy from ${last === null ? "an unknown time" : `${lagosMinute.format(new Date(last))} Lagos time`}.`,
+		);
+	}
+	if (!existsSync(file)) {
+		const message = `No task store was found at ${file}.`;
+		throw format === "text"
+			? new PlainFailure("tasks_store_missing", message)
+			: new TaskRefused("tasks_store_missing", message);
+	}
+	const owners = resolveOwnerNames({ explicit: Option.getOrUndefined(flags.ownerNames), config });
+	const focus = buildFocus(new TasksState(file).read(), at, {
+		ownerNames: owners.names,
+		ownerNamesSource: owners.source,
+		slot,
+	});
+	return {
+		format,
+		focus,
+		notices,
+		checks,
+		extra: {
+			warnings: [...focus.warnings, ...codes],
+			...(failure === undefined ? {} : { syncWarning: failure }),
+			...rejectedWarning(file),
+			...safetyCopyWarning(file),
+		},
+	};
+};
+
+/** Print plain text, or the JSON object that `value` gives. */
+const runTextOrJson = (
+	body: () => Promise<{ readonly text: string } | { readonly value: Record<string, unknown> }>,
+): Effect.Effect<void> =>
+	Effect.tryPromise({
+		try: () => body(),
+		catch: (cause) => (cause instanceof Error ? cause : new Error("failed")),
+	}).pipe(
+		Effect.flatMap((out) => ("text" in out ? Console.log(out.text) : print({ ok: true, ...out.value }))),
+		Effect.catch((error) =>
+			error instanceof PlainFailure
+				? Console.log(error.message).pipe(Effect.flatMap(() => Effect.die(error)))
+				: fail(error),
+		),
+	);
+
+const DIGEST_SLOTS: ReadonlyArray<FocusSlot> = ["morning", "midday", "evening", "now"];
+
+export const jarvisTasksDigestCommand = Command.make(
+	"digest",
+	{
+		...focusOptions,
+		slot: Options.String("slot").pipe(
+			Options.withDefault("now"),
+			Options.withDescription("Which reminder to build: morning, midday, evening or now (the default)."),
+		),
+	},
+	(flags) =>
+		runTextOrJson(async () => {
+			const slot = DIGEST_SLOTS.find((entry) => entry === flags.slot.trim().toLowerCase());
+			if (slot === undefined) throw new TaskRefused("invalid_slot");
+			const { format, focus, notices, checks, extra } = await readFocus(flags, "text", slot);
+			const digest = renderDigest(focus, slot, format, { notices, checks });
+			return format === "text" ? { text: digest.text } : { value: { ...digestDocument(digest, focus), ...extra } };
+		}),
+).pipe(
+	Command.withDescription(
+		"Print the task reminder text for one slot of the day: overdue, due today, to chase and next up, each with a reason. It syncs first, like tasks list, and sends no notification. The rank is not saved.",
+	),
+);
+
+export const jarvisTasksFocusCommand = Command.make("focus", focusOptions, (flags) =>
+	runTextOrJson(async () => {
+		const { format, focus, notices, extra } = await readFocus(flags, "json", "now");
+		return format === "text" ? { text: renderFocusText(focus, { notices }) } : { value: { ...focus, ...extra } };
+	}),
+).pipe(
+	Command.withDescription(
+		"Print the focus groups of the open tasks with every row: overdue, due today, chase, next up, needs attention, new, waiting and later. It syncs first, like tasks list, and sends no notification. The rank is computed on each read and is not saved.",
+	),
 );
 
 export const jarvisTasksIngestCommand = Command.make(
@@ -984,10 +1183,12 @@ export const jarvisTasksQueueCommand = Command.make("queue").pipe(
 
 export const jarvisTasksCommand = Command.make("tasks").pipe(
 	Command.withDescription(
-		"List, ingest, add, edit, snooze, pin and close out local portal tasks (JSON in/out), and sync them with a hosted primary. Never writes source Markdown.",
+		"List, focus, digest, ingest, add, edit, snooze, pin and close out local portal tasks (JSON in/out), and sync them with a hosted primary. Never writes source Markdown.",
 	),
 	Command.withSubcommands([
 		jarvisTasksListCommand,
+		jarvisTasksFocusCommand,
+		jarvisTasksDigestCommand,
 		jarvisTasksIngestCommand,
 		jarvisTasksAddCommand,
 		jarvisTasksEditCommand,

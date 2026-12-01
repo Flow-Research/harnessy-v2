@@ -15,8 +15,9 @@ import {
 	type PriorityEvidence,
 	type PriorityProviders,
 } from "./priority-evidence.ts";
-import { priorityPolicy } from "./priority-policy.ts";
+import { PRIORITY_POLICY_VERSION, priorityPolicy } from "./priority-policy.ts";
 import { TasksState, type TasksStore } from "./store.ts";
+import { actionFromStoredTask, pinFromStoredTask } from "./store-action.ts";
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
@@ -31,6 +32,7 @@ export async function rankSnapshot(
 	at: Date,
 	providers: PriorityProviders = offlineProviders,
 	deriveDueDates: DueDateDeriver = deriveV3DueDates,
+	ownerNames: ReadonlyArray<string> = [],
 ) {
 	const evaluatedAt = at.toISOString();
 	const open = store.items
@@ -45,15 +47,8 @@ export async function rankSnapshot(
 	const observations: unknown[] = [];
 	for (const task of open) {
 		const input = inputs.get(task.id.toLowerCase());
-		const fallback: PriorityEvidence["tasks"][number]["actions"][number] = {
-			id: task.id,
-			source: "store",
-			kind: "delivery",
-			owner: "unknown",
-			state: "open",
-			dates: [],
-		};
-		const actions = input?.actions ?? [fallback];
+		// Reviewed evidence wins for its task. Any other task is scored from its stored fields.
+		const actions = input?.actions ?? [actionFromStoredTask(task, ownerNames)];
 		byTask.set(task.id, actions);
 		for (const action of actions) {
 			const key = action.id.toLowerCase();
@@ -100,7 +95,8 @@ export async function rankSnapshot(
 		}
 		const verified = scores.filter((score) => score.state !== "pending_reverification");
 		const winner = (verified.length ? verified : scores).sort(compareActions)[0]!;
-		const pin = input?.pin;
+		// A stored pin applies only to a task with no reviewed evidence. Such a task already blocks write-back.
+		const pin = input ? input.pin : pinFromStoredTask(task);
 		const pinned =
 			!!pin &&
 			winner.state !== "pending_reverification" &&
@@ -135,7 +131,7 @@ export async function rankSnapshot(
 						.join(" ") || "no actionable signals",
 	}));
 	const versions = {
-		policy: "eisenhower-v3/r4",
+		policy: PRIORITY_POLICY_VERSION,
 		duePolicy: deriveDueDates.version,
 		evidence: digest(evidence),
 		observations: digest(observations),
