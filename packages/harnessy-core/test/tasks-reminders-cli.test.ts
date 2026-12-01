@@ -16,6 +16,7 @@ import {
 	readReminderState,
 	writeQueue,
 } from "../src/jarvis/tasks/index.ts";
+import { tasksPushTarget } from "../src/jarvis/tasks/reminder-senders.ts";
 
 const lagos = (time: string, day = "2026-12-01") => new Date(`${day}T${time}:00+01:00`);
 const DAILY = "com.flow-harness.life-orchestrator.daily-brief";
@@ -28,7 +29,12 @@ const machine = () => {
 	const file = join(home, ".harnessy", "portal", "tasks.json");
 	const state = {
 		at: lagos("08:05"),
-		fail: {} as Partial<Record<ReminderChannel, string>>,
+		/** What a channel answers in place of a delivery. */
+		fail: {} as Partial<Record<ReminderChannel, { code: string; delivery: "none" | "unknown" }>>,
+		/** False when the task ntfy settings are not set, so there is no push sender. */
+		pushConfigured: true,
+		/** Minutes east of UTC of the machine. Lagos is 60. */
+		offset: 60,
 		launchctl: "PID\tStatus\tLabel\n" as string | "unsupported",
 		launchctlCalls: 0,
 		get: (async () => {
@@ -37,8 +43,8 @@ const machine = () => {
 	};
 	const sent: Array<{ readonly channel: ReminderChannel } & ReminderMessage> = [];
 	const sender = (channel: ReminderChannel) => async (message: ReminderMessage) => {
-		const code = state.fail[channel];
-		if (code !== undefined) return { ok: false as const, code };
+		const failure = state.fail[channel];
+		if (failure !== undefined) return { ok: false as const, ...failure };
 		sent.push({ channel, ...message });
 		return { ok: true as const };
 	};
@@ -49,7 +55,8 @@ const machine = () => {
 			state.launchctlCalls += 1;
 			return state.launchctl === "unsupported" ? "unsupported" : { status: 0, stdout: state.launchctl };
 		},
-		senders: () => ({ desktop: sender("desktop"), push: sender("push") }),
+		utcOffsetMinutes: () => state.offset,
+		senders: () => ({ desktop: sender("desktop"), ...(state.pushConfigured ? { push: sender("push") } : {}) }),
 		get: (url, token) => state.get(url, token),
 	};
 	const command = makeJarvisTasksCommand(deps);
@@ -199,19 +206,27 @@ describe("tasks digest --send", () => {
 		expect(m.sent).toHaveLength(1);
 	});
 
-	it("with --force sends before the time and again after a send", async () => {
+	it("with --force only sends: the real reminder of the slot is still sent, and the state is not touched", async () => {
 		const m = machine();
 		await m.seed();
-		m.state.at = lagos("07:30");
-		expect((await m.run(m.digest("--slot", "morning", "--send", "--force"))).text).toBe("desktop: sent");
+		m.state.at = lagos("07:00");
+		expect((await m.run(m.digest("--slot", "morning", "--send", "--force"))).text).toBe(
+			"desktop: sent (not recorded)",
+		);
+		expect(existsSync(m.stateFile)).toBe(false);
+		// The real 08:00 run sends.
 		m.state.at = lagos("08:00");
+		expect((await m.run(m.digest("--slot", "morning", "--send"))).text).toBe("desktop: sent");
+		const before = readFileSync(m.stateFile, "utf8");
 		expect((await m.run(m.digest("--slot", "morning", "--send"))).text).toBe("desktop: skipped (already_sent)");
-		expect((await m.run(m.digest("--slot", "morning", "--send", "--force"))).text).toBe("desktop: sent");
-		expect(m.sent).toHaveLength(2);
-		expect(readReminderState(m.stateFile).entries["2026-12-01:morning:desktop"]).toMatchObject({ forced: true });
+		expect((await m.run(m.digest("--slot", "morning", "--send", "--force"))).text).toBe(
+			"desktop: sent (not recorded)",
+		);
+		expect(m.sent).toHaveLength(3);
+		expect(readFileSync(m.stateFile, "utf8")).toBe(before);
 	});
 
-	it("refuses --at with --send unless --force is given", async () => {
+	it("refuses --at with --send unless --force is given, and a forced send for a future day writes nothing", async () => {
 		const m = machine();
 		await m.seed();
 		const at = ["--at", "2026-12-03T08:00:00+01:00"];
@@ -222,40 +237,119 @@ describe("tasks digest --send", () => {
 		expect(existsSync(m.stateFile)).toBe(false);
 		// --at alone is still allowed, and so is --at with --send and --force.
 		expect((await m.run(m.digest("--slot", "morning", ...at))).failed).toBe(false);
-		expect((await m.run(m.digest("--slot", "morning", "--send", "--force", ...at))).text).toBe("desktop: sent");
+		expect((await m.run(m.digest("--slot", "morning", "--send", "--force", ...at))).text).toBe(
+			"desktop: sent (not recorded)",
+		);
 		expect(m.sent[0]?.title).toBe("Tasks this morning · 3 Dec");
-		expect(Object.keys(readReminderState(m.stateFile).entries)).toEqual(["2026-12-03:morning:desktop"]);
+		// No key for 3 December: the real reminder of that day is not suppressed.
+		expect(existsSync(m.stateFile)).toBe(false);
 	});
 
 	it("sends slot now each time and records nothing", async () => {
 		const m = machine();
 		await m.seed();
 		m.state.at = lagos("03:00");
-		expect((await m.run(m.digest("--send"))).text).toBe("desktop: sent");
-		expect((await m.run(m.digest("--send", "--channels", "desktop,push"))).text).toBe("desktop: sent\npush: sent");
+		expect((await m.run(m.digest("--send"))).text).toBe("desktop: sent (not recorded)");
+		expect((await m.run(m.digest("--send", "--channels", "desktop,push"))).text).toBe(
+			"desktop: sent (not recorded)\npush: sent (not recorded)",
+		);
 		expect(m.sent).toHaveLength(3);
 		expect(existsSync(m.stateFile)).toBe(false);
 	});
 
-	it("gives a non-zero exit code when a channel fails, keeps the other, and retries on the next run", async () => {
+	it("gives a non-zero exit code when a channel fails, keeps the other, and retries a minute later", async () => {
 		const m = machine();
 		await m.seed();
-		m.state.fail.desktop = "desktop_exit_1";
+		m.state.fail.desktop = { code: "desktop_exit_1", delivery: "none" };
 		const args = m.digest("--slot", "morning", "--send", "--channels", "desktop,push");
-		const first = await m.run(args);
-		expect(first).toEqual({ failed: true, text: "desktop: failed (desktop_exit_1)\npush: sent" });
+		expect(await m.run(args)).toEqual({
+			failed: true,
+			text: "desktop: failed (desktop_exit_1, attempt 1)\npush: sent",
+		});
+		// The same minute: the failed channel waits, and that is not a failure.
+		expect(await m.run(args)).toEqual({
+			failed: false,
+			text: "desktop: skipped (retry_wait)\npush: skipped (already_sent)",
+		});
+		m.state.at = lagos("08:06");
 		const asJson = await m.json([...args, "--format", "json"]);
 		expect(asJson.failed).toBe(true);
 		expect(asJson.value).toMatchObject({
 			ok: false,
 			channels: [
-				{ channel: "desktop", status: "failed", code: "desktop_exit_1" },
+				{ channel: "desktop", status: "failed", code: "desktop_exit_1", attempts: 2, final: false },
 				{ channel: "push", status: "skipped", reason: "already_sent" },
 			],
 		});
 		delete m.state.fail.desktop;
+		m.state.at = lagos("08:07");
 		expect(await m.run(args)).toEqual({ failed: false, text: "desktop: sent\npush: skipped (already_sent)" });
 		expect(m.sent.map((entry) => entry.channel)).toEqual(["push", "desktop"]);
+	});
+
+	it("shows a reminder that may have arrived as unconfirmed, with exit code 0, and does not send it again", async () => {
+		const m = machine();
+		await m.seed();
+		m.state.fail.push = { code: "ntfy_timed_out", delivery: "unknown" };
+		const args = m.digest("--slot", "morning", "--send", "--channels", "push");
+		expect(await m.run(args)).toEqual({ failed: false, text: "push: unconfirmed (ntfy_timed_out), not sent again" });
+		m.state.at = lagos("08:30");
+		const again = await m.json([...args, "--format", "json"]);
+		expect(again.value).toMatchObject({
+			ok: true,
+			channels: [{ channel: "push", status: "skipped", reason: "already_sent" }],
+		});
+		const status = await m.json(["reminders", "status", "--tasks-file", m.file]);
+		expect(status.value.entries).toEqual([
+			{
+				day: "2026-12-01",
+				slot: "morning",
+				channel: "push",
+				status: "unconfirmed",
+				sentAt: "2026-12-01T07:05:00.000Z",
+				sent: "unconfirmed",
+				snapshotId: expect.stringMatching(/^[a-f0-9]{64}$/u),
+				lastError: "ntfy_timed_out",
+			},
+		]);
+	});
+
+	it("refuses the push channel when the task ntfy settings are not set, and sends nothing", async () => {
+		const m = machine();
+		await m.seed();
+		m.state.pushConfigured = false;
+		for (const channels of ["push", "desktop,push"]) {
+			const refused = await m.json(m.digest("--slot", "morning", "--send", "--channels", channels));
+			expect(refused.failed).toBe(true);
+			expect(refused.value).toMatchObject({ ok: false, error: "push_not_configured" });
+			expect(String(refused.value.message)).toContain("HARNESSY_TASKS_NTFY_URL");
+		}
+		expect(m.sent).toEqual([]);
+		expect(existsSync(m.stateFile)).toBe(false);
+		// The desktop channel does not need them.
+		expect((await m.run(m.digest("--slot", "morning", "--send"))).text).toBe("desktop: sent");
+	});
+
+	it("with --scheduled on a Mac in another time zone, sends at the local time of the slot", async () => {
+		const m = machine();
+		await m.seed();
+		// 08:00 in Dubai (UTC+4) is 05:00 in Lagos.
+		m.state.offset = 240;
+		m.state.at = new Date("2026-12-01T04:00:00Z");
+		expect((await m.run(m.digest("--slot", "morning", "--send"))).text).toBe("desktop: skipped (not_due)");
+		expect((await m.run(m.digest("--slot", "morning", "--send", "--scheduled"))).text).toBe("desktop: sent");
+		expect(m.sent[0]?.title).toBe("Tasks this morning · 1 Dec");
+		expect((await m.run(m.digest("--slot", "morning", "--send", "--scheduled"))).text).toBe(
+			"desktop: skipped (already_sent)",
+		);
+		// 18:30 in New York (UTC-5) on 1 December is 00:30 in Lagos on 2 December. The key has the local day.
+		const ny = machine();
+		await ny.seed();
+		ny.state.offset = -300;
+		ny.state.at = new Date("2026-12-01T23:30:00Z");
+		const sent = await ny.json(ny.digest("--slot", "evening", "--send", "--scheduled", "--format", "json"));
+		expect(sent.value).toMatchObject({ day: "2026-12-01", channels: [{ status: "sent", late: false }] });
+		expect(Object.keys(readReminderState(ny.stateFile).entries)).toEqual(["2026-12-01:evening:desktop"]);
 	});
 
 	it("uses the state file of --reminders-state", async () => {
@@ -348,7 +442,7 @@ describe("tasks reminders status", () => {
 			"2026-12-01 morning desktop",
 			"2026-12-01 morning push",
 		]);
-		expect(entries[0]).toMatchObject({ sentAt: "2026-11-29T07:00:00.000Z" });
+		expect(entries[0]).toMatchObject({ sentAt: "2026-11-29T07:00:00.000Z", status: "sent" });
 		expect(JSON.stringify(value)).not.toContain("invoice");
 	});
 
@@ -425,6 +519,9 @@ describe("tasks schedule", () => {
 		expect(readFileSync(join(String(applied.value.backupDirectory), `${MORNING}.plist`), "utf8")).toBe("old");
 		const text = await m.run(["schedule", "install", ...entry(m.home), "--apply"]);
 		expect(text.text).toContain("The jobs are not loaded. Load each job by hand with launchctl.");
+		// The files are in ~/Library/LaunchAgents, so macOS loads them at the next login.
+		expect(text.text).toContain("macOS loads every file in ~/Library/LaunchAgents at the next login");
+		expect(text.text).toContain("--launch-agents-directory DIR");
 		expect(text.text).not.toContain("<plist");
 		// No schedule command asks launchd for anything.
 		expect(m.state.launchctlCalls).toBe(0);
@@ -488,9 +585,11 @@ describe("tasks health", () => {
 			ok: true,
 			healthy: true,
 			problems: [],
+			warnings: [],
+			machine: { utcOffsetMinutes: 60, lagosTime: true },
 			sync: {
 				configured: true,
-				state: "ok",
+				serviceCheck: "ok",
 				reason: null,
 				lastSuccessfulSyncAt: "2026-12-01T06:55:00.000Z",
 				queue: 0,
@@ -519,6 +618,7 @@ describe("tasks health", () => {
 					},
 				],
 				plists: [plist],
+				missing: [],
 			},
 			jobs: [
 				{ label: DAILY, name: "daily brief", loaded: true, lastExit: 0 },
@@ -536,7 +636,7 @@ describe("tasks health", () => {
 		expect(text.failed).toBe(false);
 		const lines = text.text.split("\n");
 		expect(lines).toContain("Healthy: yes");
-		expect(lines).toContain("Sync: ok");
+		expect(lines).toContain("Service reachable and authorised: yes");
 		expect(lines).toContain("Last successful sync: 2026-12-01T06:55:00.000Z");
 		expect(lines).toContain("Queue: 0");
 		expect(lines).toContain("Rejected: 0");
@@ -556,7 +656,8 @@ describe("tasks health", () => {
 		expect(value).toMatchObject({
 			ok: true,
 			healthy: true,
-			sync: { configured: false, state: "not_configured", lastSuccessfulSyncAt: null, heldBack: null },
+			warnings: [],
+			sync: { configured: false, serviceCheck: "not_configured", lastSuccessfulSyncAt: null, heldBack: null },
 			cache: { revision: null },
 			service: null,
 			reminders: { entries: [], plists: [] },
@@ -566,7 +667,7 @@ describe("tasks health", () => {
 		expect((value.jobs as Array<{ loaded: unknown }>).every((job) => job.loaded === null)).toBe(true);
 	});
 
-	it("exits 1 when sync fails: the service is not reachable, refuses the token, or the config is not valid", async () => {
+	it("exits 1 when the service check fails: not reachable, the token is refused, or the config is not valid", async () => {
 		const m = machine();
 		const args = synced(m);
 		m.state.get = async () => {
@@ -577,20 +678,20 @@ describe("tasks health", () => {
 		expect(down.value).toMatchObject({
 			ok: false,
 			healthy: false,
-			problems: ["sync_failing"],
-			sync: { state: "failing", reason: "unreachable", heldBack: null },
+			problems: ["service_check_failed"],
+			sync: { serviceCheck: "failing", reason: "unreachable", heldBack: null },
 			service: { reachable: false, revision: null },
 		});
 		expect((await m.run([...args, "--format", "text"])).text.split("\n").slice(0, 2)).toEqual([
-			"Healthy: no (sync_failing)",
-			"Sync: failing (unreachable)",
+			"Healthy: no (service_check_failed)",
+			"Service reachable and authorised: no (unreachable)",
 		]);
 
 		writeFileSync(join(m.home, "token"), "another-token-for-the-401-case\n");
 		m.state.get = service;
 		expect((await m.json(args)).value).toMatchObject({
 			healthy: false,
-			sync: { state: "failing", reason: "http_401" },
+			sync: { serviceCheck: "failing", reason: "http_401" },
 			service: { reachable: true, revision: null, build: "abc1234" },
 		});
 		m.state.get = async () => ({ status: 502, body: undefined });
@@ -600,10 +701,13 @@ describe("tasks health", () => {
 		writeFileSync(config, "{ not json");
 		const invalid = await m.json(["health", "--home-root", m.home, "--sync-config", config]);
 		expect(invalid.failed).toBe(true);
-		expect(invalid.value).toMatchObject({ problems: ["sync_failing"], sync: { reason: "sync_config_invalid" } });
+		expect(invalid.value).toMatchObject({
+			problems: ["service_check_failed"],
+			sync: { reason: "sync_config_invalid" },
+		});
 	});
 
-	it("exits 1 when the queue has rejected items, and reports held-back changes", async () => {
+	it("exits 1 when the queue has rejected items, and when changes are held back", async () => {
 		const m = machine();
 		await m.seed();
 		writeFileSync(
@@ -637,8 +741,8 @@ describe("tasks health", () => {
 		expect(failed).toBe(true);
 		expect(value).toMatchObject({
 			healthy: false,
-			problems: ["rejected_changes"],
-			sync: { state: "ok", queue: 3, rejected: 1, heldBack: { count: 2, missing: ["edit"] } },
+			problems: ["rejected_changes", "held_back_changes"],
+			sync: { serviceCheck: "ok", queue: 3, rejected: 1, heldBack: { count: 2, missing: ["edit"] } },
 			service: { reminders: null },
 		});
 		expect((await m.run([...args, "--format", "text"])).text).toContain("Held back: 2 (needs edit)");
@@ -689,10 +793,167 @@ describe("tasks health", () => {
 		]);
 		expect(failed).toBe(true);
 		expect(value).toMatchObject({
-			problems: ["reminders_state_unreadable"],
+			// The evening plist is there and launchd has not loaded it. That is a problem too.
+			problems: ["reminder_plist_not_loaded", "reminders_state_unreadable"],
 			reminders: { stateFile, entries: null, plists: [join(agents, "com.flow-harness.tasks-digest.evening.plist")] },
 			dailyBrief: { path: brief },
 			fathomPollLog: { path: log },
 		});
+	});
+
+	it("exits 1 when a reminder plist exists and its job is not loaded", async () => {
+		const m = machine();
+		const agents = join(m.home, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		writeFileSync(join(agents, `${MORNING}.plist`), "<plist/>");
+		m.state.launchctl = `-\t0\t${DAILY}\n`;
+		const { failed, value } = await m.json(["health", "--home-root", m.home]);
+		expect(failed).toBe(true);
+		expect(value).toMatchObject({ problems: ["reminder_plist_not_loaded"] });
+		// Loaded: healthy again. Where launchd cannot be asked, nothing is claimed.
+		m.state.launchctl = `-\t0\t${MORNING}\n`;
+		expect((await m.json(["health", "--home-root", m.home])).value).toMatchObject({ healthy: true });
+		m.state.launchctl = "unsupported";
+		expect((await m.json(["health", "--home-root", m.home])).value).toMatchObject({ healthy: true });
+	});
+
+	it("exits 1 for a reminder that failed, and only warns for one that is unconfirmed", async () => {
+		const m = machine();
+		await m.seed();
+		m.state.fail.push = { code: "ntfy_timed_out", delivery: "unknown" };
+		await m.run(m.digest("--slot", "morning", "--send", "--channels", "push"));
+		const warned = await m.json(["health", "--home-root", m.home]);
+		expect(warned.failed).toBe(false);
+		expect(warned.value).toMatchObject({ healthy: true, problems: [], warnings: ["reminder_unconfirmed"] });
+		const text = (await m.run(["health", "--home-root", m.home, "--format", "text"])).text.split("\n");
+		expect(text).toContain("Warning: reminder_unconfirmed");
+		expect(text).toContain(
+			"Reminder 2026-12-01 morning push: unconfirmed 2026-12-01T07:05:00.000Z (ntfy_timed_out), not sent again",
+		);
+
+		// The desktop reminder is refused 10 times, one minute apart.
+		m.state.fail.desktop = { code: "no_display", delivery: "none" };
+		for (let minute = 6; minute < 16; minute += 1) {
+			m.state.at = lagos(`08:${String(minute).padStart(2, "0")}`);
+			await m.run(m.digest("--slot", "morning", "--send"));
+		}
+		const failed = await m.json(["health", "--home-root", m.home]);
+		expect(failed.failed).toBe(true);
+		expect(failed.value).toMatchObject({ healthy: false, problems: ["reminder_failed"] });
+		expect((await m.run(["health", "--home-root", m.home, "--format", "text"])).text).toContain(
+			"Reminder 2026-12-01 morning desktop: failed (no_display, 10 attempts)",
+		);
+		const status = await m.json(["reminders", "status", "--tasks-file", m.file]);
+		expect(
+			(status.value.entries as Array<{ channel: string; status: string }>).map(
+				(entry) => `${entry.channel} ${entry.status}`,
+			),
+		).toEqual(["desktop failed", "push unconfirmed"]);
+	});
+
+	it("reports a reminder that is missing 30 minutes after the local time of a loaded job", async () => {
+		const m = machine();
+		await m.seed();
+		const loaded = `-\t0\t${MORNING}\n-\t0\tcom.flow-harness.tasks-digest.midday\n`;
+		m.state.launchctl = loaded;
+		// 08:30 on Lagos time: 30 minutes is not more than 30 minutes.
+		m.state.at = lagos("08:30");
+		expect((await m.json(["health", "--home-root", m.home])).value).toMatchObject({
+			healthy: true,
+			reminders: { missing: [] },
+		});
+		m.state.at = lagos("08:31");
+		const late = await m.json(["health", "--home-root", m.home]);
+		expect(late.failed).toBe(true);
+		expect(late.value).toMatchObject({ problems: ["reminder_missing"], reminders: { missing: ["morning"] } });
+		expect((await m.run(["health", "--home-root", m.home, "--format", "text"])).text).toContain(
+			"Reminder missing today: morning",
+		);
+		// The reminder is sent: nothing is missing. The evening job is not loaded, so it is never missing.
+		await m.run(m.digest("--slot", "morning", "--send", "--scheduled"));
+		m.state.at = lagos("12:59");
+		expect((await m.json(["health", "--home-root", m.home])).value).toMatchObject({ healthy: true });
+		m.state.at = lagos("23:00");
+		expect((await m.json(["health", "--home-root", m.home])).value).toMatchObject({
+			problems: ["reminder_missing"],
+			reminders: { missing: ["midday"] },
+		});
+	});
+
+	it("uses the time zone of the machine for a missing reminder, and warns when it is not Lagos", async () => {
+		// Dubai, UTC+4. The jobs start at 08:00, 13:00 and 18:30 Dubai time.
+		const dubai = machine();
+		await dubai.seed();
+		dubai.state.offset = 240;
+		dubai.state.launchctl = `-\t0\t${MORNING}\n`;
+		// 08:20 in Dubai: the job is not yet 30 minutes late.
+		dubai.state.at = new Date("2026-12-01T04:20:00Z");
+		const early = await dubai.json(["health", "--home-root", dubai.home]);
+		expect(early.failed).toBe(false);
+		expect(early.value).toMatchObject({
+			healthy: true,
+			warnings: ["timezone_not_lagos"],
+			machine: { utcOffsetMinutes: 240, lagosTime: false },
+		});
+		expect((await dubai.run(["health", "--home-root", dubai.home, "--format", "text"])).text).toContain(
+			"Time zone: UTC offset 240 minutes, not Africa/Lagos.",
+		);
+		// 08:40 in Dubai is 05:40 in Lagos. The job did not record anything: missing.
+		dubai.state.at = new Date("2026-12-01T04:40:00Z");
+		expect((await dubai.json(["health", "--home-root", dubai.home])).value).toMatchObject({
+			problems: ["reminder_missing"],
+			reminders: { missing: ["morning"] },
+		});
+		// The scheduled job sends. Health is then good.
+		await dubai.run(dubai.digest("--slot", "morning", "--send", "--scheduled"));
+		expect((await dubai.json(["health", "--home-root", dubai.home])).value).toMatchObject({ healthy: true });
+
+		// New York, UTC-5. At 19:10 local on 1 December it is 01:10 in Lagos on 2 December.
+		const ny = machine();
+		await ny.seed();
+		ny.state.offset = -300;
+		ny.state.launchctl = "-\t0\tcom.flow-harness.tasks-digest.evening\n";
+		ny.state.at = new Date("2026-12-01T23:30:00Z");
+		await ny.run(ny.digest("--slot", "evening", "--send", "--scheduled"));
+		ny.state.at = new Date("2026-12-02T00:10:00Z");
+		const good = await ny.json(["health", "--home-root", ny.home]);
+		expect(good.value).toMatchObject({ healthy: true, warnings: ["timezone_not_lagos"], reminders: { missing: [] } });
+		// Without the send, the evening reminder of the local day is missing.
+		const none = machine();
+		none.state.offset = -300;
+		none.state.launchctl = "-\t0\tcom.flow-harness.tasks-digest.evening\n";
+		none.state.at = new Date("2026-12-02T00:10:00Z");
+		expect((await none.json(["health", "--home-root", none.home])).value).toMatchObject({
+			problems: ["reminder_missing"],
+			reminders: { missing: ["evening"] },
+		});
+	});
+});
+
+describe("task ntfy settings on the Mac", () => {
+	const env = {
+		HARNESSY_TASKS_NTFY_URL: "https://ntfy.example.com",
+		HARNESSY_TASKS_NTFY_TOPIC: "tasks-9f2c",
+		HARNESSY_TASKS_NTFY_TOKEN_FILE: "/secrets/ntfy.token",
+	};
+
+	it("needs all three settings, with the rules of the server, and never reads the general ntfy settings", () => {
+		expect(tasksPushTarget(env)).toEqual({
+			topicUrl: "https://ntfy.example.com/tasks-9f2c",
+			tokenFile: "/secrets/ntfy.token",
+		});
+		for (const name of Object.keys(env)) expect(tasksPushTarget({ ...env, [name]: " " })).toBeUndefined();
+		for (const url of ["http://ntfy.example.com", "https://user:pw@ntfy.example.com", "http://ntfy:80", "ntfy"])
+			expect(tasksPushTarget({ ...env, HARNESSY_TASKS_NTFY_URL: url })).toBeUndefined();
+		expect(tasksPushTarget({ ...env, HARNESSY_TASKS_NTFY_TOPIC: "a/b" })).toBeUndefined();
+		// The general Harnessy ntfy settings are for fixed text. They do not turn the task push on.
+		expect(
+			tasksPushTarget({
+				HSY_NOTIFY_NTFY_URL: "https://ntfy.sh/general",
+				HSY_NOTIFY_NTFY_TOKEN: "tk_abcdefghijklmnop",
+			}),
+		).toBeUndefined();
+		const source = readFileSync(new URL("../src/jarvis/tasks/reminder-senders.ts", import.meta.url), "utf8");
+		expect(source).not.toMatch(/config\.ntfy|\.ntfy\b|webhook/u);
 	});
 });

@@ -14,14 +14,22 @@ import { FATHOM_LAUNCH_AGENT_LABEL } from "../fathom/schedule.ts";
 import { canonicalLifeBriefPath } from "../life-orchestrator/history.ts";
 import { LIFE_LAUNCH_AGENT_LABELS } from "../life-orchestrator/schedule.ts";
 import {
+	calendarDayAtOffset,
 	type ReminderChannel,
 	type ReminderSlot,
 	type ReminderStateEntry,
 	readReminderState,
 	recentReminderEntries,
+	reminderEntryStatus,
+	reminderKey,
 } from "./reminders.ts";
-import { TASKS_DIGEST_LAUNCH_AGENT_LABELS } from "./schedule.ts";
-import { lagosCalendarDate, TasksState } from "./store.ts";
+import {
+	TASKS_DIGEST_LAUNCH_AGENT_LABELS,
+	TASKS_DIGEST_SLOT_TIMES,
+	TASKS_DIGEST_SLOTS,
+	tasksDigestLabel,
+} from "./schedule.ts";
+import { lagosCalendarDate, TasksState, taskDayAfter } from "./store.ts";
 import {
 	capabilityOf,
 	defaultQueuePath,
@@ -120,24 +128,54 @@ export interface TasksHealthOptions {
 	readonly briefDirectory: string;
 	readonly fathomLogPath: string;
 	readonly now: Date;
+	/** Minutes east of UTC of this machine. launchd starts the reminder jobs in this zone. */
+	readonly localOffsetMinutes: number;
 	readonly launchctlList: LaunchctlList;
 	readonly get: HealthGet;
 }
 
+/** A reminder job that is loaded must have an entry this many minutes after its time. */
+export const HEALTH_REMINDER_GRACE_MINUTES = 30;
+const LAGOS_OFFSET_MINUTES = 60;
+
+/** Each of these makes the report unhealthy (exit code 1). */
 export type TasksHealthProblem =
-	| "sync_failing"
+	/** The service did not answer its health route, refused the token, or the sync config is not valid. */
+	| "service_check_failed"
+	/** The rejected file has entries, or cannot be read. */
 	| "rejected_changes"
+	/** Queued changes wait for a newer service. */
+	| "held_back_changes"
+	/** The last run of a reminder job ended with a status that is not 0. */
 	| "reminder_job_failed"
+	/** The plist of a reminder job exists and launchd has not loaded it. */
+	| "reminder_plist_not_loaded"
+	/** A reminder of the last 3 days is recorded as failed. */
+	| "reminder_failed"
+	/** A reminder job is loaded, its time today passed more than 30 minutes ago, and it has no entry. */
+	| "reminder_missing"
 	| "reminders_state_unreadable";
+
+/** Each of these is shown and does not change the exit code. */
+export type TasksHealthWarning =
+	/** A reminder of the last 3 days may have been delivered, and the service did not confirm it. */
+	| "reminder_unconfirmed"
+	/** The machine is not on Africa/Lagos time, so launchd starts the jobs at other Lagos times. */
+	| "timezone_not_lagos";
 
 export interface TasksHealth {
 	readonly healthy: boolean;
 	readonly problems: ReadonlyArray<TasksHealthProblem>;
+	readonly warnings: ReadonlyArray<TasksHealthWarning>;
+	readonly machine: { readonly utcOffsetMinutes: number; readonly lagosTime: boolean };
 	readonly sync: {
 		readonly configured: boolean;
-		/** `ok`, `failing`, or `not_configured`. */
-		readonly state: "ok" | "failing" | "not_configured";
-		/** A short code when the state is `failing`, for example `unreachable` or `http_401`. */
+		/**
+		 * What was checked: the service answered its health route and accepted
+		 * the token for one read. No sync was run. `ok`, `failing` or `not_configured`.
+		 */
+		readonly serviceCheck: "ok" | "failing" | "not_configured";
+		/** A short code when the check is `failing`, for example `unreachable` or `http_401`. */
 		readonly reason: string | null;
 		readonly lastSuccessfulSyncAt: string | null;
 		/** Null when the file cannot be read. */
@@ -163,6 +201,8 @@ export interface TasksHealth {
 			{ readonly day: string; readonly slot: ReminderSlot; readonly channel: ReminderChannel } & ReminderStateEntry
 		> | null;
 		readonly plists: ReadonlyArray<string>;
+		/** The slots of today whose job is loaded and that have no entry 30 minutes after their time. */
+		readonly missing: ReadonlyArray<ReminderSlot>;
 	};
 	readonly jobs: ReadonlyArray<JobStatus>;
 	readonly dailyBrief: { readonly path: string; readonly modifiedAt: string } | null;
@@ -253,21 +293,59 @@ export const inspectTasksHealth = async (options: TasksHealthOptions): Promise<T
 			canonicalLifeBriefPath(options.briefDirectory, new Date(now.getTime() - back * 86_400_000)),
 		);
 
-	const syncFailing = reason !== null;
-	const reminderJobFailed = failedJobs(jobs).some((job) => TASKS_DIGEST_LAUNCH_AGENT_LABELS.includes(job.label));
+	const plists = TASKS_DIGEST_LAUNCH_AGENT_LABELS.map((label) =>
+		join(options.launchAgentsDirectory, `${label}.plist`),
+	).filter((path) => existsSync(path));
+	const reminderJobs = jobs.filter((job) => TASKS_DIGEST_LAUNCH_AGENT_LABELS.includes(job.label));
+	const entries = Result.isFailure(state)
+		? null
+		: // A scheduled run on a machine east of Lagos can have a key of the next Lagos day.
+			recentReminderEntries(state.success, taskDayAfter(today, 1), HEALTH_REMINDER_DAYS + 1).map(
+				({ key: _key, ...entry }) => entry,
+			);
+	// launchd starts each job at its time in the zone of the machine, and a scheduled run keys by the day of the machine.
+	const localDay = calendarDayAtOffset(now, options.localOffsetMinutes);
+	const localMinute = Math.floor((((now.getTime() / 60_000 + options.localOffsetMinutes) % 1440) + 1440) % 1440);
+	const missing = Result.isFailure(state)
+		? []
+		: TASKS_DIGEST_SLOTS.filter((slot) => {
+				const job = reminderJobs.find((entry) => entry.label === tasksDigestLabel(slot));
+				const time = TASKS_DIGEST_SLOT_TIMES[slot].hour * 60 + TASKS_DIGEST_SLOT_TIMES[slot].minute;
+				return (
+					job?.loaded === true &&
+					localMinute - time > HEALTH_REMINDER_GRACE_MINUTES &&
+					state.success.entries[reminderKey(localDay, slot, "desktop")] === undefined
+				);
+			});
+	const serviceFailing = reason !== null;
+	const lagosTime = options.localOffsetMinutes === LAGOS_OFFSET_MINUTES;
 	const problems: TasksHealthProblem[] = [
-		...(syncFailing ? ["sync_failing" as const] : []),
+		...(serviceFailing ? ["service_check_failed" as const] : []),
 		// A rejected file that cannot be read can hide refused changes, so it counts.
 		...(rejected === null || rejected > 0 ? ["rejected_changes" as const] : []),
-		...(reminderJobFailed ? ["reminder_job_failed" as const] : []),
+		...(held !== null && held.count > 0 ? ["held_back_changes" as const] : []),
+		...(failedJobs(reminderJobs).length > 0 ? ["reminder_job_failed" as const] : []),
+		...(reminderJobs.some(
+			(job) => job.loaded === false && plists.includes(join(options.launchAgentsDirectory, `${job.label}.plist`)),
+		)
+			? ["reminder_plist_not_loaded" as const]
+			: []),
+		...(entries?.some((entry) => entry.skipped === "failed") === true ? ["reminder_failed" as const] : []),
+		...(missing.length > 0 ? ["reminder_missing" as const] : []),
 		...(Result.isFailure(state) ? ["reminders_state_unreadable" as const] : []),
+	];
+	const warnings: TasksHealthWarning[] = [
+		...(entries?.some((entry) => entry.sent === "unconfirmed") === true ? ["reminder_unconfirmed" as const] : []),
+		...(lagosTime ? [] : ["timezone_not_lagos" as const]),
 	];
 	return {
 		healthy: problems.length === 0,
 		problems,
+		warnings,
+		machine: { utcOffsetMinutes: options.localOffsetMinutes, lagosTime },
 		sync: {
 			configured: config !== undefined,
-			state: syncFailing ? "failing" : config === undefined ? "not_configured" : "ok",
+			serviceCheck: serviceFailing ? "failing" : config === undefined ? "not_configured" : "ok",
 			reason,
 			lastSuccessfulSyncAt: lastSuccessfulSync(tasksFile),
 			queue: queueItems?.length ?? null,
@@ -277,19 +355,24 @@ export const inspectTasksHealth = async (options: TasksHealthOptions): Promise<T
 		},
 		cache: { file: tasksFile, revision: cacheRevision },
 		service,
-		reminders: {
-			stateFile: options.remindersStateFile,
-			entries: Result.isFailure(state)
-				? null
-				: recentReminderEntries(state.success, today, HEALTH_REMINDER_DAYS).map(({ key: _key, ...entry }) => entry),
-			plists: TASKS_DIGEST_LAUNCH_AGENT_LABELS.map((label) =>
-				join(options.launchAgentsDirectory, `${label}.plist`),
-			).filter((path) => existsSync(path)),
-		},
+		reminders: { stateFile: options.remindersStateFile, entries, plists, missing },
 		jobs,
 		dailyBrief,
 		fathomPollLog: modified(options.fathomLogPath),
 	};
+};
+
+/** A few words for one state entry, with no task text. */
+export const reminderEntryText = (entry: ReminderStateEntry): string => {
+	const status = reminderEntryStatus(entry);
+	const late = entry.late === true ? " (late)" : "";
+	if (status === "sent") return `sent ${entry.sentAt}${late}`;
+	if (status === "unconfirmed") return `unconfirmed ${entry.sentAt} (${entry.lastError ?? "unknown"}), not sent again`;
+	if (status === "failed")
+		return `failed (${entry.lastError ?? "unknown"}${entry.attempts === undefined ? "" : `, ${entry.attempts} attempts`})`;
+	if (status === "in_progress") return `in progress since ${entry.inFlight}`;
+	if (status === "retrying") return `retrying (${entry.lastError ?? "unknown"}, ${entry.attempts ?? 0} attempts)`;
+	return `skipped (${status})`;
 };
 
 /** One line for each fact. */
@@ -297,7 +380,14 @@ export const renderTasksHealthText = (health: TasksHealth): string => {
 	const { sync, service } = health;
 	const lines = [
 		`Healthy: ${health.healthy ? "yes" : `no (${health.problems.join(", ")})`}`,
-		`Sync: ${sync.state}${sync.reason === null ? "" : ` (${sync.reason})`}`,
+		...health.warnings.map((warning) => `Warning: ${warning}`),
+		`Service reachable and authorised: ${
+			sync.serviceCheck === "ok"
+				? "yes"
+				: sync.serviceCheck === "not_configured"
+					? "not configured"
+					: `no (${sync.reason})`
+		}`,
 		`Last successful sync: ${sync.lastSuccessfulSyncAt ?? "unknown"}`,
 		`Queue: ${sync.queue ?? "cannot be read"}`,
 		`Rejected: ${sync.rejected ?? "cannot be read"}`,
@@ -320,13 +410,12 @@ export const renderTasksHealthText = (health: TasksHealth): string => {
 	else if (health.reminders.entries.length === 0) lines.push("Reminder state: no entry in the last 3 days");
 	else
 		for (const entry of health.reminders.entries)
-			lines.push(
-				`Reminder ${entry.day} ${entry.slot} ${entry.channel}: ${
-					entry.skipped === undefined
-						? `sent ${entry.sentAt}${entry.late === true ? " (late)" : ""}`
-						: `skipped (${entry.skipped})`
-				}`,
-			);
+			lines.push(`Reminder ${entry.day} ${entry.slot} ${entry.channel}: ${reminderEntryText(entry)}`);
+	for (const slot of health.reminders.missing) lines.push(`Reminder missing today: ${slot}`);
+	if (!health.machine.lagosTime)
+		lines.push(
+			`Time zone: UTC offset ${health.machine.utcOffsetMinutes} minutes, not Africa/Lagos. The jobs start at 08:00, 13:00 and 18:30 of this zone.`,
+		);
 	lines.push(`Reminder plists: ${health.reminders.plists.length === 0 ? "none" : health.reminders.plists.join(", ")}`);
 	for (const job of health.jobs)
 		lines.push(

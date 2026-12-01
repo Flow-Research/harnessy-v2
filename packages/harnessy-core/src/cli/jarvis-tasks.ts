@@ -55,6 +55,7 @@ import {
 	type ResolveEntry,
 	readReminderState,
 	recentReminderEntries,
+	reminderEntryStatus,
 	renderDigest,
 	renderFocusText,
 	resolveOwnerNames,
@@ -62,6 +63,7 @@ import {
 	sendDigest,
 	snoozeDay,
 	syncTasks,
+	TASKS_DIGEST_LOGIN_NOTE,
 	TASKS_DIGEST_TIMEZONE_NOTE,
 	type TaskEdit,
 	type TaskOutcome,
@@ -95,6 +97,8 @@ import { taskPriorityCommand } from "./task-priority.ts";
 export interface TasksCliDeps {
 	readonly now: () => Date;
 	readonly home: () => string;
+	/** Minutes east of UTC of this machine at an instant. launchd starts jobs in this zone. */
+	readonly utcOffsetMinutes: (at: Date) => number;
 	readonly launchctlList: LaunchctlList;
 	readonly senders: () => Readonly<Partial<Record<ReminderChannel, ReminderSender>>>;
 	readonly get: HealthGet;
@@ -103,6 +107,7 @@ export interface TasksCliDeps {
 export const liveTasksCliDeps: TasksCliDeps = {
 	now: () => new Date(),
 	home: () => homedir(),
+	utcOffsetMinutes: (at) => -at.getTimezoneOffset(),
 	launchctlList: () => {
 		if (process.platform !== "darwin") return "unsupported";
 		const listed = spawnSync("/bin/launchctl", ["list"], { encoding: "utf8", timeout: 5_000, shell: false });
@@ -509,10 +514,12 @@ const morningFaults = (file: string, deps: TasksCliDeps) => {
 const channelLine = (result: ReminderChannelResult): string =>
 	`${result.channel}: ${
 		result.status === "sent"
-			? `sent${result.late ? " (late)" : ""}`
-			: result.status === "skipped"
-				? `skipped (${result.reason})`
-				: `failed (${result.code})`
+			? `sent${result.late ? " (late)" : ""}${result.recorded ? "" : " (not recorded)"}`
+			: result.status === "unconfirmed"
+				? `unconfirmed (${result.code}), not sent again`
+				: result.status === "skipped"
+					? `skipped (${result.reason})`
+					: `failed (${result.code}${result.attempts === undefined ? "" : `, attempt ${result.attempts}`}${result.final === true ? ", gave up" : ""})`
 	}`;
 
 const portalUrlOptions = {
@@ -548,7 +555,7 @@ export const makeJarvisTasksDigestCommand = (deps: TasksCliDeps) =>
 			send: Options.Boolean("send").pipe(
 				Options.withDefault(false),
 				Options.withDescription(
-					"Send the reminder, at most once for each day, slot and channel, and print what was sent. Slot now always sends and records nothing.",
+					"Send the reminder, at most once for each day, slot and channel, and print what was sent. Slot now always sends and records nothing. The push channel needs HARNESSY_TASKS_NTFY_URL, HARNESSY_TASKS_NTFY_TOPIC and HARNESSY_TASKS_NTFY_TOKEN_FILE.",
 				),
 			),
 			channels: Options.String("channels").pipe(
@@ -558,7 +565,13 @@ export const makeJarvisTasksDigestCommand = (deps: TasksCliDeps) =>
 			force: Options.Boolean("force").pipe(
 				Options.withDefault(false),
 				Options.withDescription(
-					"With --send: send also when the reminder was already sent, is not yet due, is over, or is an empty midday one. For a test by hand. The key is recorded.",
+					"With --send: only send, whatever the time and the state. For a test by hand; it does not count as the reminder of the slot. The state file is not read or changed.",
+				),
+			),
+			scheduled: Options.Boolean("scheduled").pipe(
+				Options.withDefault(false),
+				Options.withDescription(
+					"With --send: this run was started by its launchd schedule. The LaunchAgents set it. On a machine that is not on Africa/Lagos time the slot is then due at once, the key has the calendar day of the machine, and no (late) mark is added.",
 				),
 			),
 		},
@@ -572,6 +585,13 @@ export const makeJarvisTasksDigestCommand = (deps: TasksCliDeps) =>
 						"--at cannot be used with --send: a reminder is sent for the real time. Add --force only for a test by hand.",
 					);
 				const channels = flags.send ? parseChannels(flags.channels) : [];
+				const senders = flags.send ? deps.senders() : {};
+				// Task text never goes to the general ntfy topic of Harnessy. The push needs its own settings.
+				if (channels.includes("push") && senders.push === undefined)
+					throw new TaskRefused(
+						"push_not_configured",
+						"The push channel needs HARNESSY_TASKS_NTFY_URL (https), HARNESSY_TASKS_NTFY_TOPIC and HARNESSY_TASKS_NTFY_TOKEN_FILE. Nothing was sent.",
+					);
 				const read = await readFocus(flags, "text", slot, deps.now);
 				const { format, focus, extra } = read;
 				const faults = slot === "morning" ? morningFaults(read.file, deps) : { notices: [], checks: [] };
@@ -592,8 +612,10 @@ export const makeJarvisTasksDigestCommand = (deps: TasksCliDeps) =>
 					focus,
 					at: read.at,
 					stateFile: resolve(Option.getOrUndefined(flags.remindersState) ?? defaultRemindersStatePath(read.file)),
-					senders: deps.senders(),
+					senders,
 					force: flags.force,
+					scheduled: flags.scheduled,
+					localOffsetMinutes: deps.utcOffsetMinutes(read.at),
 					digest: { notices, checks },
 					options: {
 						...(portalUrl ? { portalUrl } : {}),
@@ -611,7 +633,7 @@ export const makeJarvisTasksDigestCommand = (deps: TasksCliDeps) =>
 			}),
 	).pipe(
 		Command.withDescription(
-			"Print the task reminder text for one slot of the day: overdue, due today, to chase and next up, each with a reason. It syncs first, like tasks list. The rank is not saved. Without --send it sends no notification. With --send it sends the reminder on the given channels, once for each day, slot and channel, and prints the result.",
+			"Print the task reminder text for one slot of the day: overdue, due today, to chase and next up, each with a reason. It syncs first, like tasks list. The rank is not saved. Without --send it sends no notification. With --send it sends the reminder on the given channels, once for each day, slot and channel, and prints the result for each channel: sent, unconfirmed (it may have arrived and is not sent again), skipped with a reason, or failed with a code. A failed channel gives exit code 1.",
 		),
 	);
 
@@ -1376,14 +1398,15 @@ const remindersStatusCommand = (deps: TasksCliDeps) =>
 						defaultRemindersStatePath(resolveFile(homeRoot, stateDir, tasksFile)),
 				);
 				const day = lagosCalendarDate(deps.now());
-				const entries = recentReminderEntries(readReminderState(file), day, 3).map(
-					({ key: _key, ...entry }) => entry,
+				// A scheduled run on a machine east of Lagos can have a key of the next Lagos day.
+				const entries = recentReminderEntries(readReminderState(file), taskDayAfter(day, 1), 4).map(
+					({ key: _key, ...entry }) => ({ ...entry, status: reminderEntryStatus(entry) }),
 				);
 				return { file, day, entries };
 			}),
 	).pipe(
 		Command.withDescription(
-			"Print the reminder state of the last 3 days: for each day, slot and channel, when it was sent or why it was skipped.",
+			"Print the reminder state of the last 3 days. Each day, slot and channel has a status: sent, unconfirmed (it may have arrived and is not sent again), failed, empty, too_late, retrying or in_progress.",
 		),
 	);
 
@@ -1443,7 +1466,7 @@ const scheduleCommand = (deps: TasksCliDeps, name: "plan" | "install") =>
 					);
 				const result = planned.success;
 				const next = result.applied
-					? "The files are written. The jobs are not loaded. Load each job by hand with launchctl."
+					? `The files are written. The jobs are not loaded. Load each job by hand with launchctl. ${TASKS_DIGEST_LOGIN_NOTE}`
 					: name === "install"
 						? "Nothing was written. Add --apply to write the files."
 						: "Nothing was written.";
@@ -1515,6 +1538,7 @@ const healthCommand = (deps: TasksCliDeps) =>
 							join(home, ".harnessy", "jarvis", "logs", `${FATHOM_LAUNCH_AGENT_LABEL}.log`),
 					),
 					now: deps.now(),
+					localOffsetMinutes: deps.utcOffsetMinutes(deps.now()),
 					launchctlList: deps.launchctlList,
 					get: deps.get,
 				});
@@ -1525,7 +1549,7 @@ const healthCommand = (deps: TasksCliDeps) =>
 			}),
 	).pipe(
 		Command.withDescription(
-			"Print one report on sync, the queue, the service, the reminders and the scheduled jobs. It changes nothing and does not sync. The exit code is 1 when sync fails, a change was refused, or a reminder job failed.",
+			"Print one report on the task service, the queue, the reminders and the scheduled jobs. It changes nothing and does not sync: it checks that the service answers and accepts the token. The exit code is 1 for each of these problems: service_check_failed (the service does not answer, refuses the token, or the sync config is not valid), rejected_changes, held_back_changes, reminder_job_failed (last exit not 0), reminder_plist_not_loaded, reminder_failed (a reminder of the last 3 days failed), reminder_missing (a loaded job has no entry 30 minutes after its time), reminders_state_unreadable. Warnings do not change the exit code: reminder_unconfirmed, timezone_not_lagos.",
 		),
 	);
 
