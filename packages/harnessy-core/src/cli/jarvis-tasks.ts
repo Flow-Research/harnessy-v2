@@ -23,6 +23,7 @@ import * as Result from "effect/Result";
 import { FATHOM_LAUNCH_AGENT_LABEL } from "../jarvis/fathom/schedule.ts";
 import {
 	failedJobs,
+	fetchServerReminderStatus,
 	type HealthGet,
 	inspectTasksHealth,
 	type LaunchctlList,
@@ -35,6 +36,7 @@ import {
 	applyMutation,
 	buildFocus,
 	type CloseoutEntry,
+	calendarDayAtOffset,
 	defaultRemindersStatePath,
 	defaultTasksFile,
 	digestDocument,
@@ -46,6 +48,7 @@ import {
 	installTasksDigestSchedule,
 	isRealDay,
 	lagosCalendarDate,
+	minuteOfDayAtOffset,
 	parseTaskEdit,
 	planTasksDigestSchedule,
 	REMINDER_CHANNELS,
@@ -54,8 +57,8 @@ import {
 	type ReminderSender,
 	type ResolveEntry,
 	readReminderState,
-	recentReminderEntries,
-	reminderEntryStatus,
+	readSyncToken,
+	reminderStatusView,
 	renderDigest,
 	renderFocusText,
 	resolveOwnerNames,
@@ -442,6 +445,7 @@ const readFocus = async (
 		focus,
 		at,
 		file,
+		config,
 		notices,
 		checks,
 		extra: {
@@ -493,13 +497,23 @@ const parseChannels = (value: string): ReminderChannel[] => {
 
 /**
  * What the morning digest says when something is broken apart from sync:
- * changes that the service refused, and a scheduled job (daily brief, Fathom
- * poll, a reminder) whose last run did not end with status 0. One notice line
+ * changes that the service refused, a scheduled job (daily brief, Fathom
+ * poll, a reminder) whose last run did not end with status 0, and a phone
+ * reminder that failed on the server. One notice line
  * for the text, and a few words each for the "Check:" line of the push. A
  * failed sync has its own line, from `readFocus`, in every slot.
  */
-const morningFaults = (file: string, deps: TasksCliDeps) => {
+const morningFaults = async (file: string, config: TasksSyncConfig | undefined, deps: TasksCliDeps) => {
 	const rejected = Result.getOrUndefined(Result.try(() => readRejected(defaultRejectedPath(file)).items.length));
+	// The push of the server: a failed one of today or yesterday (Lagos days), when the service can be asked.
+	const token =
+		config === undefined ? undefined : Result.getOrUndefined(Result.try(() => readSyncToken(config.tokenFile)));
+	const server =
+		config === undefined || token === undefined
+			? undefined
+			: await fetchServerReminderStatus(deps.get, config.endpoint, token);
+	const since = taskDayAfter(lagosCalendarDate(deps.now()), -1);
+	const pushFailed = server?.entries.filter((entry) => entry.status === "failed" && entry.day >= since) ?? [];
 	const checks = [
 		...(rejected === undefined
 			? ["refused changes file not readable"]
@@ -507,6 +521,11 @@ const morningFaults = (file: string, deps: TasksCliDeps) => {
 				? [`${rejected} refused change${rejected === 1 ? "" : "s"}`]
 				: []),
 		...failedJobs(readJobStatuses(deps.launchctlList)).map((job) => `${job.name} job failed (exit ${job.lastExit})`),
+		...(pushFailed.length === 0
+			? []
+			: [
+					`${pushFailed.length} phone reminder${pushFailed.length === 1 ? "" : "s"} failed on the server (${pushFailed.at(-1)?.code ?? "unknown"})`,
+				]),
 	];
 	return { checks, notices: checks.length === 0 ? [] : [`Needs a look: ${checks.join("; ")}.`] };
 };
@@ -594,7 +613,8 @@ export const makeJarvisTasksDigestCommand = (deps: TasksCliDeps) =>
 					);
 				const read = await readFocus(flags, "text", slot, deps.now);
 				const { format, focus, extra } = read;
-				const faults = slot === "morning" ? morningFaults(read.file, deps) : { notices: [], checks: [] };
+				const faults =
+					slot === "morning" ? await morningFaults(read.file, read.config, deps) : { notices: [], checks: [] };
 				const notices = [...read.notices, ...faults.notices];
 				const checks = [...read.checks, ...faults.checks];
 				if (!flags.send) {
@@ -611,6 +631,8 @@ export const makeJarvisTasksDigestCommand = (deps: TasksCliDeps) =>
 					channels,
 					focus,
 					at: read.at,
+					// The sync above can take long. The mark of a send in progress uses the clock at that moment.
+					now: deps.now,
 					stateFile: resolve(Option.getOrUndefined(flags.remindersState) ?? defaultRemindersStatePath(read.file)),
 					senders,
 					force: flags.force,
@@ -1386,27 +1408,55 @@ const remindersStatusCommand = (deps: TasksCliDeps) =>
 	Command.make(
 		"status",
 		{
-			homeRoot: homeRootOption,
-			stateDir: stateDirOption,
-			tasksFile: tasksFileOption,
+			...shared,
 			remindersState: remindersStateOption,
+			server: Options.Boolean("server").pipe(
+				Options.withDefault(false),
+				Options.withDescription(
+					"Print the phone reminders of the task service in place of the reminders of this Mac. It needs the sync endpoint and token.",
+				),
+			),
 		},
-		({ homeRoot, stateDir, tasksFile, remindersState }) =>
+		({ homeRoot, stateDir, tasksFile, remindersState, server, endpoint, tokenFile, syncConfig }) =>
 			runAsync(async () => {
+				const now = deps.now();
+				if (server) {
+					const config = configFrom(endpoint, tokenFile, syncConfig);
+					if (config === undefined) throw new TaskRefused("sync_unconfigured");
+					const status = await fetchServerReminderStatus(
+						deps.get,
+						config.endpoint,
+						readSyncToken(config.tokenFile),
+					);
+					if (status === undefined)
+						throw new TaskRefused(
+							"server_reminders_unavailable",
+							"The task service did not answer GET /v1/reminders/status. It is not reachable, refused the token, or is older than this command.",
+						);
+					return {
+						source: "server",
+						enabled: status.enabled,
+						day: lagosCalendarDate(now),
+						entries: status.entries,
+					};
+				}
 				const file = resolve(
 					Option.getOrUndefined(remindersState) ??
 						defaultRemindersStatePath(resolveFile(homeRoot, stateDir, tasksFile)),
 				);
-				const day = lagosCalendarDate(deps.now());
-				// A scheduled run on a machine east of Lagos can have a key of the next Lagos day.
-				const entries = recentReminderEntries(readReminderState(file), taskDayAfter(day, 1), 4).map(
-					({ key: _key, ...entry }) => ({ ...entry, status: reminderEntryStatus(entry) }),
+				// The keys of a scheduled run have the day of this machine, so the clock of this machine reads them.
+				const offset = deps.utcOffsetMinutes(now);
+				const day = calendarDayAtOffset(now, offset);
+				const entries = reminderStatusView(
+					readReminderState(file),
+					{ day, minute: minuteOfDayAtOffset(now, offset), now },
+					3,
 				);
-				return { file, day, entries };
+				return { source: "mac", file, day, entries };
 			}),
 	).pipe(
 		Command.withDescription(
-			"Print the reminder state of the last 3 days. Each day, slot and channel has a status: sent, unconfirmed (it may have arrived and is not sent again), failed, empty, too_late, retrying or in_progress.",
+			"Print the reminder state of the last 3 days. Each day, slot and channel has a status: sent, unconfirmed (it may have arrived and is not sent again), failed, skipped (empty or too_late), retrying or in_progress. The status is worked out at the time of the read: attempts with no result after the slot ended are failed, and a send that never recorded a result is unconfirmed. With --server it prints the phone reminders of the task service.",
 		),
 	);
 
@@ -1549,7 +1599,7 @@ const healthCommand = (deps: TasksCliDeps) =>
 			}),
 	).pipe(
 		Command.withDescription(
-			"Print one report on the task service, the queue, the reminders and the scheduled jobs. It changes nothing and does not sync: it checks that the service answers and accepts the token. The exit code is 1 for each of these problems: service_check_failed (the service does not answer, refuses the token, or the sync config is not valid), rejected_changes, held_back_changes, reminder_job_failed (last exit not 0), reminder_plist_not_loaded, reminder_failed (a reminder of the last 3 days failed), reminder_missing (a loaded job has no entry 30 minutes after its time), reminders_state_unreadable. Warnings do not change the exit code: reminder_unconfirmed, timezone_not_lagos.",
+			"Print one report on the task service, the queue, the reminders and the scheduled jobs. It changes nothing and does not sync: it checks that the service answers and accepts the token. The exit code is 1 for each of these problems: service_check_failed (the service does not answer, refuses the token, or the sync config is not valid), rejected_changes, held_back_changes, reminder_job_failed (last exit not 0), reminder_plist_not_loaded, reminder_failed (a reminder of the last 3 days failed), reminder_missing (a loaded job has no entry 30 minutes after its time), server_reminder_failed (a phone reminder failed on the service), server_reminder_missing (the service has reminders on and a slot has no entry 30 minutes after its Lagos time), reminders_state_unreadable. Warnings do not change the exit code: reminder_unconfirmed, server_reminder_unconfirmed, timezone_not_lagos.",
 		),
 	);
 

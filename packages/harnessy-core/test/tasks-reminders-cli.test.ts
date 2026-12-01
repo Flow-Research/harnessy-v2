@@ -113,6 +113,7 @@ beforeEach(() => {
 });
 afterEach(() => {
 	vi.unstubAllEnvs();
+	vi.unstubAllGlobals();
 });
 
 describe("tasks digest --send", () => {
@@ -302,14 +303,13 @@ describe("tasks digest --send", () => {
 		const status = await m.json(["reminders", "status", "--tasks-file", m.file]);
 		expect(status.value.entries).toEqual([
 			{
+				key: "2026-12-01:morning:push",
 				day: "2026-12-01",
 				slot: "morning",
 				channel: "push",
 				status: "unconfirmed",
-				sentAt: "2026-12-01T07:05:00.000Z",
-				sent: "unconfirmed",
-				snapshotId: expect.stringMatching(/^[a-f0-9]{64}$/u),
-				lastError: "ntfy_timed_out",
+				code: "ntfy_timed_out",
+				at: "2026-12-01T07:05:00.000Z",
 			},
 		]);
 	});
@@ -442,7 +442,15 @@ describe("tasks reminders status", () => {
 			"2026-12-01 morning desktop",
 			"2026-12-01 morning push",
 		]);
-		expect(entries[0]).toMatchObject({ sentAt: "2026-11-29T07:00:00.000Z", status: "sent" });
+		expect(entries[0]).toEqual({
+			key: "2026-11-29:morning:desktop",
+			day: "2026-11-29",
+			slot: "morning",
+			channel: "desktop",
+			status: "sent",
+			at: "2026-11-29T07:00:00.000Z",
+		});
+		expect(value).toMatchObject({ source: "mac" });
 		expect(JSON.stringify(value)).not.toContain("invoice");
 	});
 
@@ -605,16 +613,19 @@ describe("tasks health", () => {
 				build: "abc1234",
 				capabilities: ["edit", "promote", "reminders"],
 				reminders: { enabled: true },
+				// This service does not offer the status route.
+				reminderStatus: null,
 			},
 			reminders: {
 				stateFile: m.stateFile,
 				entries: [
 					{
+						key: "2026-12-01:morning:desktop",
 						day: "2026-12-01",
 						slot: "morning",
 						channel: "desktop",
-						sentAt: "2026-12-01T07:05:00.000Z",
-						snapshotId: expect.stringMatching(/^[a-f0-9]{64}$/u),
+						status: "sent",
+						at: "2026-12-01T07:05:00.000Z",
 					},
 				],
 				plists: [plist],
@@ -927,6 +938,264 @@ describe("tasks health", () => {
 			problems: ["reminder_missing"],
 			reminders: { missing: ["evening"] },
 		});
+	});
+});
+
+describe("the reminders of the server, seen from the Mac", () => {
+	const TOKEN = "test-token-not-a-secret-for-unit-tests";
+	type Entry = Record<string, unknown>;
+	/** A service that offers the status route and answers with `entries`. */
+	const server = (m: ReturnType<typeof machine>, entries: ReadonlyArray<Entry>, enabled = true) => {
+		const tokenFile = join(m.home, "token");
+		writeFileSync(tokenFile, `${TOKEN}\n`, { mode: 0o600 });
+		const asked: string[] = [];
+		m.state.get = async (url, token) => {
+			asked.push(`${url.replace("https://tasks.example.test", "")}${token === undefined ? "" : " +token"}`);
+			if (url.endsWith("/v1/health"))
+				return {
+					status: 200,
+					body: {
+						ok: true,
+						api: 2,
+						build: "abc1234",
+						capabilities: ["edit", "promote", "reminders", "reminders-status"],
+						reminders: { enabled },
+					},
+				};
+			if (token !== TOKEN) return { status: 401, body: { ok: false } };
+			if (url.endsWith("/v1/reminders/status"))
+				return {
+					status: 200,
+					body: {
+						ok: true,
+						enabled,
+						day: "2026-12-01",
+						slots: { morning: "08:00", midday: "13:00", evening: "18:30" },
+						entries,
+					},
+				};
+			return { status: 200, body: { ok: true, revision: 7, items: [] } };
+		};
+		return { asked, sync: ["--endpoint", "https://tasks.example.test", "--token-file", tokenFile] };
+	};
+	const entry = (day: string, slot: string, status: string, more: Entry = {}): Entry => ({
+		key: `${day}:${slot}:push`,
+		day,
+		slot,
+		channel: "push",
+		status,
+		...more,
+	});
+	const sentToday = entry("2026-12-01", "morning", "sent", { at: "2026-12-01T07:00:00.000Z" });
+
+	it("health shows the server entries beside the Mac entries, and is healthy when every push was sent", async () => {
+		const m = machine();
+		const s = server(m, [sentToday]);
+		const { failed, value } = await m.json(["health", "--home-root", m.home, ...s.sync]);
+		expect(failed).toBe(false);
+		expect(value).toMatchObject({
+			healthy: true,
+			problems: [],
+			warnings: [],
+			service: { reminders: { enabled: true }, reminderStatus: { entries: [sentToday], missing: [] } },
+		});
+		expect(s.asked).toEqual(["/v1/health", "/v1/tasks +token", "/v1/reminders/status +token"]);
+		const text = (await m.run(["health", "--home-root", m.home, ...s.sync, "--format", "text"])).text.split("\n");
+		expect(text).toContain("Server reminder 2026-12-01 morning push: sent 2026-12-01T07:00:00.000Z");
+	});
+
+	it("health is unhealthy for a failed push, warns for an unconfirmed one, and keeps only checked values", async () => {
+		const m = machine();
+		const s = server(m, [
+			entry("2026-11-30", "evening", "failed", {
+				code: "ntfy_http_401",
+				attempts: 10,
+				at: "2026-11-30T17:39:00.000Z",
+			}),
+			entry("2026-12-01", "morning", "unconfirmed", {
+				code: "ntfy_certificate_refused",
+				at: "2026-12-01T07:00:00.000Z",
+				// A server cannot pass other text through this report.
+				title: "Pay the cloud invoice",
+				topic: "tasks-9f2c",
+			}),
+			{ key: "not a key", status: "sent" },
+			entry("2026-12-01", "midday", "exploded"),
+			entry("2026-11-29", "morning", "failed", { code: "Free Text With Spaces" }),
+		]);
+		const { failed, value } = await m.json(["health", "--home-root", m.home, ...s.sync]);
+		expect(failed).toBe(true);
+		expect(value).toMatchObject({
+			healthy: false,
+			problems: ["server_reminder_failed"],
+			warnings: ["server_reminder_unconfirmed"],
+		});
+		const entries = (value.service as { reminderStatus: { entries: Entry[] } }).reminderStatus.entries;
+		expect(entries).toEqual([
+			entry("2026-11-30", "evening", "failed", {
+				code: "ntfy_http_401",
+				attempts: 10,
+				at: "2026-11-30T17:39:00.000Z",
+			}),
+			entry("2026-12-01", "morning", "unconfirmed", {
+				code: "ntfy_certificate_refused",
+				at: "2026-12-01T07:00:00.000Z",
+			}),
+			entry("2026-11-29", "morning", "failed"),
+		]);
+		expect(JSON.stringify(value)).not.toMatch(/invoice|tasks-9f2c|Free Text/u);
+		const text = (await m.run(["health", "--home-root", m.home, ...s.sync, "--format", "text"])).text.split("\n");
+		expect(text).toContain("Server reminder 2026-11-30 evening push: failed (ntfy_http_401, 10 attempts)");
+		expect(text).toContain(
+			"Server reminder 2026-12-01 morning push: unconfirmed 2026-12-01T07:00:00.000Z (ntfy_certificate_refused), not sent again",
+		);
+		expect(text).toContain("Warning: server_reminder_unconfirmed");
+	});
+
+	it("health reports a push that is missing 30 minutes after its Lagos time, only when the server has reminders on", async () => {
+		const m = machine();
+		const s = server(m, []);
+		m.state.at = lagos("08:30");
+		expect((await m.json(["health", "--home-root", m.home, ...s.sync])).value).toMatchObject({ healthy: true });
+		m.state.at = lagos("08:31");
+		const late = await m.json(["health", "--home-root", m.home, ...s.sync]);
+		expect(late.failed).toBe(true);
+		expect(late.value).toMatchObject({
+			problems: ["server_reminder_missing"],
+			service: { reminderStatus: { missing: ["morning"] } },
+		});
+		expect((await m.run(["health", "--home-root", m.home, ...s.sync, "--format", "text"])).text).toContain(
+			"Server reminder missing today: morning",
+		);
+		// The Lagos clock counts, whatever the zone of the Mac.
+		m.state.offset = -300;
+		expect((await m.json(["health", "--home-root", m.home, ...s.sync])).value).toMatchObject({
+			problems: ["server_reminder_missing"],
+		});
+		m.state.offset = 60;
+		// An entry of any status is not missing. A skipped empty midday counts.
+		m.state.at = lagos("14:00");
+		server(m, [sentToday, entry("2026-12-01", "midday", "skipped", { reason: "empty" })]);
+		expect((await m.json(["health", "--home-root", m.home, ...s.sync])).value).toMatchObject({ healthy: true });
+		// Reminders are off on the server: nothing is expected.
+		server(m, [], false);
+		expect((await m.json(["health", "--home-root", m.home, ...s.sync])).value).toMatchObject({
+			healthy: true,
+			service: { reminders: { enabled: false }, reminderStatus: { entries: [], missing: [] } },
+		});
+	});
+
+	it("reminders status --server prints the server entries, and fails when the service does not give them", async () => {
+		const m = machine();
+		const s = server(m, [
+			sentToday,
+			entry("2026-12-01", "midday", "retrying", { code: "ntfy_http_401", attempts: 3 }),
+		]);
+		const { failed, value } = await m.json(["reminders", "status", "--server", ...s.sync]);
+		expect(failed).toBe(false);
+		expect(value).toEqual({
+			ok: true,
+			source: "server",
+			enabled: true,
+			day: "2026-12-01",
+			entries: [sentToday, entry("2026-12-01", "midday", "retrying", { code: "ntfy_http_401", attempts: 3 })],
+		});
+		expect(s.asked).toEqual(["/v1/reminders/status +token"]);
+		// An older service has no such route.
+		m.state.get = async () => ({ status: 404, body: { ok: false, error: "not_found" } });
+		const old = await m.json(["reminders", "status", "--server", ...s.sync]);
+		expect(old.failed).toBe(true);
+		expect(old.value).toMatchObject({ ok: false, error: "server_reminders_unavailable" });
+		// Without sync settings there is no server to ask.
+		const none = await m.json(["reminders", "status", "--server"]);
+		expect(none.value).toMatchObject({ ok: false, error: "sync_unconfigured" });
+	});
+
+	it("the morning digest names a push that failed on the server today or yesterday", async () => {
+		const m = machine();
+		await m.seed();
+		const s = server(m, [
+			entry("2026-11-29", "morning", "failed", { code: "ntfy_http_403" }),
+			entry("2026-11-30", "evening", "failed", { code: "ntfy_http_401", attempts: 10 }),
+			entry("2026-12-01", "morning", "unconfirmed", { code: "ntfy_timed_out" }),
+		]);
+		// The digest syncs first, through the global fetch. Here that sync fails at once, with no network.
+		vi.stubGlobal("fetch", async () => {
+			throw new TypeError("fetch failed");
+		});
+		const args = ["digest", "--tasks-file", m.file, "--owner-names", "Julian Duru", "--slot", "morning", ...s.sync];
+		const text = (await m.run(args)).text.split("\n");
+		expect(text.filter((line) => line.startsWith("Needs a look"))).toEqual([
+			"Needs a look: 1 phone reminder failed on the server (ntfy_http_401).",
+		]);
+		const asJson = await m.json([...args, "--format", "json"]);
+		expect((asJson.value.push as { body: string }).body.split("\n").at(-1)).toMatch(
+			/1 phone reminder failed on the server \(ntfy_http_401\)$/u,
+		);
+		// A service that cannot be asked adds nothing here. The failed sync has its own line.
+		m.state.get = async () => {
+			throw new Error("down");
+		};
+		expect((await m.run(args)).text).not.toContain("phone reminder");
+		// The other slots do not ask.
+		const midday = (await m.run([...args.slice(0, 5), "--slot", "midday", ...s.sync])).text;
+		expect(midday).not.toContain("Needs a look");
+		vi.unstubAllGlobals();
+	});
+});
+
+describe("reminder states that are worked out at the time of the read", () => {
+	it("shows a desktop key with a refused attempt as failed when its slot is over, and health is then unhealthy", async () => {
+		const m = machine();
+		await m.seed();
+		// The morning job runs once. The desktop notifier refuses, and no later run records the failure.
+		m.state.fail.desktop = { code: "no_display", delivery: "none" };
+		await m.run(m.digest("--slot", "morning", "--send", "--scheduled"));
+		const before = readFileSync(m.stateFile, "utf8");
+		const statusAt = async (time: string, day = "2026-12-01") => {
+			m.state.at = lagos(time, day);
+			const { value } = await m.json(["reminders", "status", "--tasks-file", m.file]);
+			return (value.entries as Array<{ status: string; code?: string; attempts?: number }>)[0];
+		};
+		expect(await statusAt("12:59")).toMatchObject({ status: "retrying", code: "no_display", attempts: 1 });
+		expect((await m.json(["health", "--home-root", m.home])).value).toMatchObject({ healthy: true });
+		expect(await statusAt("13:00")).toMatchObject({ status: "failed", code: "no_display", attempts: 1 });
+		const health = await m.json(["health", "--home-root", m.home]);
+		expect(health.failed).toBe(true);
+		expect(health.value).toMatchObject({ problems: ["reminder_failed"] });
+		expect((await m.run(["health", "--home-root", m.home, "--format", "text"])).text).toContain(
+			"Reminder 2026-12-01 morning desktop: failed (no_display, 1 attempt)",
+		);
+		expect(await statusAt("09:00", "2026-12-02")).toMatchObject({ status: "failed" });
+		// The read never writes.
+		expect(readFileSync(m.stateFile, "utf8")).toBe(before);
+	});
+
+	it("shows a send that never recorded a result as unconfirmed after 2 minutes, with a warning", async () => {
+		const m = machine();
+		mkdirSync(join(m.home, ".harnessy", "portal"), { recursive: true });
+		const content = JSON.stringify({
+			version: 1,
+			entries: { "2026-12-01:morning:desktop": { snapshotId: "abc", inFlight: "2026-12-01T07:05:00.000Z" } },
+		});
+		writeFileSync(m.stateFile, content);
+		m.state.at = lagos("08:06");
+		expect(
+			((await m.json(["reminders", "status", "--tasks-file", m.file])).value.entries as unknown[])[0],
+		).toMatchObject({
+			status: "in_progress",
+		});
+		m.state.at = lagos("08:08");
+		expect(
+			((await m.json(["reminders", "status", "--tasks-file", m.file])).value.entries as unknown[])[0],
+		).toMatchObject({
+			status: "unconfirmed",
+			code: "interrupted",
+		});
+		const health = await m.json(["health", "--home-root", m.home]);
+		expect(health.failed).toBe(false);
+		expect(health.value).toMatchObject({ healthy: true, warnings: ["reminder_unconfirmed"] });
+		expect(readFileSync(m.stateFile, "utf8")).toBe(content);
 	});
 });
 

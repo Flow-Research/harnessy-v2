@@ -15,13 +15,15 @@ import { canonicalLifeBriefPath } from "../life-orchestrator/history.ts";
 import { LIFE_LAUNCH_AGENT_LABELS } from "../life-orchestrator/schedule.ts";
 import {
 	calendarDayAtOffset,
+	lagosMinuteOfDay,
+	minuteOfDayAtOffset,
+	REMINDER_SLOTS,
 	type ReminderChannel,
+	type ReminderEntryView,
 	type ReminderSlot,
-	type ReminderStateEntry,
 	readReminderState,
-	recentReminderEntries,
-	reminderEntryStatus,
 	reminderKey,
+	reminderStatusView,
 } from "./reminders.ts";
 import {
 	TASKS_DIGEST_LAUNCH_AGENT_LABELS,
@@ -29,7 +31,7 @@ import {
 	TASKS_DIGEST_SLOTS,
 	tasksDigestLabel,
 } from "./schedule.ts";
-import { lagosCalendarDate, TasksState, taskDayAfter } from "./store.ts";
+import { lagosCalendarDate, TasksState } from "./store.ts";
 import {
 	capabilityOf,
 	defaultQueuePath,
@@ -150,8 +152,12 @@ export type TasksHealthProblem =
 	| "reminder_job_failed"
 	/** The plist of a reminder job exists and launchd has not loaded it. */
 	| "reminder_plist_not_loaded"
-	/** A reminder of the last 3 days is recorded as failed. */
+	/** A reminder of the last 3 days failed: every attempt was refused, or its slot ended after a refused attempt. */
 	| "reminder_failed"
+	/** A push of the last 3 days failed on the server. */
+	| "server_reminder_failed"
+	/** The server has reminders on, the Lagos time of a slot passed more than 30 minutes ago, and it has no entry. */
+	| "server_reminder_missing"
 	/** A reminder job is loaded, its time today passed more than 30 minutes ago, and it has no entry. */
 	| "reminder_missing"
 	| "reminders_state_unreadable";
@@ -160,6 +166,8 @@ export type TasksHealthProblem =
 export type TasksHealthWarning =
 	/** A reminder of the last 3 days may have been delivered, and the service did not confirm it. */
 	| "reminder_unconfirmed"
+	/** A push of the last 3 days may have been delivered, and ntfy did not confirm it. */
+	| "server_reminder_unconfirmed"
 	/** The machine is not on Africa/Lagos time, so launchd starts the jobs at other Lagos times. */
 	| "timezone_not_lagos";
 
@@ -193,13 +201,23 @@ export interface TasksHealth {
 		readonly build: string | null;
 		readonly capabilities: ReadonlyArray<string> | null;
 		readonly reminders: { readonly enabled: boolean } | null;
+		/**
+		 * From `GET /v1/reminders/status`: the push keys of the last 3 days on the
+		 * server, and the slots of today that have no entry 30 minutes after their
+		 * Lagos time. Null when the service does not offer the route or did not answer it.
+		 */
+		readonly reminderStatus: {
+			readonly entries: ReadonlyArray<ReminderEntryView>;
+			readonly missing: ReadonlyArray<ReminderSlot>;
+		} | null;
 	} | null;
 	readonly reminders: {
 		readonly stateFile: string;
-		/** Null when the state file cannot be read. */
-		readonly entries: ReadonlyArray<
-			{ readonly day: string; readonly slot: ReminderSlot; readonly channel: ReminderChannel } & ReminderStateEntry
-		> | null;
+		/**
+		 * Null when the state file cannot be read. The status of each key is worked out at
+		 * the time of the read: see `reminderEntryView`.
+		 */
+		readonly entries: ReadonlyArray<ReminderEntryView> | null;
 		readonly plists: ReadonlyArray<string>;
 		/** The slots of today whose job is loaded and that have no entry 30 minutes after their time. */
 		readonly missing: ReadonlyArray<ReminderSlot>;
@@ -215,6 +233,92 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const modified = (path: string): { readonly path: string; readonly modifiedAt: string } | null => {
 	const stat = Result.getOrUndefined(Result.try(() => statSync(path)));
 	return stat?.isFile() ? { path, modifiedAt: stat.mtime.toISOString() } : null;
+};
+
+const VIEW_KEY = /^(\d{4}-\d{2}-\d{2}):(morning|midday|evening):(desktop|push)$/u;
+const VIEW_STATUS = ["sent", "unconfirmed", "failed", "skipped", "retrying", "in_progress"] as const;
+
+/** The answer of `GET /v1/reminders/status`, with only the fields and the values that are known. */
+export interface ServerReminderStatus {
+	readonly enabled: boolean;
+	/** The Lagos time of each slot on the server, as minutes after 00:00. Null when the answer has none. */
+	readonly slotMinutes: Readonly<Record<ReminderSlot, number>> | null;
+	readonly entries: ReadonlyArray<ReminderEntryView>;
+}
+
+/**
+ * Read the body of the reminder status route. Each entry is built again from
+ * checked values: a key of the fixed form, a status of the fixed list, a code
+ * of lower-case letters, digits and `_`, a number and a time. No other text
+ * of the answer is kept, so nothing that the server sends can reach a
+ * notification or a log through this report.
+ */
+export const parseServerReminderStatus = (body: unknown): ServerReminderStatus | undefined => {
+	if (!isRecord(body) || body.ok !== true || !Array.isArray(body.entries)) return undefined;
+	const entries = body.entries.slice(0, 64).flatMap((value): ReminderEntryView[] => {
+		if (!isRecord(value) || typeof value.key !== "string") return [];
+		const parts = VIEW_KEY.exec(value.key);
+		const status = VIEW_STATUS.find((entry) => entry === value.status);
+		if (parts === null || status === undefined) return [];
+		const code = typeof value.code === "string" && /^[a-z0-9_]{1,64}$/u.test(value.code) ? value.code : undefined;
+		const at = typeof value.at === "string" && Number.isFinite(Date.parse(value.at)) ? value.at : undefined;
+		const attempts =
+			typeof value.attempts === "number" && Number.isInteger(value.attempts) && value.attempts >= 0
+				? value.attempts
+				: undefined;
+		return [
+			{
+				key: value.key,
+				day: parts[1]!,
+				slot: parts[2] as ReminderSlot,
+				channel: parts[3] as ReminderChannel,
+				status,
+				...(value.reason === "empty" || value.reason === "too_late" ? { reason: value.reason } : {}),
+				...(code === undefined ? {} : { code }),
+				...(attempts === undefined ? {} : { attempts }),
+				...(value.late === true ? { late: true as const } : {}),
+				...(at === undefined ? {} : { at }),
+			},
+		];
+	});
+	const slots = isRecord(body.slots) ? body.slots : {};
+	const minutes = REMINDER_SLOTS.map((slot) => {
+		const parts = typeof slots[slot] === "string" ? /^([01]\d|2[0-3]):([0-5]\d)$/u.exec(slots[slot]) : null;
+		return parts === null ? undefined : Number(parts[1]) * 60 + Number(parts[2]);
+	});
+	const [morning, midday, evening] = minutes;
+	return {
+		enabled: body.enabled === true,
+		slotMinutes:
+			morning === undefined || midday === undefined || evening === undefined ? null : { morning, midday, evening },
+		entries,
+	};
+};
+
+/** Ask the service for its reminder status. Undefined when it does not answer with one. */
+export const fetchServerReminderStatus = (
+	get: HealthGet,
+	endpoint: string,
+	token: string,
+): Promise<ServerReminderStatus | undefined> =>
+	Promise.resolve()
+		.then(() => get(`${endpoint}/v1/reminders/status`, token))
+		.then(
+			(response) => (response.status === 200 ? parseServerReminderStatus(response.body) : undefined),
+			() => undefined,
+		);
+
+/** The slots of the Lagos day of `now` that the server should have an entry for, and has none. */
+export const serverRemindersMissing = (status: ServerReminderStatus, now: Date): ReadonlyArray<ReminderSlot> => {
+	if (!status.enabled || status.slotMinutes === null) return [];
+	const { slotMinutes } = status;
+	const day = lagosCalendarDate(now);
+	const minute = lagosMinuteOfDay(now);
+	return REMINDER_SLOTS.filter(
+		(slot) =>
+			minute - slotMinutes[slot] > HEALTH_REMINDER_GRACE_MINUTES &&
+			!status.entries.some((entry) => entry.key === reminderKey(day, slot, "push")),
+	);
 };
 
 const count = (read: () => { readonly items: ReadonlyArray<unknown> }): number | null =>
@@ -240,6 +344,7 @@ export const inspectTasksHealth = async (options: TasksHealthOptions): Promise<T
 		if (body === undefined) reason = health === undefined ? "unreachable" : `health_http_${health.status}`;
 		const token = Result.getOrUndefined(Result.try(() => readSyncToken(config.tokenFile)));
 		let revision: number | null = null;
+		let reminderStatus: NonNullable<TasksHealth["service"]>["reminderStatus"] = null;
 		if (body !== undefined && token === undefined) reason = "missing_token";
 		if (body !== undefined && token !== undefined) {
 			const store = await options.get(`${config.endpoint}/v1/tasks`, token).then(
@@ -250,6 +355,11 @@ export const inspectTasksHealth = async (options: TasksHealthOptions): Promise<T
 			else if (store.status !== 200 || !isRecord(store.body) || typeof store.body.revision !== "number")
 				reason = `http_${store.status}`;
 			else revision = store.body.revision;
+			if (Array.isArray(body.capabilities) && body.capabilities.includes("reminders-status")) {
+				const status = await fetchServerReminderStatus(options.get, config.endpoint, token);
+				if (status !== undefined)
+					reminderStatus = { entries: status.entries, missing: serverRemindersMissing(status, now) };
+			}
 		}
 		service = {
 			reachable: body !== undefined,
@@ -260,6 +370,7 @@ export const inspectTasksHealth = async (options: TasksHealthOptions): Promise<T
 				? body.capabilities.filter((entry): entry is string => typeof entry === "string").slice(0, 32)
 				: null,
 			reminders: isRecord(body?.reminders) ? { enabled: body.reminders.enabled === true } : null,
+			reminderStatus,
 		};
 	}
 	const offered = service?.capabilities ?? null;
@@ -286,7 +397,6 @@ export const inspectTasksHealth = async (options: TasksHealthOptions): Promise<T
 
 	const state = Result.try(() => readReminderState(options.remindersStateFile));
 	const jobs = readJobStatuses(options.launchctlList);
-	const today = lagosCalendarDate(now);
 	let dailyBrief: TasksHealth["dailyBrief"] = null;
 	for (let back = 0; back < HEALTH_BRIEF_DAYS && dailyBrief === null; back += 1)
 		dailyBrief = modified(
@@ -297,15 +407,13 @@ export const inspectTasksHealth = async (options: TasksHealthOptions): Promise<T
 		join(options.launchAgentsDirectory, `${label}.plist`),
 	).filter((path) => existsSync(path));
 	const reminderJobs = jobs.filter((job) => TASKS_DIGEST_LAUNCH_AGENT_LABELS.includes(job.label));
-	const entries = Result.isFailure(state)
-		? null
-		: // A scheduled run on a machine east of Lagos can have a key of the next Lagos day.
-			recentReminderEntries(state.success, taskDayAfter(today, 1), HEALTH_REMINDER_DAYS + 1).map(
-				({ key: _key, ...entry }) => entry,
-			);
 	// launchd starts each job at its time in the zone of the machine, and a scheduled run keys by the day of the machine.
 	const localDay = calendarDayAtOffset(now, options.localOffsetMinutes);
-	const localMinute = Math.floor((((now.getTime() / 60_000 + options.localOffsetMinutes) % 1440) + 1440) % 1440);
+	const localMinute = minuteOfDayAtOffset(now, options.localOffsetMinutes);
+	// The status of each key is worked out now. The state file is not changed.
+	const entries = Result.isFailure(state)
+		? null
+		: reminderStatusView(state.success, { day: localDay, minute: localMinute, now }, HEALTH_REMINDER_DAYS);
 	const missing = Result.isFailure(state)
 		? []
 		: TASKS_DIGEST_SLOTS.filter((slot) => {
@@ -318,6 +426,7 @@ export const inspectTasksHealth = async (options: TasksHealthOptions): Promise<T
 				);
 			});
 	const serviceFailing = reason !== null;
+	const serverReminders = service?.reminderStatus ?? null;
 	const lagosTime = options.localOffsetMinutes === LAGOS_OFFSET_MINUTES;
 	const problems: TasksHealthProblem[] = [
 		...(serviceFailing ? ["service_check_failed" as const] : []),
@@ -330,12 +439,19 @@ export const inspectTasksHealth = async (options: TasksHealthOptions): Promise<T
 		)
 			? ["reminder_plist_not_loaded" as const]
 			: []),
-		...(entries?.some((entry) => entry.skipped === "failed") === true ? ["reminder_failed" as const] : []),
+		...(entries?.some((entry) => entry.status === "failed") === true ? ["reminder_failed" as const] : []),
 		...(missing.length > 0 ? ["reminder_missing" as const] : []),
+		...(serverReminders?.entries.some((entry) => entry.status === "failed") === true
+			? ["server_reminder_failed" as const]
+			: []),
+		...((serverReminders?.missing.length ?? 0) > 0 ? ["server_reminder_missing" as const] : []),
 		...(Result.isFailure(state) ? ["reminders_state_unreadable" as const] : []),
 	];
 	const warnings: TasksHealthWarning[] = [
-		...(entries?.some((entry) => entry.sent === "unconfirmed") === true ? ["reminder_unconfirmed" as const] : []),
+		...(entries?.some((entry) => entry.status === "unconfirmed") === true ? ["reminder_unconfirmed" as const] : []),
+		...(serverReminders?.entries.some((entry) => entry.status === "unconfirmed") === true
+			? ["server_reminder_unconfirmed" as const]
+			: []),
 		...(lagosTime ? [] : ["timezone_not_lagos" as const]),
 	];
 	return {
@@ -362,17 +478,16 @@ export const inspectTasksHealth = async (options: TasksHealthOptions): Promise<T
 	};
 };
 
-/** A few words for one state entry, with no task text. */
-export const reminderEntryText = (entry: ReminderStateEntry): string => {
-	const status = reminderEntryStatus(entry);
-	const late = entry.late === true ? " (late)" : "";
-	if (status === "sent") return `sent ${entry.sentAt}${late}`;
-	if (status === "unconfirmed") return `unconfirmed ${entry.sentAt} (${entry.lastError ?? "unknown"}), not sent again`;
-	if (status === "failed")
-		return `failed (${entry.lastError ?? "unknown"}${entry.attempts === undefined ? "" : `, ${entry.attempts} attempts`})`;
-	if (status === "in_progress") return `in progress since ${entry.inFlight}`;
-	if (status === "retrying") return `retrying (${entry.lastError ?? "unknown"}, ${entry.attempts ?? 0} attempts)`;
-	return `skipped (${status})`;
+/** A few words for one reminder key, with no task text. */
+export const reminderEntryText = (entry: ReminderEntryView): string => {
+	const code = entry.code ?? "unknown";
+	const attempts = entry.attempts === undefined ? "" : `, ${entry.attempts} attempt${entry.attempts === 1 ? "" : "s"}`;
+	if (entry.status === "sent") return `sent ${entry.at ?? ""}${entry.late === true ? " (late)" : ""}`.trimEnd();
+	if (entry.status === "unconfirmed") return `unconfirmed ${entry.at ?? ""} (${code}), not sent again`;
+	if (entry.status === "failed") return `failed (${code}${attempts})`;
+	if (entry.status === "in_progress") return `in progress since ${entry.at ?? "an unknown time"}`;
+	if (entry.status === "retrying") return `retrying (${code}${attempts})`;
+	return `skipped (${entry.reason ?? "unknown"})`;
 };
 
 /** One line for each fact. */
@@ -406,6 +521,12 @@ export const renderTasksHealthText = (health: TasksHealth): string => {
 			`Service capabilities: ${service.capabilities?.join(", ") ?? "unknown"}`,
 			`Service reminders: ${service.reminders === null ? "unknown" : service.reminders.enabled ? "on" : "off"}`,
 		);
+	if (service?.reminderStatus !== null && service?.reminderStatus !== undefined) {
+		if (service.reminderStatus.entries.length === 0) lines.push("Server reminder state: no entry in the last 3 days");
+		for (const entry of service.reminderStatus.entries)
+			lines.push(`Server reminder ${entry.day} ${entry.slot} ${entry.channel}: ${reminderEntryText(entry)}`);
+		for (const slot of service.reminderStatus.missing) lines.push(`Server reminder missing today: ${slot}`);
+	} else if (service?.reachable === true) lines.push("Server reminder state: not offered by this service");
 	if (health.reminders.entries === null) lines.push(`Reminder state: cannot be read (${health.reminders.stateFile})`);
 	else if (health.reminders.entries.length === 0) lines.push("Reminder state: no entry in the last 3 days");
 	else
