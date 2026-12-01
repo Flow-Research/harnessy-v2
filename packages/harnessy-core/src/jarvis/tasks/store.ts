@@ -223,8 +223,49 @@ export const snoozeDay = (value: string, today: string): string => {
 	return word;
 };
 
-/** A dropped item stops ingest from creating the same item again for this long. */
-export const TASK_TOMBSTONE_MS = 30 * 24 * 60 * 60 * 1000;
+/**
+ * A dropped item stops ingest from creating the same item again for this long
+ * after the drop. The drop time is the `updatedAt` of the dropped item: a later
+ * title, link or priority change keeps `updatedAt` on a dropped item, so it
+ * does not extend the time.
+ */
+export const TASK_TOMBSTONE_MS = 14 * 24 * 60 * 60 * 1000;
+
+/**
+ * Refusal codes that mean "this exact mutation can never succeed". The sync
+ * client moves a queued mutation to the rejected file only for these codes.
+ * Every other failure (a busy or full store, a server fault, a code that this
+ * list does not know) keeps the mutation in the queue for the next sync.
+ */
+export const TASK_PERMANENT_REFUSAL_CODES: ReadonlySet<string> = new Set([
+	"duplicate_id",
+	"invalid_body",
+	"invalid_chased",
+	"invalid_due",
+	"invalid_due_authority",
+	"invalid_edit",
+	"invalid_fingerprint",
+	"invalid_id",
+	"invalid_importance",
+	"invalid_index",
+	"invalid_kind",
+	"invalid_line",
+	"invalid_link",
+	"invalid_outcome",
+	"invalid_owner",
+	"invalid_pin",
+	"invalid_priority",
+	"invalid_project",
+	"invalid_resolution",
+	"invalid_snooze",
+	"invalid_source",
+	"invalid_status",
+	"invalid_title",
+	"invalid_waiting_on",
+	"owner_required",
+	"task_closed",
+	"task_missing",
+]);
 
 /** Default store path: `<home>/.harnessy/portal/tasks.json`. */
 export const defaultTasksFile = (homeRoot: string): string => join(homeRoot, ".harnessy", "portal", "tasks.json");
@@ -452,7 +493,7 @@ const EDIT_KEYS: ReadonlySet<string> = new Set([
 	"chased",
 ]);
 /** A closed item accepts these edits only. Reopening stays with outcome. */
-const CLOSED_EDIT_KEYS: ReadonlySet<string> = new Set(["title", "link"]);
+const CLOSED_EDIT_KEYS: ReadonlySet<string> = new Set(["title", "link", "editedAt"]);
 
 /**
  * Validate an edit from the CLI, the sync queue or an HTTP body, with the same
@@ -535,14 +576,16 @@ export const parseTaskEdit = (value: unknown): TaskEdit => {
 };
 
 const applyEdit = (item: StoredTask, edit: TaskEdit, now: string): StoredTask => {
-	if (!isOpen(item) && Object.keys(edit).some((key) => !CLOSED_EDIT_KEYS.has(key)))
-		throw new TaskRefused("task_closed");
 	const next: { -readonly [K in keyof StoredTask]: StoredTask[K] } = { ...item };
 	if (edit.title !== undefined && edit.title !== item.title) {
 		next.title = edit.title;
 		next.editedAt = now;
 	}
-	if (edit.owner !== undefined) next.owner = edit.owner;
+	if (edit.owner !== undefined) {
+		// A delegated item waits on its owner, so the owner cannot be removed.
+		if (edit.owner === null && item.outcome === "delegated") throw new TaskRefused("owner_required");
+		next.owner = edit.owner;
+	}
 	if (edit.project !== undefined) next.project = edit.project;
 	if (edit.link !== undefined) next.link = edit.link;
 	if (edit.waitingOn !== undefined) next.waitingOn = edit.waitingOn;
@@ -563,16 +606,26 @@ const applyEdit = (item: StoredTask, edit: TaskEdit, now: string): StoredTask =>
 	}
 	if (edit.pinExpiresAt !== undefined) {
 		if (edit.pinExpiresAt !== null && next.manualPriority === null) throw new TaskRefused("invalid_pin");
+		// A pin that has already ended is refused. The same stored value is a no-op.
+		if (edit.pinExpiresAt !== null && edit.pinExpiresAt !== item.pinExpiresAt && edit.pinExpiresAt <= now)
+			throw new TaskRefused("invalid_pin");
 		next.pinExpiresAt = edit.pinExpiresAt;
 	}
-	// One chase is counted for each day, so a replayed edit does not count twice.
-	if (edit.chased !== undefined && edit.chased !== item.chasedAt) {
-		next.chasedAt = edit.chased;
-		next.chaseCount = item.chaseCount + 1;
+	if (edit.chased !== undefined) {
+		if (edit.chased > lagosCalendarDate(new Date(now))) throw new TaskRefused("invalid_chased");
+		// Only a later day counts. A replay of an earlier or equal day changes nothing.
+		if (item.chasedAt === null || edit.chased > item.chasedAt) {
+			next.chasedAt = edit.chased;
+			next.chaseCount = item.chaseCount + 1;
+		}
 	}
-	const changed = (Object.keys(next) as Array<keyof StoredTask>).some((key) => next[key] !== item[key]);
-	if (!changed) return item;
-	next.updatedAt = now;
+	const changed = (Object.keys(next) as Array<keyof StoredTask>).filter((key) => next[key] !== item[key]);
+	if (changed.length === 0) return item;
+	// A closed item takes a new title or link only. An edit that would change nothing else is not refused,
+	// so the replay of an edit that was applied before the item was closed stays a no-op.
+	if (!isOpen(item) && changed.some((key) => !CLOSED_EDIT_KEYS.has(key))) throw new TaskRefused("task_closed");
+	// `updatedAt` of a dropped item is the time of the drop (see TASK_TOMBSTONE_MS).
+	if (item.status !== "dropped") next.updatedAt = now;
 	return next;
 };
 
@@ -846,7 +899,16 @@ export class TasksState {
 	setPriority(id: string, priority: number, expectedRevision?: number): StoredTask {
 		if (!Number.isInteger(priority) || priority < 0 || priority > TASK_PRIORITY_MAX)
 			throw new TaskRefused("invalid_priority");
-		return this.#update(id, (item, updatedAt) => ({ ...item, priority, updatedAt }), expectedRevision);
+		return this.#update(
+			id,
+			// `updatedAt` of a dropped item is the time of the drop (see TASK_TOMBSTONE_MS).
+			(item, updatedAt) => ({
+				...item,
+				priority,
+				updatedAt: item.status === "dropped" ? item.updatedAt : updatedAt,
+			}),
+			expectedRevision,
+		);
 	}
 
 	/** Put every item in `ids` order. `ids` must name each current item exactly once. */
@@ -989,6 +1051,7 @@ export class TasksState {
 			const store = this.read();
 			this.#guardRevision(store, expectedRevision);
 			let items = [...store.items];
+			let changed = false;
 			const used = new Set<string>();
 			const openByFingerprint = new Map<string, StoredTask[]>();
 			const closedByFingerprint = new Map<string, StoredTask[]>();
@@ -1071,6 +1134,7 @@ export class TasksState {
 						updatedAt: now,
 					};
 					items = items.map((item) => (item.id === current.id ? next : item));
+					changed = true;
 					sidecarItems.push({
 						id: current.id,
 						fingerprint: candidate.fingerprint,
@@ -1139,6 +1203,7 @@ export class TasksState {
 					dueAuthority: candidate.due === null ? null : "candidate",
 				};
 				items = [...items, item];
+				changed = true;
 				sidecarItems.push({
 					id: item.id,
 					fingerprint: candidate.fingerprint,
@@ -1146,7 +1211,8 @@ export class TasksState {
 					title: item.title,
 				});
 			}
-			this.#write(this.#bumped(store, items));
+			// A batch that only meets closed or dropped items changes nothing: no write and no new revision.
+			if (changed) this.#write(this.#bumped(store, items));
 			const sidecarDocument: TaskSidecar | undefined =
 				sidecar === undefined ? undefined : { version: 1, date: sidecar.date, items: sidecarItems };
 			if (sidecar !== undefined && sidecarDocument !== undefined) this.#writeSidecar(sidecar.path, sidecarDocument);

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { afterEach, describe, expect, it } from "vitest";
-import { candidatesFromExtracted, ingestBriefFile } from "../src/jarvis/tasks/ingest.ts";
+import { candidatesFromExtracted, ingestBriefFile, parsePromote, promoteTask } from "../src/jarvis/tasks/ingest.ts";
 import { mergeTasks } from "../src/jarvis/tasks/merge.ts";
 import { appendCloseoutNote } from "../src/jarvis/tasks/notes.ts";
 import {
@@ -337,23 +337,74 @@ describe("ingest protections", () => {
 		expect(state.ingest(restated, brief("2026-11-28")).items[0]).toMatchObject({ id, title: "Settle the plan!" });
 	});
 
-	it("does not create or reopen an item that was dropped in the last 30 days", () => {
+	it("does not create or reopen an item for 14 days after the drop", () => {
 		const file = join(temp("tombstone"), "tasks.json");
 		let now = new Date("2026-11-27T13:00:00.000Z");
 		const state = new TasksState(file, () => now);
 		const id = state.ingest(first(), brief("2026-11-27")).items[0]!.id;
 		state.applyOutcome(id, "dropped");
-		now = new Date("2026-12-26T13:00:00.000Z");
-		const later = state.ingest(first(), brief("2026-12-26"));
+		now = new Date("2026-12-10T13:00:00.000Z");
+		const revision = state.read().revision;
+		const later = state.ingest(first(), brief("2026-12-10"));
 		expect(later).toMatchObject({ created: 0, matched: 1, tombstoned: 1 });
 		expect(later.items[0]).toMatchObject({ id, status: "dropped", outcome: "dropped" });
 		expect(state.read().items).toHaveLength(1);
-		// The tombstone ends 30 days after the drop. The item can then come back as a new item.
-		now = new Date("2026-12-28T13:00:00.000Z");
-		const afterWindow = state.ingest(first(), brief("2026-12-28"));
+		// A batch that only meets a tombstone writes nothing.
+		expect(state.read().revision).toBe(revision);
+
+		// A title, link or priority change on the dropped item does not extend the 14 days.
+		state.edit(id, { title: "Settle the plan (dropped)", link: "https://example.com/why" });
+		state.setPriority(id, 5);
+		const edited = state.read().items[0]!;
+		expect(edited).toMatchObject({ title: "Settle the plan (dropped)", priority: 5, status: "dropped" });
+		expect(edited.updatedAt).toBe("2026-11-27T13:00:00.000Z");
+		expect(edited.editedAt).toBe("2026-12-10T13:00:00.000Z");
+		now = new Date("2026-12-11T12:59:59.000Z");
+		expect(state.ingest(first(), brief("2026-12-11"))).toMatchObject({ created: 0, tombstoned: 1 });
+
+		// Day 15 after the drop: the item can come back, as a new item.
+		now = new Date("2026-12-12T13:00:00.000Z");
+		const afterWindow = state.ingest(first(), brief("2026-12-12"));
 		expect(afterWindow).toMatchObject({ created: 1, tombstoned: 0 });
 		expect(afterWindow.items[0]!.id).not.toBe(id);
 		expect(state.read().items.find((item) => item.id === id)?.status).toBe("dropped");
+	});
+
+	it("writes nothing when a promote ends in a tombstone or in a closed item of the same brief", () => {
+		const { state, file } = stateFile("promote-noop");
+		const [dropped, done] = state.ingest(
+			candidatesFromExtracted("brief", extractBriefTasks(briefText), "brief").slice(0, 2),
+			brief("2026-11-27"),
+		).items;
+		state.applyOutcome(dropped!.id, "dropped");
+		state.applyOutcome(done!.id, "done");
+		const before = readFileSync(file, "utf8");
+		const request = (stored: typeof dropped, id: string, day: string) =>
+			parsePromote({
+				candidate: {
+					id,
+					title: stored!.title,
+					status: "todo",
+					owner: null,
+					due: null,
+					line: 3,
+					fingerprint: stored!.fingerprint,
+					displayRef: "brief",
+				},
+				source: brief(day),
+			});
+		// Tombstone: a dropped item, restated by a later brief.
+		expect(promoteTask(state, request(dropped, "14141414-1414-4414-8414-141414141414", "2026-11-28"))).toMatchObject({
+			created: false,
+			item: { id: dropped!.id, status: "dropped" },
+		});
+		// Closed in the same brief.
+		expect(promoteTask(state, request(done, "15151515-1515-4515-8515-151515151515", "2026-11-27"))).toMatchObject({
+			created: false,
+			item: { id: done!.id, status: "done" },
+		});
+		expect(readFileSync(file, "utf8")).toBe(before);
+		expect(state.read().revision).toBe(3);
 	});
 
 	it("matches an open item before a tombstone and leaves done items as before", () => {
@@ -463,19 +514,24 @@ describe("edit", () => {
 		expect(state.read().revision).toBe(2);
 	});
 
-	it("snoozes, records a chase once for each day, and pins with an expiry", () => {
+	it("snoozes, counts a chase only for a later day, and pins with an expiry", () => {
 		const { state } = stateFile("edit-reminders");
 		const item = state.addFollowup({ title: "Chase the invoice", owner: "Ada" });
-		expect(state.edit(item.id, { chased: "2026-11-27", snoozedUntil: "2026-11-29" })).toMatchObject({
-			chasedAt: "2026-11-27",
+		const first = { chased: "2026-11-26", snoozedUntil: "2026-11-28" };
+		const second = { chased: "2026-11-27" };
+		expect(state.edit(item.id, first)).toMatchObject({
+			chasedAt: "2026-11-26",
 			chaseCount: 1,
-			snoozedUntil: "2026-11-29",
+			snoozedUntil: "2026-11-28",
 		});
-		// A replay of the same edit changes nothing.
+		expect(state.edit(item.id, second)).toMatchObject({ chasedAt: "2026-11-27", chaseCount: 2 });
+		// A replay of both edits, in order, changes nothing: no new count and no step back.
 		const revision = state.read().revision;
-		expect(state.edit(item.id, { chased: "2026-11-27", snoozedUntil: "2026-11-29" }).chaseCount).toBe(1);
+		expect(state.edit(item.id, first)).toMatchObject({ chasedAt: "2026-11-27", chaseCount: 2 });
+		expect(state.edit(item.id, second)).toMatchObject({ chasedAt: "2026-11-27", chaseCount: 2 });
 		expect(state.read().revision).toBe(revision);
-		expect(state.edit(item.id, { chased: "2026-11-30" })).toMatchObject({ chasedAt: "2026-11-30", chaseCount: 2 });
+		// The clock of this store says 27 November in Lagos: a later day has not happened.
+		expect(() => state.edit(item.id, { chased: "2026-11-28" })).toThrow("invalid_chased");
 		expect(state.edit(item.id, { snoozedUntil: null }).snoozedUntil).toBeNull();
 		expect(state.edit(item.id, { manualPriority: 3, pinExpiresAt: "2026-12-04T13:00:00.000Z" })).toMatchObject({
 			manualPriority: 3,
@@ -483,7 +539,24 @@ describe("edit", () => {
 			priority: 100,
 		});
 		expect(state.edit(item.id, { pinExpiresAt: "2026-12-06T13:00:00.000Z" }).manualPriority).toBe(3);
+		// A pin that has already ended is refused. The clock says 13:00 UTC.
+		for (const past of ["2026-11-27T12:59:59.000Z", "2026-11-27T13:00:00.000Z"])
+			expect(() => state.edit(item.id, { manualPriority: 1, pinExpiresAt: past })).toThrow("invalid_pin");
+		expect(state.read().items[0]).toMatchObject({ manualPriority: 3, pinExpiresAt: "2026-12-06T13:00:00.000Z" });
 		expect(state.edit(item.id, { manualPriority: null })).toMatchObject({ manualPriority: null, pinExpiresAt: null });
+	});
+
+	it("does not remove the owner of a delegated item", () => {
+		const { state } = stateFile("edit-delegated");
+		const item = state.add({ title: "Hand this off" });
+		state.applyOutcome(item.id, "delegated", { owner: "Seyi" });
+		expect(() => state.edit(item.id, { owner: null })).toThrow("owner_required");
+		expect(() => state.edit(item.id, { owner: "" })).toThrow("owner_required");
+		expect(state.read().items[0]).toMatchObject({ status: "waiting", outcome: "delegated", owner: "Seyi" });
+		expect(state.edit(item.id, { owner: "Ada" }).owner).toBe("Ada");
+		// Another outcome ends the delegation, and then the owner can be removed.
+		state.applyOutcome(item.id, "carried");
+		expect(state.edit(item.id, { owner: null }).owner).toBeNull();
 	});
 
 	it("refuses an edit of a closed item, except its title and link", () => {
