@@ -40,7 +40,7 @@
 		"test:engine-fixture": "npm --workspace @harnessy/engine run test:fixture",
 		"test:local-host-fixture": "npm --workspace @harnessy/local-host run test:fixture",
 		"test:sdk-fixture": "npm --workspace @harnessy/sdk run test:fixture",
-		"test:qa-contract": "node --test scripts/qa-contract.test.mjs scripts/ci-contract-lib.test.mjs",
+		"test:qa-contract": "node --test scripts/qa-contract.test.mjs scripts/ci-contract-lib.test.mjs scripts/ci-retry.test.mjs",
 		"test:qa-scenarios": "node --test --test-concurrency=1 qa/tests/*.api.test.mjs",
 		"test:executor": "bun run --cwd executor ci",
 		"test:executor-package-integration": "node scripts/test-harnessy-executor-package.mjs",

@@ -352,9 +352,15 @@ jobs:
         with:
           node-version: 22.22.2
 
+      - name: Cache Bun package downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-install-${{ runner.os }}-${{ hashFiles('executor/bun.lock') }}
+
       - name: Install Executor dependencies
         working-directory: executor
-        run: bun install --frozen-lockfile --ignore-scripts
+        run: bash ../scripts/ci-retry.sh bun install --frozen-lockfile --ignore-scripts
 
       - name: Audit Executor dependency graph
         run: npm run audit:executor
@@ -405,11 +411,11 @@ jobs:
         run: npm install --global --ignore-scripts npm@11.6.0
 
       - name: Install dependencies
-        run: npm ci --ignore-scripts
+        run: bash scripts/ci-retry.sh npm ci --ignore-scripts
 
       - name: Install Executor dependencies
         working-directory: executor
-        run: bun install --frozen-lockfile --ignore-scripts
+        run: bash ../scripts/ci-retry.sh bun install --frozen-lockfile --ignore-scripts
 
       - name: Build package inputs
         run: npm run build
@@ -459,12 +465,18 @@ jobs:
 
       - name: Install dependencies
         run: |
-          npm ci --ignore-scripts
+          bash scripts/ci-retry.sh npm ci --ignore-scripts
           python -m pip install uv==0.6.10
+
+      - name: Cache Bun package downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-install-${{ runner.os }}-${{ hashFiles('executor/bun.lock') }}
 
       - name: Install Executor dependencies
         working-directory: executor
-        run: bun install --frozen-lockfile --ignore-scripts
+        run: bash ../scripts/ci-retry.sh bun install --frozen-lockfile --ignore-scripts
 
       - name: Build package inputs
         run: npm run build
@@ -517,12 +529,18 @@ jobs:
 
       - name: Install dependencies
         run: |
-          npm ci --ignore-scripts
+          bash scripts/ci-retry.sh npm ci --ignore-scripts
           python -m pip install uv==0.6.10
+
+      - name: Cache Bun package downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-install-${{ runner.os }}-${{ hashFiles('executor/bun.lock') }}
 
       - name: Install Executor dependencies
         working-directory: executor
-        run: bun install --frozen-lockfile --ignore-scripts
+        run: bash ../scripts/ci-retry.sh bun install --frozen-lockfile --ignore-scripts
 
       - name: Build package inputs
         run: npm run build
@@ -560,9 +578,16 @@ jobs:
         with:
           bun-version: 1.4.0
 
+      - name: Cache Bun package downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-install-${{ runner.os }}-${{ hashFiles('executor/bun.lock') }}
+
       - name: Install Executor dependencies
         working-directory: executor
-        run: bun install --frozen-lockfile --ignore-scripts
+        shell: bash
+        run: bash ../scripts/ci-retry.sh bun install --frozen-lockfile --ignore-scripts
 
       - name: Test package launcher and manifest regressions on this platform
         run: node --test scripts/harnessy-executor-package-lib.test.mjs
@@ -591,7 +616,8 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci --ignore-scripts
+        shell: bash
+        run: bash scripts/ci-retry.sh npm ci --ignore-scripts
 
       # Fakes for every backend on every OS, plus this OS's real checks: the Linux
       # headless fallback, the macOS notifier probe, and the Windows toast script.
