@@ -393,9 +393,15 @@ a problem. The `showSyncFailure` setting does not change this.
 | The sync failed                 | "Sync failed (unreachable). Showing the local copy from 1 Dec, 14:05 Lagos time."         | `syncWarning`, and `sync_failed` in `warnings` | 0    |
 | The sync config is not valid    | "The sync config is not valid. Tasks were not synced. Showing the local copy."            | `sync_config_invalid` in `warnings`       | 0         |
 | The owner names are not set     | "Owner names are not set. Items may be sorted under the wrong person."                    | `owner_names_not_configured` in `warnings` | 0        |
+| The service refused a change    | "1 task change was refused by the task service and not saved there. Run: harnessy jarvis tasks rejected list" | `rejectedWarning`             | 0         |
+| A local change was set aside    | "A local task change that was never sent to the task service was set aside before a sync replaced the local file. The copy is: PATH" | `safetyCopyWarning` | 0 |
 | There is no task store file     | "No task store was found at PATH." This is the only line.                                 | `ok: false`, error `tasks_store_missing`  | 1         |
 
 When the local copy has never synced, the line says "from an unknown time".
+
+For a refused change, the `Check:` line of the push body says `local changes
+refused`. For a change that was set aside, it says `local change set aside`
+for 7 days after the copy was made.
 
 When the sync gets the new copy but local changes still wait in the queue,
 the line is "Sync incomplete: 2 local changes not yet sent." The JSON then

@@ -857,6 +857,53 @@ describe("harnessy jarvis tasks focus and digest", () => {
 		}
 	});
 
+	it("says in the reminder that local changes were refused or set aside", async () => {
+		const file = await seeded();
+		const base = ["--tasks-file", file, "--at", at, "--owner-names", "Julian Duru"];
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		try {
+			expect(await output(["digest", ...base])).not.toMatch(/refused|set aside/u);
+			writeFileSync(
+				defaultRejectedPath(file),
+				JSON.stringify({
+					version: 1,
+					items: [
+						{
+							mutation: { op: "add", fields: { title: "Too long" } },
+							code: "invalid_title",
+							message: 'The task service refused the queued "add" change with "invalid_title".',
+							at: "2026-12-01T08:00:00.000Z",
+						},
+					],
+				}),
+				{ mode: 0o600 },
+			);
+			const stamp = new Date().toISOString().replace(/[-:.]/gu, "");
+			const copy = `${file}.pre-sync-${stamp}`;
+			writeFileSync(copy, readFileSync(file, "utf8"));
+			const refused =
+				"1 task change was refused by the task service and not saved there. Run: harnessy jarvis tasks rejected list";
+			const aside = `A local task change that was never sent to the task service was set aside before a sync replaced the local file. The copy is: ${copy}`;
+			const text = (await output(["digest", ...base])).split("\n");
+			expect(text.slice(-3, -1)).toEqual([refused, aside]);
+			expect(text.at(-1)).toMatch(/^Revision \d+ · snapshot /u);
+			const json = JSON.parse(await output(["digest", ...base, "--format", "json"])) as {
+				text: string;
+				push: { body: string };
+			};
+			expect(json).toMatchObject({ ok: true, rejectedWarning: { count: 1 }, safetyCopyWarning: { count: 1 } });
+			expect(json.text.split("\n").slice(-3, -1)).toEqual([refused, aside]);
+			expect(json.push.body.split("\n").at(-1)).toBe("Check: local changes refused; local change set aside");
+			expect(Buffer.byteLength(json.push.body, "utf8")).toBeLessThanOrEqual(900);
+			expect((await output(["focus", ...base, "--format", "text"])).split("\n").slice(-3, -1)).toEqual([
+				refused,
+				aside,
+			]);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
 	it("prints from the cache with a warning when the sync config is not valid", async () => {
 		const file = await seeded();
 		const config = join(mkdtempSync(join(tmpdir(), "harnessy-tasks-cli-bad-config-")), "tasks-sync.json");
