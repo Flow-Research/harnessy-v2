@@ -312,6 +312,16 @@ export const readRejected = (path: string): TasksSyncRejected => {
 	const value = parsed.success;
 	if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.items))
 		throw new TaskRefused("invalid_rejected");
+	// An entry without these fields would make the replay fail after the file was accepted.
+	const wellFormed = value.items.every(
+		(entry: unknown) =>
+			isRecord(entry) &&
+			isRecord(entry.mutation) &&
+			typeof entry.code === "string" &&
+			typeof entry.message === "string" &&
+			typeof entry.at === "string",
+	);
+	if (!wellFormed) throw new TaskRefused("invalid_rejected");
 	return { version: 1, items: value.items as RejectedMutation[] };
 };
 

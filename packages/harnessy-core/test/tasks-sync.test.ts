@@ -770,6 +770,27 @@ describe("rejected mutations", () => {
 		expect(new TasksState(remoteFile).read().items).toHaveLength(1);
 	});
 
+	it("treats a rejected file with malformed entries as damaged, so the queue still drains", async () => {
+		const { server, remoteFile, localFile, tokenFile } = await start();
+		const config = { endpoint: server.url, tokenFile };
+		const queuePath = defaultQueuePath(localFile);
+		const rejectedPath = defaultRejectedPath(localFile);
+		const state = new TasksState(localFile);
+		for (const items of [[null], [{ code: "x", message: "y", at: "z" }], [{ mutation: { op: "resolve" } }]]) {
+			writeFileSync(rejectedPath, JSON.stringify({ version: 1, items }));
+			expect(() => readRejected(rejectedPath)).toThrow("invalid_rejected");
+		}
+		const damaged = JSON.stringify({ version: 1, items: [null] });
+		writeFileSync(rejectedPath, damaged);
+		enqueueMutation(queuePath, { op: "add", fields: { id: A, title: "First" } }, state);
+		const synced = await syncTasks({ tasksFile: localFile, config });
+		expect(synced).toMatchObject({ replayed: 1, rejected: 0, remaining: 0 });
+		expect(readFileSync(synced.rejectedQuarantined!, "utf8")).toBe(damaged);
+		expect(existsSync(rejectedPath)).toBe(false);
+		expect(readQueue(queuePath).items).toHaveLength(0);
+		expect(new TasksState(remoteFile).read().items).toHaveLength(1);
+	});
+
 	it("returns the rejected count from applyMutation and from the queue flush of the capture jobs", async () => {
 		const { server, localFile, tokenFile } = await start();
 		const config = { endpoint: server.url, tokenFile };
