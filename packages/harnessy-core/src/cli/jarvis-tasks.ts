@@ -23,8 +23,8 @@ import * as Result from "effect/Result";
 import { JarvisConfigReader } from "../jarvis/config.ts";
 import { readFathomNoteForCapture } from "../jarvis/fathom/host.ts";
 import { FATHOM_NOTE_MAX_BYTES } from "../jarvis/fathom/import-notes.ts";
-import { JarvisPathResolver } from "../jarvis/paths.ts";
 import { FATHOM_LAUNCH_AGENT_LABEL } from "../jarvis/fathom/schedule.ts";
+import { JarvisPathResolver } from "../jarvis/paths.ts";
 import {
 	failedJobs,
 	fetchServerReminderStatus,
@@ -40,8 +40,8 @@ import {
 	applyMutation,
 	buildFocus,
 	type CloseoutEntry,
-	captureMeetingFollowups,
 	calendarDayAtOffset,
+	captureMeetingFollowups,
 	defaultRemindersStatePath,
 	defaultTasksFile,
 	digestDocument,
@@ -56,23 +56,23 @@ import {
 	lagosCalendarDate,
 	learnMeetingCapability,
 	meetingOwnerNamesNotice,
+	minuteOfDayAtOffset,
 	parseTaskEdit,
 	planMeetingCapture,
-	type ResolveEntry,
-	readMeetingPendingList,
-	renderMeetingNotePlan,
-	resolveMeetingOwnerNames,
-	minuteOfDayAtOffset,
 	planTasksDigestSchedule,
 	REMINDER_CHANNELS,
 	type ReminderChannel,
 	type ReminderChannelResult,
 	type ReminderSender,
+	type ResolveEntry,
+	readMeetingPendingList,
 	readReminderState,
 	readSyncToken,
 	reminderStatusView,
 	renderDigest,
 	renderFocusText,
+	renderMeetingNotePlan,
+	resolveMeetingOwnerNames,
 	resolveOwnerNames,
 	resolveSyncConfig,
 	sendDigest,

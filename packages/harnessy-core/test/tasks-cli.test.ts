@@ -28,9 +28,9 @@ import {
 	type TasksHttpServer,
 	TasksState,
 	taskDayAfter,
+	tasksSyncConfigPath,
 	writeQueue,
 	writeSyncConfig,
-	tasksSyncConfigPath,
 } from "../src/jarvis/tasks/index.ts";
 
 const run = (args: ReadonlyArray<string>) =>
