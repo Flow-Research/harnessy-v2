@@ -158,6 +158,8 @@ export type TasksHealthProblem =
 	| "server_reminder_failed"
 	/** The server has reminders on, the Lagos time of a slot passed more than 30 minutes ago, and it has no entry. */
 	| "server_reminder_missing"
+	/** The server offers the capability `reminders-status`, and its status route gave no status. */
+	| "server_reminder_status_unavailable"
 	/** A reminder job is loaded, its time today passed more than 30 minutes ago, and it has no entry. */
 	| "reminder_missing"
 	| "reminders_state_unreadable";
@@ -205,6 +207,7 @@ export interface TasksHealth {
 		 * From `GET /v1/reminders/status`: the push keys of the last 3 days on the
 		 * server, and the slots of today that have no entry 30 minutes after their
 		 * Lagos time. Null when the service does not offer the route or did not answer it.
+		 * A route that is offered and gave no status is the problem `server_reminder_status_unavailable`.
 		 */
 		readonly reminderStatus: {
 			readonly entries: ReadonlyArray<ReminderEntryView>;
@@ -335,6 +338,7 @@ export const inspectTasksHealth = async (options: TasksHealthOptions): Promise<T
 
 	let service: TasksHealth["service"] = null;
 	let reason: string | null = options.configInvalid === true ? "sync_config_invalid" : null;
+	let reminderStatusUnavailable = false;
 	if (config !== undefined) {
 		const health = await options.get(`${config.endpoint}/v1/health`, undefined).then(
 			(response) => response,
@@ -357,8 +361,9 @@ export const inspectTasksHealth = async (options: TasksHealthOptions): Promise<T
 			else revision = store.body.revision;
 			if (Array.isArray(body.capabilities) && body.capabilities.includes("reminders-status")) {
 				const status = await fetchServerReminderStatus(options.get, config.endpoint, token);
-				if (status !== undefined)
-					reminderStatus = { entries: status.entries, missing: serverRemindersMissing(status, now) };
+				// The service says that it has the route. No status from it is a fault of the service, for example a state file that it cannot read.
+				if (status === undefined) reminderStatusUnavailable = true;
+				else reminderStatus = { entries: status.entries, missing: serverRemindersMissing(status, now) };
 			}
 		}
 		service = {
@@ -445,6 +450,7 @@ export const inspectTasksHealth = async (options: TasksHealthOptions): Promise<T
 			? ["server_reminder_failed" as const]
 			: []),
 		...((serverReminders?.missing.length ?? 0) > 0 ? ["server_reminder_missing" as const] : []),
+		...(reminderStatusUnavailable ? ["server_reminder_status_unavailable" as const] : []),
 		...(Result.isFailure(state) ? ["reminders_state_unreadable" as const] : []),
 	];
 	const warnings: TasksHealthWarning[] = [
@@ -526,7 +532,9 @@ export const renderTasksHealthText = (health: TasksHealth): string => {
 		for (const entry of service.reminderStatus.entries)
 			lines.push(`Server reminder ${entry.day} ${entry.slot} ${entry.channel}: ${reminderEntryText(entry)}`);
 		for (const slot of service.reminderStatus.missing) lines.push(`Server reminder missing today: ${slot}`);
-	} else if (service?.reachable === true) lines.push("Server reminder state: not offered by this service");
+	} else if (health.problems.includes("server_reminder_status_unavailable"))
+		lines.push("Server reminder state: offered by this service, and the status route gave no status");
+	else if (service?.reachable === true) lines.push("Server reminder state: not offered by this service");
 	if (health.reminders.entries === null) lines.push(`Reminder state: cannot be read (${health.reminders.stateFile})`);
 	else if (health.reminders.entries.length === 0) lines.push("Reminder state: no entry in the last 3 days");
 	else

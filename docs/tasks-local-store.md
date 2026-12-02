@@ -481,14 +481,14 @@ Each key ends in one of these states:
 - Two runs at the same time are safe. A run marks a key as "in progress"
   before it sends. A second run for the same key then sends nothing and
   reports `in_progress`. A mark that is older than 2 minutes has no result:
-  that key becomes `unconfirmed`. The exception is a key that already has a
-  refused attempt on record: it is tried again. A run waits up to 15 seconds
-  for the state file when another run uses it.
+  that key becomes `unconfirmed`, also when it has a refused attempt on
+  record. A run waits up to 15 seconds for the state file when another run
+  uses it.
 - The status that you see is worked out when you read it. The Mac job of a
   slot runs once a day, so no later run can close a key. A key with a refused
   attempt and no result is shown as `retrying` while its slot is open, and as
   `failed` when the next slot started or the day ended. A send in progress for
-  more than 2 minutes is shown as `unconfirmed`. A read never changes the
+  more than 2 minutes is shown as `unconfirmed`, also after a refused attempt. A read never changes the
   state file.
 
 ### The late rule
@@ -608,6 +608,7 @@ The exit code is 1 when the report has one of these problems:
 | `reminder_failed`            | A reminder of the last 3 days is `failed`                                      |
 | `server_reminder_failed`     | A phone reminder of the last 3 days is `failed` on the service                 |
 | `server_reminder_missing`    | The service has reminders on, the Lagos time of a slot passed more than 30 minutes ago, and it has no key |
+| `server_reminder_status_unavailable` | The service has the capability `reminders-status`, and `GET /v1/reminders/status` gives no status (for example HTTP 500 when the service cannot read its reminder state) |
 | `reminder_missing`           | A reminder job is loaded, its time today (time of the Mac) passed more than 30 minutes ago, and it has no key |
 | `reminders_state_unreadable` | The reminder state file cannot be read                                         |
 

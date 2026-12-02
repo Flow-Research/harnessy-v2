@@ -1085,6 +1085,44 @@ describe("the reminders of the server, seen from the Mac", () => {
 		});
 	});
 
+	it("health is not healthy when the service offers the status route and the route gives no status", async () => {
+		const m = machine();
+		const s = server(m, [sentToday]);
+		const answer = m.state.get;
+		// The service cannot read its reminder state: the status route fails, and the other routes answer.
+		const broken = (status: () => Promise<{ status: number; body: unknown }>) => {
+			m.state.get = async (url, token) => (url.endsWith("/v1/reminders/status") ? status() : answer(url, token));
+		};
+		for (const status of [
+			async () => ({ status: 500, body: { ok: false, error: "internal_error" } }),
+			async () => ({ status: 200, body: { ok: false } }),
+			async () => Promise.reject(new Error("connection reset")),
+		]) {
+			broken(status);
+			const { failed, value } = await m.json(["health", "--home-root", m.home, ...s.sync]);
+			expect(failed).toBe(true);
+			expect(value).toMatchObject({
+				healthy: false,
+				problems: ["server_reminder_status_unavailable"],
+				sync: { serviceCheck: "ok" },
+				service: { reachable: true, revision: 7, reminderStatus: null },
+			});
+		}
+		const text = (await m.run(["health", "--home-root", m.home, ...s.sync, "--format", "text"])).text.split("\n");
+		expect(text).toContain("Healthy: no (server_reminder_status_unavailable)");
+		expect(text).toContain("Server reminder state: offered by this service, and the status route gave no status");
+		expect(text).not.toContain("Server reminder state: not offered by this service");
+		// A service that does not offer the route is healthy, and the report says that it is not offered.
+		m.state.get = async (url, token) =>
+			url.endsWith("/v1/health")
+				? { status: 200, body: { ok: true, api: 2, capabilities: ["edit", "promote"] } }
+				: answer(url, token);
+		expect((await m.json(["health", "--home-root", m.home, ...s.sync])).value).toMatchObject({ healthy: true });
+		expect((await m.run(["health", "--home-root", m.home, ...s.sync, "--format", "text"])).text).toContain(
+			"Server reminder state: not offered by this service",
+		);
+	});
+
 	it("reminders status --server prints the server entries, and fails when the service does not give them", async () => {
 		const m = machine();
 		const s = server(m, [
