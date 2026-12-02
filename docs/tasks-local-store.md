@@ -624,6 +624,12 @@ to a change that was sent while the page was hidden. If another change of
 yours was waiting behind the refused one, the error ends with "Your other
 change was not sent."
 
+If the portal stores the change but the page cannot read the list again, the
+row stays out of every tab and every count. The page shows "Your change is
+saved, but the list could not be read again." with a Read again button. The
+row and the message stay until a read gives the new list: the button starts
+one, and the page also reads the list every 30 seconds.
+
 The page stays busy after each change until it shows the list that it read
 after the change. That read never uses the answer of a read that started
 before the change.

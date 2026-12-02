@@ -1552,6 +1552,47 @@ it("keeps the row away while its write is on its way and until the new list is s
 	expect(fake.calls).toEqual([{ action: "complete", id: taskId(1) }]);
 });
 
+it("keeps a done row away when the read after its write fails, until Read again gives the new list", async () => {
+	const fake = portal(richStore());
+	const get = fake.client.get;
+	let offline = false;
+	let reads = 0;
+	(fake.client as { get: SessionClient["get"] }).get = async (path) => {
+		reads += 1;
+		return offline ? { kind: "error", message: "The portal did not answer." } : get(path);
+	};
+	await render(fake.client);
+	const mineCount = () => container.querySelector('.tabs a[href="#/tasks/mine"] .tab-count')?.textContent;
+	expect(mineCount()).toBe("7");
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	offline = true;
+	const before = reads;
+	// A second Done sends the first one now. The write is stored, and the read after it fails.
+	await click(inRow(T.today, `Mark ${T.today} done`));
+	await waitFor(() => expect(reads).toBeGreaterThan(before));
+	const alert = () => container.querySelector('.task-header-actions [role="alert"]');
+	await waitFor(() => expect(alert()?.textContent).toContain("the list could not be read again"));
+	expect(fake.item(1).status).toBe("done");
+	expect(dataStore.get("/v1/tasks").status).toBe("error");
+	// The old list still has the row. It stays away, in the tab, the counts and the controls.
+	expect(rowOf(T.overdue)).toBeUndefined();
+	expect(container.querySelector(`button[aria-label="Mark ${T.overdue} done"]`)).toBeNull();
+	expect(mineCount()).toBe("5");
+	// The page is not busy: another row can be changed.
+	expect((inRow(T.chase, `Mark ${T.chase} done`) as HTMLButtonElement).disabled).toBe(false);
+	// The read fails again: nothing changes.
+	await click(named("Read again"));
+	expect(rowOf(T.overdue)).toBeUndefined();
+	expect(alert()).not.toBeNull();
+	// The read works: the new list has no such row, and the alert goes.
+	offline = false;
+	await click(named("Read again"));
+	await waitFor(() => expect(alert()).toBeNull());
+	expect(rowOf(T.overdue)).toBeUndefined();
+	expect(mineCount()).toBe("5");
+	expect(fake.calls).toEqual([{ action: "complete", id: taskId(1) }]);
+});
+
 it("sends nothing more when the time of the first Done ends after a second Done", async () => {
 	const fake = portal(richStore());
 	await render(fake.client);

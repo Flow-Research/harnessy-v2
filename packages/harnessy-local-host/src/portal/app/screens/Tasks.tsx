@@ -832,6 +832,13 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 	const [error, setError] = useState<string | undefined>(undefined);
 	// The error is about a delayed Done or Drop, not about the row whose detail is open.
 	const [commitFailed, setCommitFailed] = useState(false);
+	// The rows whose Done or Drop is stored while the read after it failed: the list that is shown
+	// is the old one and still has them. They stay away until a later read gives the new list.
+	const [unread, setUnread] = useState<ReadonlyArray<string>>([]);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: `fetchedAt` changes with each new list
+	useEffect(() => {
+		if (tasks.status === "ok") setUnread((ids) => (ids.length === 0 ? ids : []));
+	}, [tasks.status, tasks.fetchedAt]);
 	const toggle = (id: string) => setExpanded(expanded === id ? undefined : id);
 	const phone = usePhoneLayout();
 	const tile = tasks.data?.tiles.tasks;
@@ -845,9 +852,10 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 	/**
 	 * Send each change in order, stopping at the first refusal, then read the list again. The page
 	 * stays busy until the new list is shown, so no control can act on a row that the list no longer
-	 * has. After a refusal the answer does not wait for that read.
+	 * has. After a refusal the answer does not wait for that read. `held` is the row of a delayed
+	 * Done or Drop: when its change is stored and that read fails, the row stays away.
 	 */
-	const sendAll = (bodies: ReadonlyArray<Record<string, unknown>>): Promise<boolean> => {
+	const sendAll = (bodies: ReadonlyArray<Record<string, unknown>>, held?: unknown): Promise<boolean> => {
 		if (client === undefined) return Promise.resolve(false);
 		setBusy(true);
 		setError(undefined);
@@ -870,7 +878,10 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 				if (typeof stored === "string" && typeof body.id === "string" && stored !== body.id)
 					setExpanded((current) => (current === body.id ? stored : current));
 			}
-			const shown = (changed ? tasks.refresh() : Promise.resolve()).then(() => setBusy(false));
+			const shown = (changed ? tasks.refresh() : Promise.resolve(true)).then((read) => {
+				if (!read && saved && typeof held === "string") setUnread((ids) => [...ids, held]);
+				setBusy(false);
+			});
 			if (saved) await shown;
 			return saved;
 		};
@@ -880,7 +891,7 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 	// or the screen goes away, it is sent with `keepalive`, which does not need the page to stay.
 	const commit = usePendingCommit(
 		(body) =>
-			sendAll([body]).then((saved) => {
+			sendAll([body], body.id).then((saved) => {
 				if (!saved) setCommitFailed(true);
 				return saved;
 			}),
@@ -893,7 +904,9 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 						setError(result.message);
 						setCommitFailed(true);
 					}
-					await tasks.refresh();
+					const read = await tasks.refresh();
+					const held = body.id;
+					if (!read && result.kind === "ok" && typeof held === "string") setUnread((ids) => [...ids, held]);
 					return result.kind === "ok";
 				},
 	);
@@ -911,9 +924,10 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 	useEffect(() => {
 		if (view !== "focus") void flushPending.current();
 	}, [view]);
-	const counts = focus === undefined ? undefined : focusHeaderCounts(focus, commit.hidden);
-	// A row whose Done or Drop waits, or is on its way, is in no tab and in no count.
-	const listed = commit.hidden.size === 0 ? all : all.filter((task) => !commit.hidden.has(task.id));
+	const hidden = unread.length === 0 ? commit.hidden : new Set([...commit.hidden, ...unread]);
+	const counts = focus === undefined ? undefined : focusHeaderCounts(focus, hidden);
+	// A row whose Done or Drop waits, is on its way, or is not in a new list yet, is in no tab and in no count.
+	const listed = hidden.size === 0 ? all : all.filter((task) => !hidden.has(task.id));
 	const move = (id: string, direction: -1 | 1) => {
 		// The neighbour is the next stored row you can see in this view and group;
 		// primary rows always sort above other-source rows, so a move never crosses.
@@ -971,6 +985,14 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 						{error}
 					</p>
 				) : null}
+				{unread.length > 0 ? (
+					<p className="form-error" role="alert">
+						Your change is saved, but the list could not be read again.{" "}
+						<button type="button" className="button button-sm" onClick={() => void tasks.refresh()}>
+							Read again
+						</button>
+					</p>
+				) : null}
 			</div>
 			<Tabs<TaskView>
 				label="Task views"
@@ -1003,7 +1025,7 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 									phone={phone}
 									adding={adding}
 									pending={commit.pending}
-									hidden={commit.hidden}
+									hidden={hidden}
 									act={actAll}
 									onCommit={commit.start}
 									onUndo={commit.undo}
