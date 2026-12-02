@@ -377,6 +377,17 @@ const readFocus = async (
 			? new PlainFailure("tasks_store_missing", message)
 			: new TaskRefused("tasks_store_missing", message);
 	}
+	// A reminder that shows nothing due must still say that local changes are not in the synced store.
+	const rejected = rejectedWarning(file);
+	if (rejected.rejectedWarning !== undefined) {
+		checks.push("local changes refused");
+		notices.push(rejected.rejectedWarning.message);
+	}
+	const safetyCopy = safetyCopyWarning(file);
+	if (safetyCopy.safetyCopyWarning !== undefined) {
+		checks.push("local change set aside");
+		notices.push(safetyCopy.safetyCopyWarning.message);
+	}
 	const owners = resolveOwnerNames({ explicit: Option.getOrUndefined(flags.ownerNames), config });
 	const focus = buildFocus(new TasksState(file).read(), at, {
 		ownerNames: owners.names,
@@ -391,8 +402,8 @@ const readFocus = async (
 		extra: {
 			warnings: [...focus.warnings, ...codes],
 			...(failure === undefined ? {} : { syncWarning: failure }),
-			...rejectedWarning(file),
-			...safetyCopyWarning(file),
+			...rejected,
+			...safetyCopy,
 		},
 	};
 };
