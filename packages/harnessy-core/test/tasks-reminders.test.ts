@@ -900,7 +900,7 @@ describe("a send in progress", () => {
 		expect(fresh.entries()["2026-12-01:morning:desktop"]).toMatchObject({ sentAt: "2026-12-01T07:00:00.000Z" });
 	});
 
-	it("does not turn a refused send into unconfirmed when the result cannot be recorded", async () => {
+	it("reports a refused send as failed when the result cannot be recorded, and never sends the key again", async () => {
 		const h = setup();
 		h.fail.desktop = none("no_display");
 		const first = await h.run("morning", lagos("08:00"), { channels: ["desktop"] });
@@ -925,14 +925,57 @@ describe("a send in progress", () => {
 			lastError: "no_display",
 			inFlight: "2026-12-01T07:01:00.000Z",
 		});
-		// The mark is old now. The key has a failed attempt on record, so it is tried again, and it is not unconfirmed.
+		// The mark is old now. The state does not show that this try was refused, so the key is closed as unconfirmed.
 		delete h.fail.desktop;
 		const later = await h.run("morning", lagos("08:05"), { channels: ["desktop"] });
-		expect(later.channels).toEqual([{ channel: "desktop", status: "sent", late: false, recorded: true }]);
-		expect(h.entries()["2026-12-01:morning:desktop"]).toEqual({
-			sentAt: "2026-12-01T07:05:00.000Z",
-			snapshotId: later.snapshotId,
+		expect(statuses(later)).toEqual(["desktop:unconfirmed:interrupted"]);
+		expect(h.sent).toEqual([]);
+	});
+
+	it("does not send again after a retry that was delivered and whose result was not recorded", async () => {
+		const h = setup();
+		h.fail.desktop = none("no_display");
+		expect(statuses(await h.run("morning", lagos("08:00"), { channels: ["desktop"] }))).toEqual([
+			"desktop:failed:no_display",
+		]);
+		// The retry is delivered, and another process holds the lock when the result must be recorded.
+		const lock = `${h.stateFile}.lock`;
+		let delivered = 0;
+		const retry = await h.run("morning", lagos("08:01"), {
+			channels: ["desktop"],
+			options: { lockWaitMs: 150 },
+			senders: {
+				desktop: async () => {
+					delivered += 1;
+					writeFileSync(lock, `another-process ${Date.now()}\n`);
+					return { ok: true };
+				},
+			},
 		});
+		expect(retry.channels).toEqual([{ channel: "desktop", status: "sent", late: false, recorded: false }]);
+		rmSync(lock);
+		// The entry has the earlier refusal and the mark of the retry.
+		expect(h.entries()["2026-12-01:morning:desktop"]).toMatchObject({
+			attempts: 1,
+			inFlight: "2026-12-01T07:01:00.000Z",
+		});
+		// The mark is old now. The earlier refusal does not show that the retry was refused: nothing is sent.
+		delete h.fail.desktop;
+		const later = await h.run("morning", lagos("08:05"), { channels: ["desktop"] });
+		expect(later.channels).toEqual([
+			{ channel: "desktop", status: "unconfirmed", code: "interrupted", recorded: true },
+		]);
+		expect(h.entries()["2026-12-01:morning:desktop"]).toMatchObject({
+			sentAt: "2026-12-01T07:01:00.000Z",
+			sent: "unconfirmed",
+			lastError: "interrupted",
+			attempts: 1,
+		});
+		expect(statuses(await h.run("morning", lagos("08:10"), { channels: ["desktop"] }))).toEqual([
+			"desktop:skipped:already_sent",
+		]);
+		expect(delivered).toBe(1);
+		expect(h.sent).toEqual([]);
 	});
 
 	it("is shown at read time as unconfirmed or failed, and the state file is not changed", () => {
@@ -947,7 +990,7 @@ describe("a send in progress", () => {
 			},
 			// A send that started and never recorded an outcome.
 			"2026-12-01:midday:desktop": { snapshotId: "abc", inFlight: "2026-12-01T12:00:00.000Z" },
-			// A refused key whose last record step failed.
+			// A key with a refused attempt, and a later try that never recorded an outcome.
 			"2026-12-01:evening:desktop": {
 				snapshotId: "abc",
 				attempts: 2,
@@ -986,10 +1029,10 @@ describe("a send in progress", () => {
 		});
 		// 13:03: more than 2 minutes with no outcome.
 		expect(view("13:03")["midday:desktop"]).toBe("unconfirmed:interrupted");
-		// The evening key has an attempt on record: its old mark means "retrying" until the day ends, then "failed".
+		// The evening key has an attempt on record. Its old mark is still a send that may have been delivered.
 		expect(view("18:32")["evening:desktop"]).toBe("in_progress");
-		expect(view("23:00")["evening:desktop"]).toBe("retrying:no_display");
-		expect(view("00:05", "2026-12-02")["evening:desktop"]).toBe("failed:no_display");
+		expect(view("23:00")["evening:desktop"]).toBe("unconfirmed:interrupted");
+		expect(view("00:05", "2026-12-02")["evening:desktop"]).toBe("unconfirmed:interrupted");
 		expect(readFileSync(h.stateFile, "utf8")).toBe(before);
 	});
 });

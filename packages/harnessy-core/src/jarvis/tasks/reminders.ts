@@ -399,9 +399,8 @@ export interface ReminderViewClock {
  * them can be a day away or never come:
  * - attempts and no outcome, and the slot is over (the next slot started, or
  *   the day ended): `failed`;
- * - a send in progress for more than 2 minutes with no outcome: `unconfirmed`
- *   when it was the first attempt, and `retrying` or `failed` when an attempt
- *   that failed is on record (the next run then tries again).
+ * - a send in progress for more than 2 minutes with no outcome: `unconfirmed`,
+ *   also when an earlier attempt that failed is on record.
  */
 export const reminderEntryView = (
 	key: string,
@@ -429,7 +428,6 @@ export const reminderEntryView = (
 	const slotMinutes = clock.slotMinutes ?? REMINDER_DEFAULTS.slotMinutes;
 	const next = REMINDER_SLOTS[REMINDER_SLOTS.indexOf(slot) + 1];
 	const over = day < clock.day || (day === clock.day && next !== undefined && clock.minute >= slotMinutes[next]);
-	const tried = (entry.attempts ?? 0) > 0;
 	const retry: ReminderEntryView = {
 		...base,
 		status: over ? "failed" : "retrying",
@@ -440,7 +438,7 @@ export const reminderEntryView = (
 	if (entry.inFlight === undefined) return retry;
 	if (Math.abs(clock.now.getTime() - Date.parse(entry.inFlight)) <= REMINDER_IN_FLIGHT_STALE_MS)
 		return { ...base, status: "in_progress", ...attempts, at: entry.inFlight };
-	return tried ? retry : { ...base, status: "unconfirmed", code: "interrupted", at: entry.inFlight };
+	return { ...base, status: "unconfirmed", code: "interrupted", at: entry.inFlight };
 };
 
 /** The views of the keys of the last `days` days up to the day after the day of the clock, oldest key first. */
@@ -578,8 +576,8 @@ const desktopBody = (summary: string, lines: ReadonlyArray<string>, pushBody: st
  * records the outcome. A second call that finds a mark younger than 2 minutes
  * gives `in_progress` and sends nothing. A mark older than that has no
  * outcome: the send may have been delivered, so the key becomes `unconfirmed`.
- * The exception is a key with an attempt that failed on record: its old mark
- * is from another refused try, and the key is tried again.
+ * That is also true for a key with an attempt that failed on record: an
+ * earlier refusal does not show that the interrupted try was refused too.
  *
  * If the state file cannot be read or written, or the lock stays held,
  * nothing is sent and each channel fails with `state_unreadable`,
@@ -685,23 +683,19 @@ export const sendDigest = async (input: SendDigestInput): Promise<SendDigestResu
 					skip("in_progress");
 					continue;
 				}
-				if ((entry.attempts ?? 0) === 0) {
-					// The send started and never recorded an outcome. It may have been delivered.
-					const { inFlight, ...rest } = entry;
-					entries[key] = { ...rest, sentAt: inFlight, sent: "unconfirmed", lastError: "interrupted" };
-					results.set(channel, { channel, status: "unconfirmed", code: "interrupted", recorded: true });
-					continue;
-				}
-				// An attempt that failed is on record for this key, so the key is one that the service refuses.
-				// The old mark is from such a try. The key is tried again below.
+				// The send started and never recorded an outcome. It may have been delivered, also when an
+				// earlier attempt of the key was refused: that refusal says nothing about this try.
+				const { inFlight, ...rest } = entry;
+				entries[key] = { ...rest, sentAt: inFlight, sent: "unconfirmed", lastError: "interrupted" };
+				results.set(channel, { channel, status: "unconfirmed", code: "interrupted", recorded: true });
+				continue;
 			}
 			const skipped = timing === "too_late" ? "too_late" : slot === "midday" && digest.empty ? "empty" : undefined;
 			if (skipped !== undefined) {
 				// A slot that ends after a failed attempt is a failed reminder, not a late one.
 				const failed = skipped === "too_late" && (entry?.attempts ?? 0) > 0;
-				const { inFlight: _stale, ...kept } = entry ?? { snapshotId: focus.snapshotId };
 				entries[key] = {
-					...kept,
+					...entry,
 					skipped: failed ? "failed" : skipped,
 					skippedAt: now,
 					snapshotId: focus.snapshotId,
