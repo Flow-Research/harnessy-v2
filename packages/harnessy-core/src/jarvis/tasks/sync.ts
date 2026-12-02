@@ -669,10 +669,31 @@ export const recentSafetyCopies = (tasksFile: string, now: Date = new Date()): s
 		.map((name) => join(dirname(tasksFile), name));
 };
 
+/** The file of id mappings that the cache has not adopted yet, next to the cache. */
+const idAliasesPath = (tasksFile: string): string => `${tasksFile}.sync-aliases.json`;
+
+/**
+ * The id mappings of replays that were settled without a snapshot: the cache still shows the minted id,
+ * and the queue entry that supplied the mapping is gone. An absent or damaged file is no mapping.
+ */
+const readIdAliases = (tasksFile: string): IdAliases => {
+	const value = Result.getOrUndefined(
+		Result.try((): unknown => JSON.parse(readFileSync(idAliasesPath(tasksFile), "utf8"))),
+	);
+	if (!isRecord(value) || !isRecord(value.aliases)) return new Map();
+	return new Map(
+		Object.entries(value.aliases).filter(
+			(entry): entry is [string, string] =>
+				TASK_ID.test(entry[0]) && typeof entry[1] === "string" && TASK_ID.test(entry[1]),
+		),
+	);
+};
+
 /**
  * Settle one replay under the store lock: the replayed and the refused entries leave the queue, and the
- * snapshot replaces the cache. Without a snapshot (the pull after a confirmed write failed) the cache
- * stays as it is and only the queue and the rejected file are settled.
+ * snapshot replaces the cache. Without a snapshot (the pull after a confirmed write failed, or the replay
+ * stopped) the cache stays as it is and only the queue and the rejected file are settled. The id mapping
+ * is then kept in a file until a snapshot replaces the cache.
  */
 const commitReplay = (
 	state: TasksState,
@@ -703,11 +724,13 @@ const commitReplay = (
 			localRevision > snapshot.revision
 		)
 			return {};
+		// The mappings on file belong to replays whose snapshot never came. The cache still shows their ids.
+		const mapping = new Map([...readIdAliases(state.file), ...aliases]);
 		// A mutation that stays in the queue keeps the id mapping of this replay: it is written with the
 		// id of the service, so a later replay (after a stop, or of a held-back mutation) finds its item.
 		const remaining = pending
 			.filter((item) => item.queueId === undefined || !done.has(item.queueId))
-			.map((item) => withAliases(item, aliases));
+			.map((item) => withAliases(item, mapping));
 		const rejectedPath = defaultRejectedPath(state.file);
 		const { known, quarantined } =
 			rejected.length > 0 || succeededKeys.size > 0 ? readRejectedOrQuarantine(rejectedPath) : { known: [] };
@@ -729,7 +752,16 @@ const commitReplay = (
 		else if (rejected.length > 0) dropInstallRecord(state.file);
 		// The refused mutations are recorded before they leave the queue.
 		if (fresh.length > 0 || kept.length !== known.length) writeRejected(rejectedPath, [...kept, ...fresh]);
+		// The cache still shows the minted ids, so an action that the user queues before the next snapshot
+		// names them. The mapping is recorded before the entry that supplied it leaves the queue.
+		if (snapshot === undefined && mapping.size > 0)
+			atomicWrite(idAliasesPath(state.file), { version: 1, aliases: Object.fromEntries(mapping) });
 		writeQueue(queuePath, { version: 1, items: remaining });
+		// The cache is the snapshot now, and the queue names the ids of the service: no mapping is needed.
+		if (snapshot !== undefined) {
+			const removed = Result.try(() => unlinkSync(idAliasesPath(state.file)));
+			if (Result.isFailure(removed) && !isEnoent(removed.failure)) throw removed.failure;
+		}
 		// Diagnostic metadata must never turn a committed sync into a failed mutation.
 		if (snapshot !== undefined && remaining.length === 0)
 			Result.try(() => atomicWrite(`${state.file}.last-sync.json`, new Date().toISOString()));
@@ -979,7 +1011,15 @@ const replayOne = async (
 	token: string,
 	mutation: QueuedMutation,
 	revision: number,
-): Promise<{ readonly status: number; readonly revision: number; readonly body: TasksRemoteResult }> => {
+	/** For a mutation from the queue: false when its entry has left the queue since the replay read it. */
+	stillQueued: () => boolean = () => true,
+): Promise<{
+	readonly status: number;
+	readonly revision: number;
+	readonly body: TasksRemoteResult;
+	/** Present when another run settled this queue entry: nothing was sent again. */
+	readonly settledElsewhere?: true;
+}> => {
 	const request = pathFor(mutation);
 	const response = await transport.request({
 		method: request.method,
@@ -995,6 +1035,10 @@ const replayOne = async (
 		return { status: response.status, revision: response.body.revision, body: response.body };
 	if (response.status === 409 || response.body.error === "stale_revision") {
 		const latest = await getStore(transport, config, token);
+		// Another run that read the same queue entry has sent and settled it. A second send at the latest
+		// revision would put this older value over a newer change of another client.
+		if (!stillQueued())
+			return { status: response.status, revision: latest.revision, body: response.body, settledElsewhere: true };
 		const retry = await transport.request({
 			method: request.method,
 			path: request.path,
@@ -1079,7 +1123,9 @@ const learnAliases = (
  * Replay queued mutations in order. A mutation that the service refuses for
  * good is set aside with its error and the replay continues. Any other failure
  * (network, 401, a conflict that a retry did not solve, a server error) stops
- * the replay and leaves the queue as it is.
+ * the replay: the result then has `stopped`, and the caller settles the
+ * mutations before the failed one and keeps the failed one and the rest queued.
+ * A mutation that another run settled in the meantime is not sent again.
  */
 const replayQueue = async (
 	transport: TasksTransport,
@@ -1087,26 +1133,42 @@ const replayQueue = async (
 	token: string,
 	mutations: ReadonlyArray<QueuedMutation>,
 	start: { readonly revision: number; readonly items: TasksStore["items"] },
+	tasksFile: string,
+	queuePath: string,
 ): Promise<{
 	readonly revision: number;
 	readonly replayed: QueuedMutation[];
 	readonly rejected: RejectedMutation[];
 	readonly aliases: IdAliases;
+	/** Present when a failure stopped the replay. The mutations before the failed one are in the lists above. */
+	readonly stopped?: { readonly error: unknown };
 }> => {
 	let revision = start.revision;
 	const replayed: QueuedMutation[] = [];
 	const rejected: RejectedMutation[] = [];
-	const aliases = new Map<string, string>();
+	// The mappings of earlier replays apply too: the cache, and so a newer queue entry, can still name their ids.
+	const aliases = new Map(readIdAliases(tasksFile));
 	const held = new Set(start.items.flatMap((item) => storedId(item) ?? []));
+	// True after another run settled one of these mutations: it can have settled the later ones too.
+	let raced = false;
 	for (const mutation of mutations) {
+		const stillQueued = (): boolean =>
+			mutation.queueId === undefined || readQueue(queuePath).items.some((item) => item.queueId === mutation.queueId);
+		if (raced && !stillQueued()) continue;
 		// `mutation` stays as it is in the queue file; the service gets it with the ids that it knows.
 		const sent = withAliases(mutation, aliases);
-		const outcome = await replayOne(transport, config, token, sent, revision).then(
-			(result) => ({ revision: result.revision, body: result.body }),
+		const outcome = await replayOne(transport, config, token, sent, revision, stillQueued).then(
+			(result) => result,
 			(error: unknown) => ({ error }),
 		);
 		if ("revision" in outcome) {
 			revision = outcome.revision;
+			if (outcome.settledElsewhere) {
+				raced = true;
+				// The run that settled it can have learned a mapping that the mutations after this one need.
+				for (const [minted, stored] of readIdAliases(tasksFile)) aliases.set(minted, stored);
+				continue;
+			}
 			learnAliases(sent, outcome.body, aliases, held);
 			// The service now holds every item in this answer: an id that this mutation claimed is no longer free.
 			const { item, items, created, updated } = outcome.body;
@@ -1118,7 +1180,8 @@ const replayQueue = async (
 			continue;
 		}
 		const error = outcome.error;
-		if (!(error instanceof RemoteRefusal) || !error.permanent) throw error;
+		if (!(error instanceof RemoteRefusal) || !error.permanent)
+			return { revision, replayed, rejected, aliases, stopped: { error } };
 		rejected.push({
 			mutation,
 			code: error.code,
@@ -1127,6 +1190,35 @@ const replayQueue = async (
 		});
 	}
 	return { revision, replayed, rejected, aliases };
+};
+
+/**
+ * Settle the part of a replay that the service answered, when a later operation failed: the replayed and
+ * the refused entries leave the queue, and the failed entry and the entries after it stay. Without this,
+ * the next sync sends a confirmed change again, over a newer change of another client. A failure of this
+ * step leaves the queue as it was and does not replace the failure that the caller reports.
+ */
+const settleProgress = (
+	state: TasksState,
+	queuePath: string,
+	replay: {
+		readonly replayed: ReadonlyArray<QueuedMutation>;
+		readonly rejected: ReadonlyArray<RejectedMutation>;
+		readonly aliases: IdAliases;
+	},
+): void => {
+	if (replay.replayed.length === 0 && replay.rejected.length === 0) return;
+	Result.try(() =>
+		commitReplay(
+			state,
+			queuePath,
+			undefined,
+			state.read().revision,
+			replay.replayed,
+			replay.rejected,
+			replay.aliases,
+		),
+	);
 };
 
 export const syncTasks = async (input: {
@@ -1158,7 +1250,11 @@ export const syncTasks = async (input: {
 	const missing = await missingCapabilities(transport, input.config, token, queued);
 	const { sendable, heldBack } = splitHeldBack(queued, missing);
 	const remote = await getStore(transport, input.config, token);
-	const replay = await replayQueue(transport, input.config, token, sendable, remote);
+	const replay = await replayQueue(transport, input.config, token, sendable, remote, input.tasksFile, queuePath);
+	if (replay.stopped !== undefined) {
+		settleProgress(state, queuePath, replay);
+		throw replay.stopped.error;
+	}
 	const revisionBeforePull = state.read().revision;
 	const latest = await getStore(transport, input.config, token);
 	const committed = commitReplay(
@@ -1235,14 +1331,28 @@ export const applyMutation = async (input: {
 				if (heldBack !== undefined) return { heldBack };
 				const remote = await getStore(transport, input.config!, token);
 				// Replay any queued work first so this mutation lands on a consistent primary.
-				const replay = await replayQueue(transport, input.config!, token, queue.items, remote);
+				const replay = await replayQueue(
+					transport,
+					input.config!,
+					token,
+					queue.items,
+					remote,
+					input.tasksFile,
+					queuePath,
+				);
+				// The queued work that the service answered is settled also when this mutation then fails.
+				const fail = (error: unknown): never => {
+					settleProgress(state, queuePath, replay);
+					throw error;
+				};
+				if (replay.stopped !== undefined) fail(replay.stopped.error);
 				const applied = await replayOne(
 					transport,
 					input.config!,
 					token,
 					withAliases(input.mutation, replay.aliases),
 					replay.revision,
-				);
+				).catch(fail);
 				confirmed = true;
 				const revisionBeforePull = state.read().revision;
 				// The pull only refreshes the cache. When the service is not reachable for it, it is tried once

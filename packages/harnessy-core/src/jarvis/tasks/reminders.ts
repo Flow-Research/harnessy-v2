@@ -11,8 +11,8 @@
  * All times are wall-clock times in Africa/Lagos, to the minute.
  */
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 import * as Result from "effect/Result";
 
@@ -125,6 +125,13 @@ export interface ReminderStateEntry {
 	readonly lastError?: string;
 	/** When a send of this key started and has not yet recorded its outcome. */
 	readonly inFlight?: string;
+	/**
+	 * The ID of the send that made the `inFlight` mark. It stays on the entry
+	 * when another call closes an old mark as `unconfirmed` (`interrupted`), so
+	 * that the send can replace that outcome when it returns. An entry from an
+	 * older version has none.
+	 */
+	readonly attempt?: string;
 }
 
 export interface ReminderState {
@@ -224,6 +231,7 @@ export const minuteOfDayAtOffset = (at: Date, offsetMinutes: number): number => 
 
 const KEY = /^(\d{4}-\d{2}-\d{2}):(morning|midday|evening):(desktop|push)$/u;
 const CODE = /^[a-z0-9_]{1,64}$/u;
+const ATTEMPT = /^[A-Za-z0-9-]{1,64}$/u;
 
 const lagosClock = new Intl.DateTimeFormat("en-GB", {
 	timeZone: "Africa/Lagos",
@@ -287,6 +295,7 @@ const isEntry = (value: unknown): value is ReminderStateEntry => {
 		return false;
 	if (entry.lastError !== undefined && (typeof entry.lastError !== "string" || !CODE.test(entry.lastError)))
 		return false;
+	if (entry.attempt !== undefined && (typeof entry.attempt !== "string" || !ATTEMPT.test(entry.attempt))) return false;
 	// An entry says at least one thing.
 	return (
 		entry.sentAt !== undefined ||
@@ -308,6 +317,7 @@ const cleanEntry = (entry: ReminderStateEntry): ReminderStateEntry => ({
 	...(entry.lastAttemptAt === undefined ? {} : { lastAttemptAt: entry.lastAttemptAt }),
 	...(entry.lastError === undefined ? {} : { lastError: CODE.test(entry.lastError) ? entry.lastError : "failed" }),
 	...(entry.inFlight === undefined ? {} : { inFlight: entry.inFlight }),
+	...(entry.attempt === undefined ? {} : { attempt: entry.attempt }),
 });
 
 /**
@@ -476,6 +486,57 @@ const writeReminderState = (file: string, state: ReminderState, day: string, kee
 const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 
 /**
+ * Remove the lock file, only when it still holds exactly `seen`. This is the
+ * one way to remove a lock: the owner uses it for its own lock, and a waiter
+ * uses it for a stale lock.
+ *
+ * A rename or a delete acts on the path, not on the text that the caller
+ * read. So a call first makes a recovery lock for the token of `seen`:
+ * `<lock>.recover.<token>.<ID of this call>`, with an exclusive create. Then
+ * it lists the recovery locks of that token. If another one is there and is
+ * not older than `REMINDER_LOCK_STALE_MS`, this call removes its own recovery
+ * lock and removes nothing else (`kept`). If it is alone, it reads the lock
+ * again, and only if the lock still holds `seen` it renames the lock to a
+ * name made from the token and deletes it. Each call makes its recovery lock
+ * before it looks, so two calls cannot both be alone.
+ *
+ * A recovery lock older than `REMINDER_LOCK_STALE_MS` is from a process that
+ * died. It does not stop a call. The call that is alone deletes it. Each
+ * recovery lock has a name of its own, so this cannot delete the recovery
+ * lock of a live process.
+ */
+const removeStateLock = (lock: string, seen: string): "removed" | "kept" | "stuck" => {
+	const owner = (seen.trim().split(" ")[0] ?? "").replace(/[^A-Za-z0-9-]/gu, "").slice(0, 64) || "unknown";
+	const directory = dirname(lock);
+	const all = `${basename(lock)}.recover.`;
+	const mine = `${all}${owner}.${randomUUID()}`;
+	if (Result.isFailure(Result.try(() => writeFileSync(join(directory, mine), "", { mode: 0o600, flag: "wx" }))))
+		return "kept";
+	const dead: string[] = [];
+	try {
+		const names = Result.getOrUndefined(Result.try(() => readdirSync(directory)));
+		// The directory cannot be listed, so this call cannot know that it is alone.
+		if (names === undefined) return "kept";
+		for (const name of names) {
+			if (name === mine || !name.startsWith(all)) continue;
+			const made = Result.getOrUndefined(Result.try(() => statSync(join(directory, name)).mtimeMs));
+			// A recovery lock that is gone was removed by its owner.
+			if (made === undefined) continue;
+			if (Math.abs(Date.now() - made) > REMINDER_LOCK_STALE_MS) dead.push(name);
+			else if (name.startsWith(`${all}${owner}.`)) return "kept";
+		}
+		if (Result.getOrUndefined(Result.try(() => readFileSync(lock, "utf8"))) !== seen) return "kept";
+		const aside = `${lock}.stale.${owner}`;
+		if (Result.isFailure(Result.try(() => renameSync(lock, aside)))) return "stuck";
+		Result.try(() => unlinkSync(aside));
+		for (const name of dead) Result.try(() => unlinkSync(join(directory, name)));
+		return "removed";
+	} finally {
+		Result.try(() => unlinkSync(join(directory, mine)));
+	}
+};
+
+/**
  * Hold `<stateFile>.lock` while `body` runs. `body` only reads and writes the
  * state file: a send never happens under the lock. A call waits for the lock,
  * with a new try each 100 ms, for at most `waitMs`. The result is then
@@ -483,15 +544,14 @@ const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
  * stale lock cannot be moved.
  *
  * The lock is made only with an exclusive create. The file holds a token of
- * this call and the time, and it is removed only when it still holds that
- * token. A lock older than `REMINDER_LOCK_STALE_MS`, or with a time more than
- * a minute in the future (the clock moved back), is from a process that died.
- * A call removes such a lock in this way: it reads the lock again, and if it
- * still holds the same stale token, it renames the file to a name made from
- * that token and deletes it. Only after a rename that succeeds does it try
- * the exclusive create again at once. If the rename fails, another process
- * took the stale lock or the directory cannot be written, and this call waits
- * and tries again like any other waiter. A lock is never put back.
+ * this call and the time. A lock older than `REMINDER_LOCK_STALE_MS`, or with
+ * a time more than a minute in the future (the clock moved back), is from a
+ * process that died. A lock is removed only by `removeStateLock`: by its
+ * owner after `body`, or by a call that found it stale. Only after a stale
+ * lock was removed does a call try the exclusive create again at once. In
+ * each other case (another process recovers the lock, the lock changed, or
+ * it cannot be moved) the call waits and tries again like any other waiter.
+ * A lock is never put back.
  */
 const withStateLock = async <A>(
 	stateFile: string,
@@ -520,23 +580,16 @@ const withStateLock = async <A>(
 				if (read() === undefined) return { held: false, code: "state_unwritable" };
 			}
 		} else {
-			const [owner = "", time] = seen.trim().split(" ");
-			const stamp = Number(time);
+			const stamp = Number(seen.trim().split(" ")[1]);
 			const made = Number.isFinite(stamp)
 				? stamp
 				: (Result.getOrUndefined(Result.try(() => statSync(lock).mtimeMs)) ?? 0);
 			const now = Date.now();
 			if (now - made > REMINDER_LOCK_STALE_MS || made - now > REMINDER_LOCK_FUTURE_MS) {
-				// The name comes from the stale token, so two processes that saw the same stale lock use one name.
-				const aside = `${lock}.stale.${owner.replace(/[^A-Za-z0-9-]/gu, "").slice(0, 64) || "unknown"}`;
-				if (read() === seen) {
-					if (Result.isSuccess(Result.try(() => renameSync(lock, aside)))) {
-						Result.try(() => unlinkSync(aside));
-						continue;
-					}
-					// The same stale lock is still there: it cannot be moved. Without the wait below this loop would not end.
-					stuck = read() === seen;
-				}
+				const removed = removeStateLock(lock, seen);
+				if (removed === "removed") continue;
+				// The same stale lock is still there: it cannot be moved. Without the wait below this loop would not end.
+				stuck = removed === "stuck";
 			}
 		}
 		if (Date.now() >= deadline) return { held: false, code: stuck ? "state_unwritable" : "state_busy" };
@@ -545,7 +598,8 @@ const withStateLock = async <A>(
 	try {
 		return { held: true, value: body() };
 	} finally {
-		if (read()?.startsWith(`${token} `) === true) Result.try(() => unlinkSync(lock));
+		const mine = read();
+		if (mine?.startsWith(`${token} `) === true) removeStateLock(lock, mine);
 	}
 };
 
@@ -580,18 +634,26 @@ const desktopBody = (summary: string, lines: ReadonlyArray<string>, pushBody: st
  *   reminder many times.
  * - One channel that fails does not stop the other.
  *
- * The state lock is held only while the state file is read and written. A
- * call takes the lock, decides, marks each key that it will send as
- * `inFlight`, and releases the lock. It sends. It takes the lock again and
- * records the outcome. A second call that finds a mark younger than 2 minutes
- * gives `in_progress` and sends nothing. A mark older than that has no
- * outcome: the send may have been delivered, so the key becomes `unconfirmed`.
- * That is also true for a key with an attempt that failed on record: an
+ * The state lock is held only while the state file is read and written. The
+ * channels are done one after the other. For each channel a call takes the
+ * lock, decides, marks the key as `inFlight` with the ID of this send when it
+ * will send, and releases the lock. It sends. It takes the lock again and
+ * records the outcome. So a key has a mark only while its own sender runs. A
+ * second call that finds a mark younger than 2 minutes gives `in_progress`
+ * and sends nothing. A mark older than that has no outcome: the send may have
+ * been delivered, so the key becomes `unconfirmed`, and keeps the ID of the
+ * send. That is also true for a key with an attempt that failed on record: an
  * earlier refusal does not show that the interrupted try was refused too.
  *
- * If the state file cannot be read or written, or the lock stays held,
- * nothing is sent and each channel fails with `state_unreadable`,
- * `state_unwritable` or `state_busy`.
+ * A send that returns after its mark was closed in that way records its real
+ * outcome in place of that `unconfirmed`. For a send that certainly delivered
+ * nothing, the key can then be tried again. A send changes an entry in this
+ * way only when the entry has the ID of that send. A delivery that is on
+ * record is never cleared.
+ *
+ * If the state file cannot be read or written, or the lock stays held, when
+ * a channel is decided, that channel and each later one are not sent and
+ * fail with `state_unreadable`, `state_unwritable` or `state_busy`.
  *
  * This function does not throw for a sender or a state fault.
  */
@@ -611,7 +673,6 @@ export const sendDigest = async (input: SendDigestInput): Promise<SendDigestResu
 		snapshotId: focus.snapshotId,
 		channels: results,
 	});
-	const failAll = (code: string) => result(channels.map((channel) => ({ channel, status: "failed", code })));
 	const publicUrl = allowedClickUrl(options.publicPortalUrl);
 	const messageFor = (channel: ReminderChannel, late: boolean): ReminderMessage => {
 		const title = `${digest.push.title}${late ? " (late)" : ""}`;
@@ -667,98 +728,103 @@ export const sendDigest = async (input: SendDigestInput): Promise<SendDigestResu
 			Result.try(() => writeReminderState(input.stateFile, { version: 1, entries }, day, options.keepDays)),
 		);
 
-	// Step 1, under the lock: decide for each channel, and mark each key that will be sent.
-	const decided = await withStateLock(input.stateFile, options.lockWaitMs, () => {
-		const loaded = load();
-		if (Result.isFailure(loaded)) return "state_unreadable" as const;
-		const entries: Record<string, ReminderStateEntry> = { ...loaded.success.entries };
-		const results = new Map<ReminderChannel, ReminderChannelResult>();
-		const toSend: ReminderChannel[] = [];
-		for (const channel of channels) {
-			const key = reminderKey(day, slot, channel);
-			const entry = entries[key];
-			const skip = (reason: ReminderSkipReason) => results.set(channel, { channel, status: "skipped", reason });
-			if (entry?.sentAt !== undefined) {
-				skip("already_sent");
-				continue;
-			}
-			if (entry?.skipped !== undefined) {
-				skip(entry.skipped === "failed" ? "gave_up" : "already_skipped");
-				continue;
-			}
-			if (entry?.inFlight !== undefined) {
-				// The clock is read now, with the lock held: `at` can be minutes old.
-				const age = Math.abs(clock().getTime() - Date.parse(entry.inFlight));
-				if (age <= REMINDER_IN_FLIGHT_STALE_MS) {
-					skip("in_progress");
-					continue;
-				}
-				// The send started and never recorded an outcome. It may have been delivered, also when an
-				// earlier attempt of the key was refused: that refusal says nothing about this try.
-				const { inFlight, ...rest } = entry;
-				entries[key] = { ...rest, sentAt: inFlight, sent: "unconfirmed", lastError: "interrupted" };
-				results.set(channel, { channel, status: "unconfirmed", code: "interrupted", recorded: true });
-				continue;
-			}
-			const skipped = timing === "too_late" ? "too_late" : slot === "midday" && digest.empty ? "empty" : undefined;
-			if (skipped !== undefined) {
-				// A slot that ends after a failed attempt is a failed reminder, not a late one.
-				const failed = skipped === "too_late" && (entry?.attempts ?? 0) > 0;
-				entries[key] = {
-					...entry,
-					skipped: failed ? "failed" : skipped,
-					skippedAt: now,
-					snapshotId: focus.snapshotId,
-				};
-				if (failed)
-					results.set(channel, {
-						channel,
-						status: "failed",
-						code: entry?.lastError ?? "failed",
-						attempts: entry?.attempts,
-						final: true,
-					});
-				else skip(skipped);
-				continue;
-			}
-			if (
-				entry?.lastAttemptAt !== undefined &&
-				Math.abs(at.getTime() - Date.parse(entry.lastAttemptAt)) < options.retryGapMs
-			) {
-				skip("retry_wait");
-				continue;
-			}
-			entries[key] = { ...entry, snapshotId: focus.snapshotId, inFlight: clock().toISOString() };
-			toSend.push(channel);
+	const results = new Map<ReminderChannel, ReminderChannelResult>();
+	let fault: string | undefined;
+	for (const channel of channels) {
+		// The state could not be used for an earlier channel. When in doubt, nothing more is sent.
+		if (fault !== undefined) {
+			results.set(channel, { channel, status: "failed", code: fault });
+			continue;
 		}
-		// A state file that cannot be written would let the next run send again. Find that out before a send.
-		if (!save(entries)) return "state_unwritable" as const;
-		return { results, toSend };
-	});
-	if (!decided.held) return failAll(decided.code);
-	if (typeof decided.value === "string") return failAll(decided.value);
-	const { results, toSend } = decided.value;
+		const key = reminderKey(day, slot, channel);
+		const attempt = randomUUID();
+		const skip = (reason: ReminderSkipReason): ReminderChannelResult => ({ channel, status: "skipped", reason });
 
-	// Step 2, with no lock: send.
-	const outcomes = new Map<ReminderChannel, ReminderSendOutcome>();
-	for (const channel of toSend) outcomes.set(channel, await send(channel, late));
+		// Step 1, under the lock: decide for this channel, and mark the key when it will be sent.
+		const decided = await withStateLock(input.stateFile, options.lockWaitMs, () => {
+			const loaded = load();
+			if (Result.isFailure(loaded)) return "state_unreadable" as const;
+			const entries: Record<string, ReminderStateEntry> = { ...loaded.success.entries };
+			const entry = entries[key];
+			/** The result of a channel that is not sent. `undefined`: the key has the mark of this send. */
+			const decide = (): ReminderChannelResult | undefined => {
+				if (entry?.sentAt !== undefined) return skip("already_sent");
+				if (entry?.skipped !== undefined) return skip(entry.skipped === "failed" ? "gave_up" : "already_skipped");
+				if (entry?.inFlight !== undefined) {
+					// The clock is read now, with the lock held: `at` can be minutes old.
+					const age = Math.abs(clock().getTime() - Date.parse(entry.inFlight));
+					if (age <= REMINDER_IN_FLIGHT_STALE_MS) return skip("in_progress");
+					// The send started and never recorded an outcome. It may have been delivered, also when an
+					// earlier attempt of the key was refused: that refusal says nothing about this try. The ID
+					// of the send stays, so that the send can still record its real outcome.
+					const { inFlight, ...rest } = entry;
+					entries[key] = { ...rest, sentAt: inFlight, sent: "unconfirmed", lastError: "interrupted" };
+					return { channel, status: "unconfirmed", code: "interrupted", recorded: true };
+				}
+				const skipped =
+					timing === "too_late" ? "too_late" : slot === "midday" && digest.empty ? "empty" : undefined;
+				if (skipped !== undefined) {
+					// A slot that ends after a failed attempt is a failed reminder, not a late one.
+					const failed = skipped === "too_late" && (entry?.attempts ?? 0) > 0;
+					entries[key] = {
+						...entry,
+						skipped: failed ? "failed" : skipped,
+						skippedAt: now,
+						snapshotId: focus.snapshotId,
+					};
+					return failed
+						? {
+								channel,
+								status: "failed",
+								code: entry?.lastError ?? "failed",
+								attempts: entry?.attempts,
+								final: true,
+							}
+						: skip(skipped);
+				}
+				if (
+					entry?.lastAttemptAt !== undefined &&
+					Math.abs(at.getTime() - Date.parse(entry.lastAttemptAt)) < options.retryGapMs
+				)
+					return skip("retry_wait");
+				entries[key] = { ...entry, snapshotId: focus.snapshotId, inFlight: clock().toISOString(), attempt };
+				return undefined;
+			};
+			const unsent = decide();
+			// A state file that cannot be written would let the next run send again. Find that out before a send.
+			if (!save(entries)) return "state_unwritable" as const;
+			return { unsent };
+		});
+		const decision = decided.held ? decided.value : decided.code;
+		if (typeof decision === "string") {
+			fault = decision;
+			results.set(channel, { channel, status: "failed", code: decision });
+			continue;
+		}
+		if (decision.unsent !== undefined) {
+			results.set(channel, decision.unsent);
+			continue;
+		}
 
-	// Step 3, under the lock again: record each outcome.
-	if (toSend.length > 0) {
+		// Step 2, with no lock: send.
+		const outcome = await send(channel, late);
+
+		// Step 3, under the lock again: record the outcome.
 		const record = () =>
 			withStateLock(input.stateFile, options.lockWaitMs, () => {
 				const loaded = load();
 				if (Result.isFailure(loaded)) return undefined;
 				const entries: Record<string, ReminderStateEntry> = { ...loaded.success.entries };
-				const finals = new Map<ReminderChannel, { readonly attempts: number; readonly final: boolean }>();
-				for (const channel of toSend) {
-					const key = reminderKey(day, slot, channel);
-					const outcome = outcomes.get(channel)!;
-					const { inFlight: _inFlight, ...previous } = entries[key] ?? { snapshotId: focus.snapshotId };
-					const mark = late ? { late: true as const } : {};
-					if (outcome.ok) {
-						entries[key] = { sentAt: now, snapshotId: focus.snapshotId, ...mark };
-					} else if (outcome.delivery === "unknown") {
+				const current = entries[key];
+				// The entry has the mark of this send, or the `unconfirmed` that another call made from that mark.
+				const own = current?.attempt === attempt;
+				const { inFlight: _inFlight, attempt: _attempt, ...previous } = current ?? { snapshotId: focus.snapshotId };
+				const mark = late ? { late: true as const } : {};
+				if (outcome.ok) {
+					entries[key] = { sentAt: now, snapshotId: focus.snapshotId, ...mark };
+				} else if (outcome.delivery === "unknown") {
+					// An outcome that is not of this send stays.
+					if (own || !reminderEntryIsFinal(current))
 						entries[key] = {
 							...previous,
 							sentAt: now,
@@ -767,30 +833,30 @@ export const sendDigest = async (input: SendDigestInput): Promise<SendDigestResu
 							lastError: outcome.code,
 							...mark,
 						};
-					} else {
-						const attempts = (previous.attempts ?? 0) + 1;
-						const final = attempts >= options.attemptsMax;
-						entries[key] = {
-							...previous,
-							snapshotId: focus.snapshotId,
-							attempts,
-							lastAttemptAt: now,
-							lastError: outcome.code,
-							...(final ? { skipped: "failed" as const, skippedAt: now } : {}),
-						};
-						finals.set(channel, { attempts, final });
-					}
+				} else if (own) {
+					// This send certainly delivered nothing. An `unconfirmed` that another call made from the
+					// old mark of this send said only that the outcome was not known: it goes.
+					const { sentAt: _sentAt, sent: _sent, ...kept } = previous;
+					const attempts = (kept.attempts ?? 0) + 1;
+					const final = attempts >= options.attemptsMax;
+					entries[key] = {
+						...kept,
+						snapshotId: focus.snapshotId,
+						attempts,
+						lastAttemptAt: now,
+						lastError: outcome.code,
+						...(final ? { skipped: "failed" as const, skippedAt: now } : {}),
+					};
+					return save(entries) ? { attempts, final } : undefined;
 				}
-				return save(entries) ? finals : undefined;
+				// A refused send whose mark is gone changes nothing: the entry is of another send, or of none.
+				return save(entries) ? {} : undefined;
 			});
 		let recorded = await record();
 		// A mark that stays would later count as "may have been delivered". For a send that certainly
 		// delivered nothing that would lose the reminder, so the record step is tried again when the lock
 		// stayed held or the state could not be read or written. The mark is never cleared in another way.
-		const refused = toSend.some((channel) => {
-			const outcome = outcomes.get(channel)!;
-			return !outcome.ok && outcome.delivery === "none";
-		});
+		const refused = !outcome.ok && outcome.delivery === "none";
 		for (let tries = 1; refused && tries < REMINDER_RECORD_TRIES; tries += 1) {
 			if (recorded.held) {
 				if (recorded.value !== undefined) break;
@@ -799,26 +865,23 @@ export const sendDigest = async (input: SendDigestInput): Promise<SendDigestResu
 			}
 			recorded = await record();
 		}
-		const finals = recorded.held ? recorded.value : undefined;
-		for (const channel of toSend) {
-			const outcome = outcomes.get(channel)!;
-			if (outcome.ok) results.set(channel, { channel, status: "sent", late, recorded: finals !== undefined });
-			else if (outcome.delivery === "unknown")
-				results.set(channel, {
-					channel,
-					status: "unconfirmed",
-					code: outcome.code,
-					recorded: finals !== undefined,
-				});
-			else
-				results.set(channel, {
-					channel,
-					status: "failed",
-					// The attempt could not be recorded. The code says so, and the next run can try again.
-					code: finals === undefined ? "state_busy" : outcome.code,
-					...finals?.get(channel),
-				});
-		}
+		const written = recorded.held ? recorded.value : undefined;
+		if (outcome.ok) results.set(channel, { channel, status: "sent", late, recorded: written !== undefined });
+		else if (outcome.delivery === "unknown")
+			results.set(channel, {
+				channel,
+				status: "unconfirmed",
+				code: outcome.code,
+				recorded: written !== undefined,
+			});
+		else
+			results.set(channel, {
+				channel,
+				status: "failed",
+				// The attempt could not be recorded. The code says so, and the next run can try again.
+				code: written === undefined ? "state_busy" : outcome.code,
+				...written,
+			});
 	}
 	return result(channels.flatMap((channel) => results.get(channel) ?? []));
 };

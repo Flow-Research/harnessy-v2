@@ -699,6 +699,97 @@ it("holds the next write until a change that was sent on a hidden page has its a
 	expect(rowOf(T.today)).toBeDefined();
 });
 
+it("sends a second Done only after the Done that was sent on a hidden page is accepted", async () => {
+	const writes: Array<() => void> = [];
+	const fake = portal(richStore(), { gate: () => new Promise<void>((resolve) => writes.push(resolve)) });
+	await render(fake.client);
+	let visibility = "hidden";
+	Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+	onTestFinished(() => {
+		delete (document as { visibilityState?: unknown }).visibilityState;
+	});
+	const hide = (state: string) =>
+		act(async () => {
+			visibility = state;
+			document.dispatchEvent(new Event("visibilitychange"));
+		});
+	// The first Done is on its way with no answer. The page is not busy, so the user marks a second row.
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	await hide("hidden");
+	await hide("visible");
+	await click(inRow(T.today, `Mark ${T.today} done`));
+	expect(rowOf(T.today)).toBeUndefined();
+	// The page is hidden again: the second Done waits for the answer of the first one.
+	await hide("hidden");
+	await act(async () => {
+		await new Promise((resolve) => setTimeout(resolve, 50));
+	});
+	expect(fake.sent).toEqual([{ body: { action: "complete", id: taskId(1) }, keepalive: true }]);
+	expect(rowOf(T.today)).toBeUndefined();
+	// The first Done is accepted: the second one goes at once, in the way that outlives the page.
+	await act(async () => writes.shift()!());
+	await waitFor(() => expect(fake.sent).toHaveLength(2));
+	expect(fake.sent[1]).toEqual({ body: { action: "complete", id: taskId(2) }, keepalive: true });
+	await act(async () => writes.shift()!());
+	await waitFor(() => expect(fake.item(2).status).toBe("done"));
+	expect(fake.sent).toHaveLength(2);
+});
+
+it("does not send a second Done, and says so, when the Done before it is refused", async () => {
+	const writes: Array<() => void> = [];
+	const fake = portal(richStore(), {
+		gate: () => new Promise<void>((resolve) => writes.push(resolve)),
+		refuse: (body) => (body.id === taskId(1) ? "Refused." : undefined),
+	});
+	await render(fake.client);
+	let visibility = "hidden";
+	Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+	onTestFinished(() => {
+		delete (document as { visibilityState?: unknown }).visibilityState;
+	});
+	const hide = (state: string) =>
+		act(async () => {
+			visibility = state;
+			document.dispatchEvent(new Event("visibilitychange"));
+		});
+	const alert = () => container.querySelector('.focus [role="alert"]')?.textContent;
+	// Each way to send the second Done: the end of its Undo time, a hidden page, and another write.
+	const ways: ReadonlyArray<() => Promise<void>> = [
+		() =>
+			act(async () => {
+				await vi.advanceTimersByTimeAsync(FOCUS_UNDO_MS + 50);
+			}),
+		() => hide("hidden"),
+		() => click(inRow(T.unconfirmed, "Fri 4 Dec unconfirmed")),
+	];
+	for (const sendSecond of ways) {
+		const before = fake.sent.length;
+		await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+		await hide("hidden");
+		await hide("visible");
+		expect(fake.sent).toHaveLength(before + 1);
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		await click(inRow(T.today, `Mark ${T.today} done`));
+		await sendSecond();
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(50);
+		});
+		vi.useRealTimers();
+		expect(fake.sent).toHaveLength(before + 1);
+		expect(rowOf(T.today)).toBeUndefined();
+		// The first Done is refused. The second one is not sent: its row is back, and the page says so.
+		await act(async () => writes.shift()!());
+		await waitFor(() => expect(alert()).toBe("Refused. Your other change was not sent."));
+		await waitFor(() => expect(rowOf(T.today)).toBeDefined());
+		expect(rowOf(T.overdue)).toBeDefined();
+		expect((inRow(T.today, `Mark ${T.today} done`) as HTMLButtonElement).disabled).toBe(false);
+		expect(container.querySelector(".focus-notice")).toBeNull();
+		expect(fake.sent).toHaveLength(before + 1);
+		expect(fake.item(2).status).toBe("todo");
+		expect(fake.item(13).dueAuthority).toBe("candidate");
+	}
+});
+
 it("sends the waiting change when the Focus tab or the Tasks screen is left", async () => {
 	const fake = portal(richStore());
 	await render(fake.client);

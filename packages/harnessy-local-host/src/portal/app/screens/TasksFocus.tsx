@@ -60,7 +60,12 @@ export interface PendingCommit {
 	readonly body: Body;
 	/** The text beside the Undo control. */
 	readonly text: string;
+	/** Called when the commit is not sent, because a commit before it was refused. */
+	readonly unsent?: () => void;
 }
+
+/** What the error says after it when a held Done or Drop was not sent. The Tasks screen adds the same words. */
+const FOCUS_UNSENT = "Your other change was not sent.";
 
 /**
  * Hold one Done or Drop for `FOCUS_UNDO_MS` before it is sent, so Undo has nothing to take back.
@@ -72,6 +77,10 @@ export interface PendingCommit {
  *   already on its way have an answer, and to false when one of them was refused.
  * - When the page is hidden or closed, or the Tasks screen goes away, the held commit is sent with
  *   `leave`, which must not need the page to stay open.
+ * - One rule of order for the Undo time, a hidden page and `flush`: a commit is sent only after each
+ *   commit that is already on its way was accepted. When one of them is refused, the commit is not
+ *   sent: its row comes back and its `unsent` is called. On a hidden page the commit follows the
+ *   answer of the earlier one, so it goes with `leave` as soon as that one is accepted.
  *
  * `send` and `leave` must resolve only after the list was read again. `hidden` is the held row and
  * each row whose write is on its way: a row is in it from the moment its commit is held until the
@@ -113,13 +122,22 @@ export const usePendingCommit = (
 	/** Each commit that is sent and has no answer yet. `flush` waits for all of them. */
 	const flying = useRef(new Set<Promise<boolean>>());
 	const deliver = (commit: PendingCommit, run: (body: Body) => Promise<boolean>): Promise<boolean> => {
-		const sent: Promise<boolean> = run(commit.body)
-			.catch(() => false)
-			.then((saved) => {
-				flying.current.delete(sent);
-				settled(commit.id);
-				return saved;
-			});
+		const earlier = [...flying.current];
+		const go = () => run(commit.body).catch(() => false);
+		// With nothing on its way the write starts now: a page that closes runs no later step.
+		const answer =
+			earlier.length === 0
+				? go()
+				: Promise.all(earlier).then((saved) => {
+						if (!saved.includes(false)) return go();
+						commit.unsent?.();
+						return false;
+					});
+		const sent: Promise<boolean> = answer.then((saved) => {
+			flying.current.delete(sent);
+			settled(commit.id);
+			return saved;
+		});
 		flying.current.add(sent);
 		return sent;
 	};
@@ -826,6 +844,10 @@ export const FocusView = ({
 	const [showAll, setShowAll] = useState(false);
 	const [toggled, setToggled] = useState<Readonly<Partial<Record<FocusGroupId, boolean>>>>({});
 	const [notice, setNotice] = useState<Notice | null>(null);
+	/** A held Done or Drop was not sent, because the one before it was refused. The error says so. */
+	const [unsent, setUnsent] = useState(false);
+	const shownError =
+		error === undefined || !unsent || error.endsWith(FOCUS_UNSENT) ? error : `${error} ${FOCUS_UNSENT}`;
 	const [help, setHelp] = useState(false);
 	const pane = useRef<HTMLDivElement>(null);
 	const lastIndex = useRef(0);
@@ -884,6 +906,7 @@ export const FocusView = ({
 		setCursor(leaves ? undefined : row.id);
 		setMenu(null);
 		setNotice(null);
+		setUnsent(false);
 		if ((await act(bodies)) && after !== undefined) setNotice(after);
 	};
 	/** Take the row off the page now and hold its write until the Undo time ends. */
@@ -891,7 +914,8 @@ export const FocusView = ({
 		setCursor(undefined);
 		setMenu(null);
 		setNotice(null);
-		onCommit({ id: row.id, body, text });
+		setUnsent(false);
+		onCommit({ id: row.id, body, text, unsent: () => setUnsent(true) });
 	};
 	const closeDetail = () => {
 		const id = detail?.id;
@@ -1091,9 +1115,9 @@ export const FocusView = ({
 					) : null}
 				</div>
 			)}
-			{error !== undefined && detailEntry === undefined ? (
+			{shownError !== undefined && detailEntry === undefined ? (
 				<p className="form-error" role="alert">
-					{error}
+					{shownError}
 				</p>
 			) : null}
 			<div className={detailEntry === undefined ? "focus-layout" : "focus-layout split"}>
@@ -1220,7 +1244,7 @@ export const FocusView = ({
 								wide={wide}
 								writable={writable}
 								busy={busy}
-								error={error}
+								error={shownError}
 								on={on}
 								onClose={closeDetail}
 								editForm={editForm}

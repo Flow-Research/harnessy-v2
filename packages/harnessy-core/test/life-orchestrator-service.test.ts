@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { NodeServices } from "@effect/platform-node";
-import { afterEach, describe, expect, it } from "@effect/vitest";
+import { afterEach, describe, expect, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
 import { HarnessError } from "../src/errors.ts";
@@ -32,6 +32,7 @@ const makeRoot = () => {
 };
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -72,6 +73,119 @@ if "--publish-preview" in args:
     raise SystemExit(0)
 raise SystemExit(2)
 `;
+
+/** Fails the first `failures` preview attempts with `stderr`, then behaves as {@link dailyFixture}. */
+const failingPreviewFixture = (failures: number, stderr: string) => `import os as _os
+import pathlib as _pathlib
+import sys as _sys
+
+_life = _pathlib.Path(_os.environ["AGENTS_LIFE_DIR"])
+_life.mkdir(parents=True, exist_ok=True)
+for _flag, _name in (("--preview-output", "preview-attempts"), ("--publish-preview", "publish-attempts")):
+    if _flag in _sys.argv:
+        _count = _life / _name
+        _attempt = int(_count.read_text()) + 1 if _count.exists() else 1
+        _count.write_text(str(_attempt))
+        if _flag == "--preview-output" and _attempt <= ${failures}:
+            _sys.stderr.write(${JSON.stringify(stderr)})
+            raise SystemExit(1)
+${dailyFixture}`;
+
+const timeoutStderr = [
+	"Collecting state...",
+	"Generating brief with Harnessy AI runner...",
+	"Error: failed to generate brief via Harnessy AI runner",
+	"codex failed: timeout - timed out after 600s",
+	"Error: failed to generate brief",
+	"",
+].join("\n");
+
+const retryLine = "Daily brief: provider attempt 1 of 2 timed out; attempt 2 starts now and is the last.";
+
+const retrySetup = (failures: number, stderr: string) => {
+	const root = makeRoot();
+	const project = join(root, "project");
+	const scripts = join(root, "compatibility");
+	mkdirSync(project, { recursive: true });
+	mkdirSync(scripts, { recursive: true });
+	writeFileSync(join(scripts, "daily-brief"), failingPreviewFixture(failures, stderr));
+	const settings = resolveLifeOrchestratorSettings({
+		projectRoot: project,
+		homeRoot: root,
+		compatibilityRoot: scripts,
+		user: "test",
+	});
+	const now = new Date("2026-09-08T04:30:00.000Z");
+	const logged = vi.spyOn(globalThis.console, "error").mockImplementation(() => undefined);
+	const run = () =>
+		Effect.runPromise(
+			runLifeDaily(settings, { now }).pipe(Effect.provide(CommandRunner.layer), Effect.provide(NodeServices.layer)),
+		);
+	const attempts = (name: string) => {
+		const path = join(settings.paths.lifeDirectory, name);
+		return existsSync(path) ? Number(readFileSync(path, "utf8")) : 0;
+	};
+	const leftovers = () =>
+		existsSync(settings.paths.reviewDirectory)
+			? readdirSync(settings.paths.reviewDirectory).filter((entry) => entry.endsWith(".md"))
+			: [];
+	return { settings, now, logged, run, attempts, leftovers };
+};
+
+describe("Life Orchestrator daily provider timeout retry", () => {
+	it("publishes one brief and logs one line when the second attempt succeeds", async () => {
+		const { settings, now, logged, run, attempts, leftovers } = retrySetup(1, timeoutStderr);
+
+		const result = await run();
+
+		const canonical = canonicalLifeBriefPath(settings.paths.lifeDirectory, now);
+		expect(result).toMatchObject({ published: true, briefPath: canonical });
+		expect(readFileSync(canonical, "utf8")).toContain("# Daily Brief");
+		expect(attempts("preview-attempts")).toBe(2);
+		expect(attempts("publish-attempts")).toBe(1);
+		expect(leftovers().filter((entry) => entry.endsWith(".generated.md"))).toEqual([]);
+		expect(leftovers()).toHaveLength(1);
+		expect(logged.mock.calls).toEqual([[retryLine]]);
+	});
+
+	it("fails with the unchanged compatibility error after two timeouts", async () => {
+		const { settings, now, logged, run, attempts, leftovers } = retrySetup(2, timeoutStderr);
+
+		const failure = await run().then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+
+		expect(failure).toMatchObject({
+			code: "compatibility_failed",
+			message: `Daily preview compatibility adapter failed: ${timeoutStderr.trim()}`,
+		});
+		expect(attempts("preview-attempts")).toBe(2);
+		expect(attempts("publish-attempts")).toBe(0);
+		expect(existsSync(canonicalLifeBriefPath(settings.paths.lifeDirectory, now))).toBe(false);
+		expect(leftovers()).toEqual([]);
+		expect(logged.mock.calls).toEqual([[retryLine]]);
+		const ledger = await Effect.runPromise(LifeReadingLedger.open(settings.paths.databasePath));
+		try {
+			expect(await Effect.runPromise(ledger.counts())).toMatchObject({ reserved: 0 });
+		} finally {
+			ledger.close();
+		}
+	});
+
+	it.each([
+		["an authentication failure", "codex failed: auth - Provider authentication failed.\n"],
+		["a mixed fallback failure", "codex failed: timeout - timed out after 600s\nclaude failed: cli_error - exit 1\n"],
+		["output with no provider failure line", "Error: collect-state timed out after 180s\n"],
+	])("does not retry %s", async (_name, stderr) => {
+		const { logged, run, attempts } = retrySetup(1, stderr);
+
+		await expect(run()).rejects.toThrow(`Daily preview compatibility adapter failed: ${stderr.trim()}`);
+		expect(attempts("preview-attempts")).toBe(1);
+		expect(attempts("publish-attempts")).toBe(0);
+		expect(logged).not.toHaveBeenCalled();
+	});
+});
 
 describe("Life Orchestrator daily service", () => {
 	it("backfills only briefs with confirmed journal delivery markers", () => {
