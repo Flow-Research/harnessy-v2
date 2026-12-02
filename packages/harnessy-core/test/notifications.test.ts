@@ -1157,6 +1157,9 @@ describe("task content", () => {
 			),
 		).toBe("see ~/notes and <path>\ntoken=<redacted> for https://example.com\nhidden bell");
 		expect(cleanLines("a\nb\nc\nd", 2, 900)).toBe("a\nb");
+		// A text with no visible line gives an empty body.
+		expect(cleanLines("", 10, 900)).toBe("");
+		expect(cleanLines("\n  \r\n", 10, 900)).toBe("");
 		// Whole lines are dropped from the end. The first line is cut only when it alone is too long.
 		expect(cleanLines(`${"x".repeat(10)}\n${"y".repeat(10)}`, 10, 15)).toBe("x".repeat(10));
 		const cut = cleanLines("é".repeat(600), 10, 900);
