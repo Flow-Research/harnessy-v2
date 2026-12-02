@@ -124,6 +124,7 @@ jobs:
         uses: ./.github/actions/harnessy-ci-setup
         with:
           test-runtime: 'true'
+          bun-cache: 'false'
 
       - name: Audit root dependencies
         run: npm run audit:root
@@ -259,6 +260,7 @@ jobs:
         uses: ./.github/actions/harnessy-ci-setup
         with:
           test-runtime: 'true'
+          bun-cache: 'false'
 
       - name: Build
         run: npm run build

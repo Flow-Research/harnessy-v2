@@ -34,7 +34,7 @@ jobs:
           cache: npm
 
       - name: Install dependencies without lifecycle scripts
-        run: npm ci --ignore-scripts --no-audit --no-fund
+        run: bash scripts/ci-retry.sh npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Create evidence directory
         run: mkdir -p .security-sweep-output
@@ -72,7 +72,7 @@ jobs:
 
       - name: Install Executor dependencies without lifecycle scripts
         working-directory: executor
-        run: bun install --frozen-lockfile --ignore-scripts
+        run: bash ../scripts/ci-retry.sh bun install --frozen-lockfile --ignore-scripts
 
       - name: Create evidence directory
         run: mkdir -p .security-sweep-output
