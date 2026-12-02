@@ -254,15 +254,19 @@ export class SessionClient {
 		return this.#request("/v1/links/action", "POST", JSON.stringify(body));
 	}
 
-	async taskAction(body: Record<string, unknown>): Promise<ApiResult> {
-		return this.#request("/v1/tasks/action", "POST", JSON.stringify(body));
+	/**
+	 * `keepalive` lets the browser finish the request after the page is hidden or closed. Use it
+	 * only for a change that must not be lost when the user leaves.
+	 */
+	async taskAction(body: Record<string, unknown>, options: { readonly keepalive?: boolean } = {}): Promise<ApiResult> {
+		return this.#request("/v1/tasks/action", "POST", JSON.stringify(body), options.keepalive === true);
 	}
 
 	async terminalAction(body: Record<string, unknown>): Promise<ApiResult> {
 		return this.#request("/v1/terminal/action", "POST", JSON.stringify(body));
 	}
 
-	async #request(path: string, method: "GET" | "POST", body = "{}"): Promise<ApiResult> {
+	async #request(path: string, method: "GET" | "POST", body = "{}", keepalive = false): Promise<ApiResult> {
 		const session = this.session();
 		if (session === undefined) return { kind: "signed_out" };
 		try {
@@ -273,6 +277,7 @@ export class SessionClient {
 					...(method === "POST" ? { "Content-Type": "application/json" } : {}),
 				},
 				...(method === "POST" ? { body } : {}),
+				...(keepalive ? { keepalive: true } : {}),
 				credentials: this.#env.remote ? "same-origin" : "omit",
 				cache: "no-store",
 				redirect: "error",

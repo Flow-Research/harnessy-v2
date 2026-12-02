@@ -13,6 +13,7 @@ import {
 	extractBriefTasks,
 	type FathomAccountsData,
 	type FathomSummary,
+	type FocusData,
 	guardTile,
 	type LaunchdProbe,
 	LIFE_BRIEF_DAYS,
@@ -43,6 +44,7 @@ import {
 	type WaitingData,
 } from "@harnessy/core/read-model";
 import {
+	buildFocus,
 	defaultQueuePath,
 	defaultRejectedPath,
 	lagosCalendarDate,
@@ -51,8 +53,10 @@ import {
 	readQueue,
 	readRejected,
 	recentSafetyCopies,
+	resolveOwnerNames,
 	TaskRefused,
 	type TasksState,
+	type TasksStore,
 	type TasksSyncConfig,
 } from "@harnessy/core/tasks";
 import {
@@ -246,6 +250,58 @@ export const readTaskSync = (
 					},
 		lastError: unreadable === undefined ? (status?.read() ?? null) : { code: unreadable, at: now.toISOString() },
 		revision,
+	};
+};
+
+/**
+ * The focus view of the stored items at `now`. The owner names come from the sync settings, then
+ * from `HARNESSY_TASKS_OWNER_NAMES`, then from the login name, as the digest command reads them.
+ * Sync settings that cannot be read count as absent. The result is what `buildFocus` returns,
+ * without the fields that only the digest uses.
+ */
+export const readTaskFocus = (
+	store: TasksStore,
+	now: Date,
+	config: (() => TasksSyncConfig | undefined) | undefined,
+	env: NodeJS.ProcessEnv,
+	list: TaskListData,
+): FocusData => {
+	let settings: TasksSyncConfig | undefined;
+	try {
+		settings = config?.();
+	} catch {
+		settings = undefined;
+	}
+	const owner = resolveOwnerNames({ ...(settings === undefined ? {} : { config: settings }), env });
+	const built = buildFocus(store, now, { ownerNames: owner.names, ownerNamesSource: owner.source });
+	return {
+		snapshotId: built.snapshotId,
+		revision: built.revision,
+		day: built.day,
+		policyVersion: built.policyVersion,
+		evaluatedAt: built.evaluatedAt,
+		ownerNamesSource: built.ownerNamesSource,
+		warnings: [...built.warnings],
+		groups: {
+			overdue: [...built.groups.overdue],
+			dueToday: [...built.groups.dueToday],
+			chase: [...built.groups.chase],
+			nextUp: [...built.groups.nextUp],
+			needsAttention: [...built.groups.needsAttention],
+			new: [...built.groups.new],
+			waiting: [...built.groups.waiting],
+			later: [...built.groups.later],
+		},
+		counts: { ...built.counts },
+		// The same rows as the Mine tab shows with Other sources on, less the stored ones.
+		otherSources: list.tasks.filter(
+			(task) =>
+				!task.inStore &&
+				task.mine &&
+				task.status !== "done" &&
+				task.status !== "dropped" &&
+				task.status !== "waiting",
+		).length,
 	};
 };
 
@@ -449,15 +505,20 @@ export const createPortalSources = (options: PortalSourceOptions): PortalSources
 			});
 			if (tile.state !== "ok") return { tasks: tile };
 			let list = tile.data!;
+			let focus: FocusData | undefined;
 			if (options.tasks !== undefined) {
 				try {
+					const store = options.tasks.read();
 					list = mergeTasks({
 						derived: list,
-						store: options.tasks.read(),
+						store,
 						today: lagosCalendarDate(now),
 						now,
 						ownerNames: user === undefined ? [] : [user],
 					});
+					// The focus view ranks the stored items only. A row that exists only as a line in a
+					// Markdown file has no store fields to rank; the page counts those rows apart.
+					focus = readTaskFocus(store, now, options.tasksSync, options.env, list);
 				} catch {
 					/* A malformed store is reported as a source; derived tasks still show. */
 				}
@@ -466,7 +527,17 @@ export const createPortalSources = (options: PortalSourceOptions): PortalSources
 				options.tasks === undefined
 					? {}
 					: { sync: readTaskSync(options.tasks, now, options.tasksSync, options.tasksSyncStatus) };
-			return { tasks: { ...tile, data: { ...list, tasks: [...taskChanges.apply(list.tasks, now)], ...sync } } };
+			return {
+				tasks: {
+					...tile,
+					data: {
+						...list,
+						tasks: [...taskChanges.apply(list.tasks, now)],
+						...sync,
+						...(focus === undefined ? {} : { focus }),
+					},
+				},
+			};
 		},
 		jobs: async () => {
 			const now = options.clock();

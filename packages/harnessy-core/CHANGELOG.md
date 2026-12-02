@@ -50,6 +50,12 @@
   `PULL_REQUEST_TEMPLATE.md`, filling the sections it can answer and keeping
   the rest for the reviewer, so the PR template check passes
   ([#154](https://github.com/Flow-Research/harnessy-v2/issues/154)).
+- `harnessy jarvis tasks priority` scores a task that has no reviewed evidence
+  from its stored owner, due date, importance, source and age, and applies its
+  stored pin. Before, each such task got rank 10000 with an unknown owner.
+  Reviewed evidence still replaces the stored facts for its task, and
+  `--apply` still refuses to write while an open task has no reviewed
+  evidence. `--owner-names` gives the names that mean "me".
 - The task store reader accepts an item without the nine optional fields and
   keeps small primitive keys that it does not know. A read does not rewrite
   the file. The tasks service sends the nine fields on every item, so a
@@ -225,6 +231,18 @@
   reports `accepted` (exit 0), or `rejected` or `needs_revision` (exit 2),
   records the decision so a re-run neither asks again nor notifies again, and
   reports `submitted` as before while the review is open.
+- `harnessy jarvis tasks focus` prints the open stored tasks in eight ranked
+  groups: overdue, due today, chase, next up, needs attention, new, waiting
+  and later. Each open item that is not snoozed is in one group. Each row has
+  a fixed reason code and a short reason phrase. `harnessy jarvis tasks
+  digest --slot morning|midday|evening|now` prints the reminder text for one
+  time of the day, as plain text or JSON, with a `push` title and body for a
+  later phone notification. The two commands sync first, like `tasks list`,
+  and send no notification. They always report a failed sync, a sync config
+  that is not valid and owner names that are not set, and they fail when
+  there is no task store. The names that mean "me" come from the first of `--owner-names`,
+  `ownerNames` in the task sync config, `HARNESSY_TASKS_OWNER_NAMES` and the
+  login name. See "Focus and digest" in `docs/tasks-local-store.md`.
 - `harnessy jarvis tasks edit`, `snooze`, `chased`, `pin` and `unpin` change
   one stored task. They write to the hosted store first and queue the change
   when it is not reachable. The tasks service adds `POST /v1/tasks/edit` and
@@ -265,6 +283,32 @@
   the entry again after a failure, so the store keeps one item.
 - Each stored row of the tasks tile has `createdAt` and the nine optional
   task fields.
+- The portal Tasks page opens on a new Focus tab. It shows the stored items
+  in the groups of `buildFocus`, in its order: Overdue, Due today, Chase, Next
+  up, Needs a date or an owner and New since yesterday, with Waiting on others
+  and Later closed below them. The header shows four counts (Overdue, Due
+  today, To chase, Open for me). A row shows the owner, the due date ("late" or
+  "unconfirmed" in words), the age, the source and the reason. The old tabs
+  are unchanged.
+- A Focus row can be marked done or dropped, snoozed until tomorrow or
+  Monday, dated, delegated and marked as chased. One click confirms a captured
+  date. The detail also pins an item to the top for 7 days and sets its
+  importance (I1 to I4). Each action uses the existing `complete`, `outcome`
+  and `edit` actions of the portal.
+- Done and Drop on the Focus tab are sent after 6 seconds. Undo in that time
+  sends nothing. Another change, a sync, another tab or screen, and a hidden
+  or closed page send the waiting change immediately. The row stays hidden
+  until the page shows the list that it read after the change. The key `z`
+  is Undo while the notice shows.
+- The Focus tab has keys: `j`/`k` or the arrow keys, Enter, `x`, `s` then `t`
+  or `m`, `d`, `a`, `c`, `#`, `e`, `n` and `?`. They are off while a field has
+  the focus. An action key runs one time for each press and needs a cursor
+  that you put on a row. Below 760 px the rows are cards, each group can
+  close, and the detail opens as a sheet.
+- The tasks tile of the portal has an optional `focus` object (`FocusSchema`
+  in the read model). Rows that exist only in Markdown files are not in it;
+  `otherSources` counts those that are yours, open and not waiting. The portal reads a cached tasks response again
+  when the store file or the Lagos calendar day changes.
 
 ### Fixed
 
@@ -320,3 +364,7 @@
   workspace also moves `ip-address` to 10.7.4 (GHSA-rxp7-6hxx-x8q5), and the
   Executor moves `dompurify` to 3.4.17 (GHSA-cg2g-xh64-v4q7,
   GHSA-mrv2-3pqr-j5jr, GHSA-c6gr-qvv4-5v3f).
+- The Tasks page showed the list of a read that started before a change for
+  up to 30 seconds. The read after a change now waits for a read that is in
+  progress and then reads again, and the page stays busy until that list is
+  shown.

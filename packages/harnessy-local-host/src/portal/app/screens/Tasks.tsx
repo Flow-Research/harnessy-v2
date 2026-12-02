@@ -1,5 +1,7 @@
 /**
- * Tasks: today's brief items and native store items first; reminders, the
+ * Tasks. The Focus tab comes first: the stored items that need attention, in
+ * ranked groups (see `TasksFocus.tsx`). The other tabs list every task:
+ * today's brief items and native store items first; reminders, the
  * first-week register and project status.md lists sit behind Other sources.
  * Follow-ups (things waiting on someone, or owed to someone) have their own
  * tabs: open follow-ups by priority then due date, and the overdue ones.
@@ -8,10 +10,10 @@
  * the hosted store or queues it. The header shows the sync state. Source
  * Markdown and notes files are never written from here.
  */
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 
 import { CommandChip } from "../components/actions.tsx";
-import { EmptyState, StatusDot, type TabItem, Tabs, type Tone, WithTile } from "../components/primitives.tsx";
+import { EmptyState, Stat, StatusDot, type TabItem, Tabs, type Tone, WithTile } from "../components/primitives.tsx";
 import { ScreenHeader } from "../components/Shell.tsx";
 import type { Task, TaskSync, TasksResponse } from "../lib/api-types.ts";
 import { useResource } from "../lib/data.tsx";
@@ -19,11 +21,19 @@ import { dayLabel, relativeTime, visibleTitle } from "../lib/format.ts";
 import { usePhoneLayout } from "../lib/media.ts";
 import { routeHref } from "../lib/router.ts";
 import type { SessionClient } from "../lib/session.ts";
+import { dueChoices, lagosToday } from "../lib/task-days.ts";
+import { FocusView, focusHeaderCounts, usePendingCommit } from "./TasksFocus.tsx";
 import "./tasks.css";
 
+export { dueChoices, lagosToday } from "../lib/task-days.ts";
+
+/** A tab that lists tasks with the page's own filters. The Focus tab is not one: it shows what `buildFocus` returns. */
 export type TaskTab = "mine" | "waiting" | "followups" | "overdue" | "project" | "done";
+export type TaskView = "focus" | TaskTab;
 
 export const TASK_TABS: ReadonlyArray<TaskTab> = ["mine", "waiting", "followups", "overdue", "project", "done"];
+/** The route segment that opens a tab with Other sources on (`#/tasks/mine/other`). */
+export const TASK_OTHER_SOURCES = "other";
 
 const STATUS_TONE: Readonly<Record<Task["status"], Tone>> = {
 	todo: "idle",
@@ -34,35 +44,6 @@ const STATUS_TONE: Readonly<Record<Task["status"], Tone>> = {
 };
 
 const open = (task: Task) => task.status !== "done" && task.status !== "dropped";
-
-/** Today's calendar date in Lagos, as YYYY-MM-DD; due dates are Lagos days. */
-export const lagosToday = (now: Date = new Date()): string =>
-	new Intl.DateTimeFormat("en-CA", {
-		timeZone: "Africa/Lagos",
-		year: "numeric",
-		month: "2-digit",
-		day: "2-digit",
-	}).format(now);
-
-/** The calendar day `days` after `day` (YYYY-MM-DD). */
-const dayAfter = (day: string, days: number): string => {
-	const [year, month, date] = day.split("-").map(Number);
-	return new Date(Date.UTC(year!, month! - 1, date! + days)).toISOString().slice(0, 10);
-};
-
-/**
- * The quick due dates, as Lagos days. Friday is the next Friday after `today`,
- * and Next week is the next Monday after `today`.
- */
-export const dueChoices = (today: string): ReadonlyArray<{ readonly label: string; readonly day: string }> => {
-	const weekday = new Date(`${today}T00:00:00.000Z`).getUTCDay();
-	return [
-		{ label: "Today", day: today },
-		{ label: "Tomorrow", day: dayAfter(today, 1) },
-		{ label: "Friday", day: dayAfter(today, (5 - weekday + 7) % 7 || 7) },
-		{ label: "Next week", day: dayAfter(today, (8 - weekday) % 7 || 7) },
-	];
-};
 
 /** The owner as the list shows it. An item from the brief or your own list with no owner is yours. */
 export const ownerText = (task: Task): string =>
@@ -685,13 +666,21 @@ const TaskCard = ({
 const AddForm = ({
 	onAdd,
 	busy,
+	open: openForm,
+	onOpenChange: setOpen,
 }: {
 	/** Resolves to true when the add is confirmed. */
 	onAdd: (body: Record<string, unknown>) => Promise<boolean>;
 	busy: boolean;
+	open: boolean;
+	onOpenChange: (open: boolean) => void;
 }) => {
-	const [openForm, setOpen] = useState(false);
 	const [title, setTitle] = useState("");
+	const titleField = useRef<HTMLInputElement>(null);
+	// The form opens from its button or from the `n` key; both start in the title field.
+	useEffect(() => {
+		if (openForm) titleField.current?.focus();
+	}, [openForm]);
 	// The id of this entry, made at its first submission. A submission that is sent again after a
 	// failure has the same id, so the store keeps one item. A new title is a new entry.
 	const [entryId, setEntryId] = useState<string | undefined>(undefined);
@@ -751,6 +740,7 @@ const AddForm = ({
 			<label className="task-field">
 				<span className="label">Title</span>
 				<input
+					ref={titleField}
 					className="input"
 					value={title}
 					onChange={(event) => {
@@ -830,20 +820,46 @@ const AddForm = ({
 
 export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; client?: SessionClient }) => {
 	const tasks = useResource<TasksResponse>("/v1/tasks");
-	const tab: TaskTab = TASK_TABS.find((id) => id === rest[0]) ?? "mine";
 	const [expanded, setExpanded] = useState<string | undefined>(undefined);
 	const [otherSources, setOtherSources] = useState(false);
+	const [adding, setAdding] = useState(false);
+	// The Focus tab links to the tasks that are not in the store: `#/tasks/mine/other`.
+	const wantsOther = rest[1] === TASK_OTHER_SOURCES;
+	useEffect(() => {
+		if (wantsOther) setOtherSources(true);
+	}, [wantsOther]);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | undefined>(undefined);
+	// The error is about a delayed Done or Drop, not about the row whose detail is open.
+	const [commitFailed, setCommitFailed] = useState(false);
+	// The rows whose Done or Drop is stored while the read after it failed: the list that is shown
+	// is the old one and still has them. They stay away until a later read gives the new list.
+	const [unread, setUnread] = useState<ReadonlyArray<string>>([]);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: `fetchedAt` changes with each new list
+	useEffect(() => {
+		if (tasks.status === "ok") setUnread((ids) => (ids.length === 0 ? ids : []));
+	}, [tasks.status, tasks.fetchedAt]);
 	const toggle = (id: string) => setExpanded(expanded === id ? undefined : id);
 	const phone = usePhoneLayout();
 	const tile = tasks.data?.tiles.tasks;
 	const all = tile?.state === "ok" ? (tile.data?.tasks ?? []) : [];
-	/** Send each change in order, stopping at the first refusal; refresh after any success. */
-	const actAll = (bodies: ReadonlyArray<Record<string, unknown>>): Promise<boolean> => {
+	const focus = tile?.state === "ok" ? tile.data?.focus : undefined;
+	// Focus is the default tab. A portal with no task store has no focus view, so its page opens on Mine.
+	const view: TaskView =
+		TASK_TABS.find((id) => id === rest[0]) ??
+		(rest[0] !== "focus" && tile?.state === "ok" && focus === undefined ? "mine" : "focus");
+	const tab: TaskTab = view === "focus" ? "mine" : view;
+	/**
+	 * Send each change in order, stopping at the first refusal, then read the list again. The page
+	 * stays busy until the new list is shown, so no control can act on a row that the list no longer
+	 * has. After a refusal the answer does not wait for that read. `held` is the row of a delayed
+	 * Done or Drop: when its change is stored and that read fails, the row stays away.
+	 */
+	const sendAll = (bodies: ReadonlyArray<Record<string, unknown>>, held?: unknown): Promise<boolean> => {
 		if (client === undefined) return Promise.resolve(false);
 		setBusy(true);
 		setError(undefined);
+		setCommitFailed(false);
 		const run = async () => {
 			let changed = false;
 			let saved = true;
@@ -862,13 +878,56 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 				if (typeof stored === "string" && typeof body.id === "string" && stored !== body.id)
 					setExpanded((current) => (current === body.id ? stored : current));
 			}
-			setBusy(false);
-			if (changed) tasks.refresh();
+			const shown = (changed ? tasks.refresh() : Promise.resolve(true)).then((read) => {
+				if (!read && saved && typeof held === "string") setUnread((ids) => [...ids, held]);
+				setBusy(false);
+			});
+			if (saved) await shown;
 			return saved;
 		};
 		return run();
 	};
+	// A Done or a Drop on the Focus tab waits for its Undo time. When the page is hidden or closed,
+	// or the screen goes away, it is sent with `keepalive`, which does not need the page to stay.
+	const commit = usePendingCommit(
+		(body) =>
+			sendAll([body], body.id).then((saved) => {
+				if (!saved) setCommitFailed(true);
+				return saved;
+			}),
+		client === undefined
+			? undefined
+			: async (body) => {
+					const result = await client.taskAction(body, { keepalive: true });
+					// The user is away. The alert and the row are there when the user comes back.
+					if (result.kind === "error") {
+						setError(result.message);
+						setCommitFailed(true);
+					}
+					const read = await tasks.refresh();
+					const held = body.id;
+					if (!read && result.kind === "ok" && typeof held === "string") setUnread((ids) => [...ids, held]);
+					return result.kind === "ok";
+				},
+	);
+	/** A waiting Done or Drop goes first, so the store gets the changes in the order the user made them. */
+	const actAll = async (bodies: ReadonlyArray<Record<string, unknown>>): Promise<boolean> => {
+		if (await commit.flush()) return sendAll(bodies);
+		// The waiting change was refused, so the change that the user just made was not sent. Say so.
+		setError((message) => (message === undefined ? message : `${message} Your other change was not sent.`));
+		return false;
+	};
 	const act = (body: Record<string, unknown>) => actAll([body]);
+	// Another tab does not show the Undo control, so the waiting change is sent when the Focus tab is left.
+	const flushPending = useRef(commit.flush);
+	flushPending.current = commit.flush;
+	useEffect(() => {
+		if (view !== "focus") void flushPending.current();
+	}, [view]);
+	const hidden = unread.length === 0 ? commit.hidden : new Set([...commit.hidden, ...unread]);
+	const counts = focus === undefined ? undefined : focusHeaderCounts(focus, hidden);
+	// A row whose Done or Drop waits, is on its way, or is not in a new list yet, is in no tab and in no count.
+	const listed = hidden.size === 0 ? all : all.filter((task) => !hidden.has(task.id));
 	const move = (id: string, direction: -1 | 1) => {
 		// The neighbour is the next stored row you can see in this view and group;
 		// primary rows always sort above other-source rows, so a move never crosses.
@@ -894,8 +953,10 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 		);
 	};
 	return (
-		<div className="screen">
-			<ScreenHeader title="Tasks">
+		<div className="screen task-screen">
+			<ScreenHeader title="Tasks" />
+			{/* On a phone this row stays at the top of the Focus tab while the groups scroll. */}
+			<div className={view === "focus" ? "task-head task-head-pinned" : "task-head"}>
 				{tile?.state === "ok" && tile.data?.sync !== undefined ? (
 					<SyncChip
 						sync={tile.data.sync}
@@ -904,62 +965,150 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 						onSync={client === undefined ? undefined : () => act({ action: "sync" })}
 					/>
 				) : null}
-				{client !== undefined ? <AddForm onAdd={act} busy={busy} /> : null}
-				{/* A refusal for a row with an open detail shows in that detail. */}
-				{error !== undefined && !all.some((task) => task.id === expanded) ? (
+				{view === "focus" && counts !== undefined ? (
+					<div className="stats stats-inline">
+						<Stat value={counts.overdue} label="Overdue" tone={counts.overdue > 0 ? "danger" : undefined} />
+						<Stat value={counts.dueToday} label="Due today" />
+						<Stat value={counts.chase} label="To chase" />
+						<Stat value={counts.mineOpen} label="Open for me" title="stored items, not snoozed" />
+					</div>
+				) : null}
+			</div>
+			<div className="screen-header task-header-actions">
+				{client !== undefined ? <AddForm onAdd={act} busy={busy} open={adding} onOpenChange={setAdding} /> : null}
+				{/*
+				 * A refusal for a row with an open detail shows in that detail. A refused Done or Drop of
+				 * the Focus tab is about another row, so it shows here. The Focus tab shows its own.
+				 */}
+				{error !== undefined && view !== "focus" && (commitFailed || !all.some((task) => task.id === expanded)) ? (
 					<p className="form-error" role="alert">
 						{error}
 					</p>
 				) : null}
-			</ScreenHeader>
-			<Tabs
+				{unread.length > 0 ? (
+					<p className="form-error" role="alert">
+						Your change is saved, but the list could not be read again.{" "}
+						<button type="button" className="button button-sm" onClick={() => void tasks.refresh()}>
+							Read again
+						</button>
+					</p>
+				) : null}
+			</div>
+			<Tabs<TaskView>
 				label="Task views"
-				items={TABS.map((item) => ({ ...item, count: tasksForView(all, item.id, otherSources).length }))}
-				current={tab}
+				items={[
+					{ id: "focus", label: "Focus" },
+					...TABS.map((item) => ({ ...item, count: tasksForView(listed, item.id, otherSources).length })),
+				]}
+				current={view}
 				hrefOf={(id) => routeHref("tasks", id)}
 			/>
-			<div className="task-toolbar">
-				<label className="task-filter">
-					<input
-						type="checkbox"
-						checked={otherSources}
-						onChange={(event) => setOtherSources(event.target.checked)}
-					/>
-					Other sources
-				</label>
-				<p className="banner">
-					Today&apos;s brief and your list come first. Reminders, the first-week register and project status files
-					are under Other sources. Changes are saved to your task list, never to those files.
-				</p>
-			</div>
-			{tasks.status === "loading" ? <p className="muted">Loading</p> : null}
-			<WithTile tile={tile}>
-				{(data) => {
-					const shown = tasksForView(data.tasks, tab, otherSources);
-					const canReorder = tab === "mine" || tab === "waiting";
-					return (
-						<>
-							{shown.length === 0 ? (
-								<EmptyState
-									title={
-										tab === "overdue"
-											? "No overdue follow-ups."
-											: tab === "followups"
-												? "No open follow-ups."
-												: "No tasks here."
-									}
+			{view === "focus" ? (
+				<>
+					{tasks.status === "loading" ? <p className="muted">Loading</p> : null}
+					<WithTile tile={tile}>
+						{(data) =>
+							data.focus === undefined ? (
+								<EmptyState title="The focus view needs the task store.">
+									<p>
+										This portal has no task store that can be read.{" "}
+										<a href={routeHref("tasks", "mine")}>Mine</a> lists the tasks from the source files.
+									</p>
+								</EmptyState>
+							) : (
+								<FocusView
+									focus={data.focus}
+									tasks={listed}
+									writable={client !== undefined}
+									busy={busy}
+									error={error}
+									phone={phone}
+									adding={adding}
+									pending={commit.pending}
+									hidden={hidden}
+									act={actAll}
+									onCommit={commit.start}
+									onUndo={commit.undo}
+									onAdd={() => setAdding(true)}
+									editForm={(task) => (
+										// A saved title, owner or waiting-on text remounts the form, as in the other tabs.
+										<TaskEdit
+											key={`${task.title}\n${task.owner ?? ""}\n${task.waitingOn ?? ""}`}
+											task={task}
+											onAct={act}
+											busy={busy}
+										/>
+									)}
 								/>
-							) : phone ? (
-								<div className="stack-groups">
-									{tab === "project" ? (
-										projectGroups(shown).map((group) => (
-											<section key={group.project === null ? "no-project" : `project:${group.project}`}>
-												<h2 className="stack-group-title">
-													{group.project ?? "No project"}
-													<span className="tab-count"> {group.tasks.length}</span>
-												</h2>
-												<ul className="stack-cards" aria-label={group.project ?? "No project"}>
-													{group.tasks.map((task) => (
+							)
+						}
+					</WithTile>
+				</>
+			) : (
+				<>
+					<div className="task-toolbar">
+						<label className="task-filter">
+							<input
+								type="checkbox"
+								checked={otherSources}
+								onChange={(event) => setOtherSources(event.target.checked)}
+							/>
+							Other sources
+						</label>
+						<p className="banner">
+							Today&apos;s brief and your list come first. Reminders, the first-week register and project status
+							files are under Other sources. Changes are saved to your task list, never to those files.
+						</p>
+					</div>
+					{tasks.status === "loading" ? <p className="muted">Loading</p> : null}
+					<WithTile tile={tile}>
+						{(data) => {
+							const shown = tasksForView(listed, tab, otherSources);
+							const canReorder = tab === "mine" || tab === "waiting";
+							return (
+								<>
+									{shown.length === 0 ? (
+										<EmptyState
+											title={
+												tab === "overdue"
+													? "No overdue follow-ups."
+													: tab === "followups"
+														? "No open follow-ups."
+														: "No tasks here."
+											}
+										/>
+									) : phone ? (
+										<div className="stack-groups">
+											{tab === "project" ? (
+												projectGroups(shown).map((group) => (
+													<section
+														key={group.project === null ? "no-project" : `project:${group.project}`}
+													>
+														<h2 className="stack-group-title">
+															{group.project ?? "No project"}
+															<span className="tab-count"> {group.tasks.length}</span>
+														</h2>
+														<ul className="stack-cards" aria-label={group.project ?? "No project"}>
+															{group.tasks.map((task) => (
+																<TaskCard
+																	key={task.id}
+																	task={task}
+																	expanded={expanded === task.id}
+																	onToggle={() => toggle(task.id)}
+																	client={client}
+																	onAct={act}
+																	onMove={move}
+																	busy={busy}
+																	error={expanded === task.id && !commitFailed ? error : undefined}
+																	canMove={false}
+																/>
+															))}
+														</ul>
+													</section>
+												))
+											) : (
+												<ul className="stack-cards" aria-label="Tasks">
+													{shown.map((task) => (
 														<TaskCard
 															key={task.id}
 															task={task}
@@ -969,118 +1118,111 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 															onAct={act}
 															onMove={move}
 															busy={busy}
-															error={expanded === task.id ? error : undefined}
-															canMove={false}
+															error={expanded === task.id && !commitFailed ? error : undefined}
+															canMove={canReorder && task.inStore}
 														/>
 													))}
 												</ul>
-											</section>
-										))
+											)}
+										</div>
 									) : (
-										<ul className="stack-cards" aria-label="Tasks">
-											{shown.map((task) => (
-												<TaskCard
-													key={task.id}
-													task={task}
-													expanded={expanded === task.id}
-													onToggle={() => toggle(task.id)}
-													client={client}
-													onAct={act}
-													onMove={move}
-													busy={busy}
-													error={expanded === task.id ? error : undefined}
-													canMove={canReorder && task.inStore}
-												/>
-											))}
-										</ul>
-									)}
-								</div>
-							) : (
-								<div className="table-scroll card">
-									<table className="table">
-										<thead>
-											<tr>
-												<th scope="col">
-													<span className="visually-hidden">Done</span>
-												</th>
-												<th scope="col">Task</th>
-												<th scope="col">Owner</th>
-												<th scope="col">Due</th>
-												<th scope="col">Status</th>
-												<th scope="col">Priority</th>
-												<th scope="col">Source</th>
-												<th scope="col">
-													<span className="visually-hidden">Order</span>
-												</th>
-											</tr>
-										</thead>
-										{tab === "project" ? (
-											projectGroups(shown).map((group) => (
-												<tbody key={group.project === null ? "no-project" : `project:${group.project}`}>
-													<tr className="group-row">
-														<th scope="colgroup" colSpan={8}>
-															{group.project ?? "No project"}
-															<span className="tab-count"> {group.tasks.length}</span>
+										<div className="table-scroll card">
+											<table className="table">
+												<thead>
+													<tr>
+														<th scope="col">
+															<span className="visually-hidden">Done</span>
+														</th>
+														<th scope="col">Task</th>
+														<th scope="col">Owner</th>
+														<th scope="col">Due</th>
+														<th scope="col">Status</th>
+														<th scope="col">Priority</th>
+														<th scope="col">Source</th>
+														<th scope="col">
+															<span className="visually-hidden">Order</span>
 														</th>
 													</tr>
-													{group.tasks.map((task) => (
-														<TaskRow
-															key={task.id}
-															task={task}
-															expanded={expanded === task.id}
-															onToggle={() => toggle(task.id)}
-															client={client}
-															onAct={act}
-															onMove={move}
-															busy={busy}
-															error={expanded === task.id ? error : undefined}
-															canMove={false}
-														/>
-													))}
-												</tbody>
-											))
-										) : (
-											<tbody>
-												{shown.map((task) => (
-													<TaskRow
-														key={task.id}
-														task={task}
-														expanded={expanded === task.id}
-														onToggle={() => toggle(task.id)}
-														client={client}
-														onAct={act}
-														onMove={move}
-														busy={busy}
-														error={expanded === task.id ? error : undefined}
-														canMove={canReorder && task.inStore}
+												</thead>
+												{tab === "project" ? (
+													projectGroups(shown).map((group) => (
+														<tbody
+															key={group.project === null ? "no-project" : `project:${group.project}`}
+														>
+															<tr className="group-row">
+																<th scope="colgroup" colSpan={8}>
+																	{group.project ?? "No project"}
+																	<span className="tab-count"> {group.tasks.length}</span>
+																</th>
+															</tr>
+															{group.tasks.map((task) => (
+																<TaskRow
+																	key={task.id}
+																	task={task}
+																	expanded={expanded === task.id}
+																	onToggle={() => toggle(task.id)}
+																	client={client}
+																	onAct={act}
+																	onMove={move}
+																	busy={busy}
+																	error={expanded === task.id && !commitFailed ? error : undefined}
+																	canMove={false}
+																/>
+															))}
+														</tbody>
+													))
+												) : (
+													<tbody>
+														{shown.map((task) => (
+															<TaskRow
+																key={task.id}
+																task={task}
+																expanded={expanded === task.id}
+																onToggle={() => toggle(task.id)}
+																client={client}
+																onAct={act}
+																onMove={move}
+																busy={busy}
+																error={expanded === task.id && !commitFailed ? error : undefined}
+																canMove={canReorder && task.inStore}
+															/>
+														))}
+													</tbody>
+												)}
+											</table>
+										</div>
+									)}
+									<details className="sources">
+										<summary>Sources ({data.sources.length})</summary>
+										<ul className="plain-list">
+											{data.sources.map((source) => (
+												<li key={`${source.kind}-${source.displayRef}`} className="split-line">
+													<span className="mono">{source.displayRef}</span>
+													<StatusDot
+														tone={
+															source.state === "ok"
+																? "ok"
+																: source.state === "missing"
+																	? "idle"
+																	: "danger"
+														}
+														label={
+															source.state === "ok"
+																? `${source.count} found`
+																: (source.reason ?? source.state)
+														}
 													/>
-												))}
-											</tbody>
-										)}
-									</table>
-								</div>
-							)}
-							<details className="sources">
-								<summary>Sources ({data.sources.length})</summary>
-								<ul className="plain-list">
-									{data.sources.map((source) => (
-										<li key={`${source.kind}-${source.displayRef}`} className="split-line">
-											<span className="mono">{source.displayRef}</span>
-											<StatusDot
-												tone={source.state === "ok" ? "ok" : source.state === "missing" ? "idle" : "danger"}
-												label={
-													source.state === "ok" ? `${source.count} found` : (source.reason ?? source.state)
-												}
-											/>
-										</li>
-									))}
-								</ul>
-								{data.omitted > 0 ? <p className="fine-print">{data.omitted} more not shown.</p> : null}
-							</details>
-						</>
-					);
-				}}
-			</WithTile>
+												</li>
+											))}
+										</ul>
+										{data.omitted > 0 ? <p className="fine-print">{data.omitted} more not shown.</p> : null}
+									</details>
+								</>
+							);
+						}}
+					</WithTile>
+				</>
+			)}
 		</div>
 	);
 };

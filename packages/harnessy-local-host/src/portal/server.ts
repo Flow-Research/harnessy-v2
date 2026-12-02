@@ -10,6 +10,7 @@
  * and CSP; those files hold no secret and need no credential.
  */
 import { randomUUID } from "node:crypto";
+import { statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
@@ -226,7 +227,22 @@ export const startPortalServer = async (options: PortalServerOptions): Promise<P
 	const sessions = new PortalSessions(options.installToken, clock);
 	const browserSignIn = new BrowserSignIn(clock);
 	const openApi = buildPortalOpenApi(PORTAL_ROUTES, options.version);
-	const cache = new Map<string, { readonly expiresAt: number; readonly value: unknown }>();
+	const cache = new Map<string, { readonly expiresAt: number; readonly stamp: string; readonly value: unknown }>();
+	/**
+	 * What a cached tasks response depends on apart from its age: the Lagos day, because the focus
+	 * groups change at midnight, and the store file, because another process (the command line or a
+	 * capture) can write it. A response with another stamp is read again.
+	 */
+	const tasksStamp = (now: number): string => {
+		const day = lagosCalendarDate(new Date(now));
+		if (options.tasks === undefined) return day;
+		try {
+			const file = statSync(options.tasks.file);
+			return `${day}:${file.mtimeMs}:${file.size}`;
+		} catch {
+			return `${day}:absent`;
+		}
+	};
 	/** Requests for the same path while its sources are read share one read. */
 	const inFlight = new Map<string, Promise<unknown>>();
 	/** Derived task rows that this process stored, by their derived id. */
@@ -273,10 +289,11 @@ export const startPortalServer = async (options: PortalServerOptions): Promise<P
 	): Promise<unknown> => {
 		const cached = cache.get(path);
 		const now = clock();
-		if (cached !== undefined && cached.expiresAt > now) return cached.value;
+		const stamp = data.source === "tasks" ? tasksStamp(now) : "";
+		if (cached !== undefined && cached.expiresAt > now && cached.stamp === stamp) return cached.value;
 		const running = inFlight.get(path);
 		if (running !== undefined) return running;
-		const read = readData(route, data, path, params, now).finally(() => inFlight.delete(path));
+		const read = readData(route, data, path, params, now, stamp).finally(() => inFlight.delete(path));
 		inFlight.set(path, read);
 		return read;
 	};
@@ -287,6 +304,7 @@ export const startPortalServer = async (options: PortalServerOptions): Promise<P
 		path: string,
 		params: PortalRouteParams,
 		now: number,
+		stamp: string,
 	): Promise<unknown> => {
 		let tiles = await options.sources[data.source](params);
 		if (data.source === "inbox" && options.inboxState) {
@@ -333,7 +351,7 @@ export const startPortalServer = async (options: PortalServerOptions): Promise<P
 		if (checked.replaced.length > 0) log({ kind: "error", code: "tile_invalid", route: route.path });
 		// Parameter routes can have many paths; keep the cache bounded.
 		if (cache.size >= 64) cache.clear();
-		cache.set(path, { expiresAt: now + ttl, value: checked.value });
+		cache.set(path, { expiresAt: now + ttl, stamp, value: checked.value });
 		return checked.value;
 	};
 

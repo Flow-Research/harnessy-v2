@@ -308,7 +308,14 @@ describe("the app against a real portal", () => {
 		await waitFor(() => expect(text()).toContain(OWNER_DRAFT_TEXT));
 		expect(draftLink).toBeUndefined();
 
+		// The Tasks page opens on the Focus tab. The fixture tasks are lines in Markdown files, so no
+		// group holds them and the footer counts them.
 		await navigate("#/tasks");
+		await waitFor(() => expect(text()).toContain("Nothing needs you right now."));
+		expect(container.querySelector('.tabs a[aria-current="page"]')?.getAttribute("href")).toBe("#/tasks/focus");
+		expect(text()).toMatch(/\d+ of your items (?:is|are) in other sources/u);
+		expect(text()).not.toContain("Settle the mandate");
+		await navigate("#/tasks/mine");
 		await waitFor(() => expect(text()).toContain("Settle the mandate"));
 		expect(text()).toContain("Changes are saved to your task list");
 		// This portal has no task sync settings, and the page says so.
@@ -476,6 +483,8 @@ describe("the app against a real portal", () => {
 		const { code, env } = await startPortal();
 		window.location.hash = `#code=${code}&route=tasks`;
 		await render(env);
+		await waitFor(() => expect(text()).toContain("Next up"));
+		await navigate("#/tasks/mine");
 		await waitFor(() => expect(text()).toContain("Settle the mandate"));
 		expect(container.querySelector("table")).toBeNull();
 		const card = [...container.querySelectorAll<HTMLElement>('ul[aria-label="Tasks"] > li.stack-card')].find((item) =>

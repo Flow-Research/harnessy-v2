@@ -55,6 +55,8 @@ export interface TasksSyncConfig {
 	readonly endpoint: string;
 	readonly tokenFile: string;
 	readonly showSyncFailure?: boolean;
+	/** The names that mean "me" in an owner field. Used by the focus view and the digest. */
+	readonly ownerNames?: ReadonlyArray<string>;
 }
 
 export type QueuedMutation =
@@ -210,9 +212,18 @@ export const parseSyncConfig = (value: unknown): TasksSyncConfig => {
 	const endpoint = value.endpoint.trim().replace(/\/$/, "");
 	const tokenFile = value.tokenFile.trim();
 	if (!/^https?:\/\//u.test(endpoint) || tokenFile.length === 0) throw new TaskRefused("invalid_sync_config");
-	return typeof value.showSyncFailure === "boolean"
-		? { endpoint, tokenFile, showSyncFailure: value.showSyncFailure }
-		: { endpoint, tokenFile };
+	const names = value.ownerNames;
+	if (
+		names !== undefined &&
+		(!Array.isArray(names) || names.length > 16 || names.some((name) => typeof name !== "string" || name.length > 64))
+	)
+		throw new TaskRefused("invalid_sync_config");
+	return {
+		endpoint,
+		tokenFile,
+		...(typeof value.showSyncFailure === "boolean" ? { showSyncFailure: value.showSyncFailure } : {}),
+		...(names === undefined ? {} : { ownerNames: names as string[] }),
+	};
 };
 
 const isEnoent = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === "ENOENT";
@@ -248,6 +259,7 @@ export const resolveSyncConfig = (input: {
 		endpoint: endpoint || fromFile?.endpoint,
 		tokenFile: tokenFile || fromFile?.tokenFile,
 		showSyncFailure: fromFile?.showSyncFailure,
+		ownerNames: fromFile?.ownerNames,
 	});
 };
 
@@ -260,6 +272,42 @@ export const homeTasksSyncConfig = (homeRoot: string, env: NodeJS.ProcessEnv = p
 		env,
 		configFile: env.HARNESSY_TASKS_SYNC_CONFIG?.trim() || join(homeRoot, ".config", "harnessy", "tasks-sync.json"),
 	});
+
+export type OwnerNamesSource = "flag" | "config" | "env" | "login" | "none";
+
+/**
+ * The names that mean "me" in an owner field, and where they came from.
+ *
+ * The first source that gives a name wins, and sources are never joined:
+ * `explicit` (the `--owner-names` flag, comma-separated), `ownerNames` of the
+ * sync config, `HARNESSY_TASKS_OWNER_NAMES` (comma-separated), then the login
+ * name (`FLOW_USER`, then `USER`). The login name is a last resort: it differs
+ * between machines, so a caller warns when the source is `login` or `none`.
+ */
+export const resolveOwnerNames = (input: {
+	readonly explicit?: string;
+	readonly config?: TasksSyncConfig;
+	readonly env?: NodeJS.ProcessEnv;
+}): { readonly names: string[]; readonly source: OwnerNamesSource } => {
+	const env = input.env ?? process.env;
+	const clean = (values: ReadonlyArray<string>): string[] => {
+		const seen = new Set<string>();
+		return values
+			.map((name) => name.trim().replace(/\s+/gu, " "))
+			.filter((name) => name.length > 0 && !seen.has(name.toLowerCase()) && !!seen.add(name.toLowerCase()));
+	};
+	const sources: ReadonlyArray<readonly [OwnerNamesSource, ReadonlyArray<string>]> = [
+		["flag", (input.explicit ?? "").split(",")],
+		["config", input.config?.ownerNames ?? []],
+		["env", (env.HARNESSY_TASKS_OWNER_NAMES ?? "").split(",")],
+		["login", [env.FLOW_USER?.trim() || env.USER || ""]],
+	];
+	for (const [source, values] of sources) {
+		const names = clean(values);
+		if (names.length > 0) return { names, source };
+	}
+	return { names: [], source: "none" };
+};
 
 export const readSyncToken = (tokenFile: string): string => {
 	// An absent or unreadable token file is a setup fault, like an empty one. It is not "service not reachable".
@@ -1126,7 +1174,7 @@ export const writeSyncConfig = (path: string, config: TasksSyncConfig): void => 
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	writeFileSync(
 		path,
-		`${JSON.stringify({ endpoint: config.endpoint, tokenFile: config.tokenFile, showSyncFailure: config.showSyncFailure }, null, 2)}\n`,
+		`${JSON.stringify({ endpoint: config.endpoint, tokenFile: config.tokenFile, showSyncFailure: config.showSyncFailure, ownerNames: config.ownerNames }, null, 2)}\n`,
 		{
 			mode: 0o600,
 			flag: "w",

@@ -231,6 +231,10 @@ describe("priority shadow", () => {
 		const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected network call"));
 		const output = vi.spyOn(console, "log").mockImplementation(() => {});
 		const before = readFileSync(`${dir}tasks.json`);
+		// The command reads owner names from the sync config. Point it at a file that does not exist.
+		vi.stubEnv("HARNESSY_TASKS_SYNC_CONFIG", `${dir}no-tasks-sync.json`);
+		vi.stubEnv("HARNESSY_TASKS_ENDPOINT", "");
+		vi.stubEnv("HARNESSY_TASKS_TOKEN_FILE", "");
 		try {
 			await Effect.runPromise(
 				Command.runWith(jarvisTasksCommand, { version: "test" })([
@@ -249,6 +253,7 @@ describe("priority shadow", () => {
 			expect(network).not.toHaveBeenCalled();
 			expect(readFileSync(`${dir}tasks.json`)).toEqual(before);
 		} finally {
+			vi.unstubAllEnvs();
 			network.mockRestore();
 			output.mockRestore();
 		}
