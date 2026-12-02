@@ -1,3 +1,4 @@
+import type * as NodeFs from "node:fs";
 import {
 	existsSync,
 	linkSync,
@@ -37,7 +38,7 @@ import { storedTask, storeOf } from "./support/tasks-focus-fixture.ts";
 /** A test sets `afterRead` to act as another process at the moment after this process read a file. */
 const fsHook = vi.hoisted(() => ({ afterRead: undefined as ((path: string) => void) | undefined }));
 vi.mock("node:fs", async (importOriginal) => {
-	const fs = await importOriginal<typeof import("node:fs")>();
+	const fs = await importOriginal<typeof NodeFs>();
 	const readFileSync = (...args: Parameters<typeof fs.readFileSync>) => {
 		const result = fs.readFileSync(...args);
 		fsHook.afterRead?.(String(args[0]));
@@ -495,6 +496,31 @@ describe("sendDigest", () => {
 		expect(statuses(await run("08:05"))).toEqual(["desktop:failed:no_display:final"]);
 	});
 
+	it("measures the retry gap from the last attempt to the clock at the claim, not to the instant of the digest", async () => {
+		const h = setup();
+		h.fail.push = none("ntfy_http_401");
+		const key = "2026-12-01:morning:push";
+		// The digest of this run is from 08:00. Another run recorded a refusal at 08:05.
+		const refusedAt = "2026-12-01T07:05:00.000Z";
+		writeFileSync(
+			h.stateFile,
+			JSON.stringify({
+				version: 1,
+				entries: {
+					[key]: { snapshotId: "abc", attempts: 1, lastAttemptAt: refusedAt, lastError: "ntfy_http_401" },
+				},
+			}),
+		);
+		const run = (now: string) => h.run("morning", lagos("08:00"), { channels: ["push"], now: () => new Date(now) });
+		// Ten seconds after that refusal the gap of one minute has not passed.
+		expect(statuses(await run("2026-12-01T07:05:10.000Z"))).toEqual(["push:skipped:retry_wait"]);
+		expect(h.calls).toEqual([]);
+		expect(h.entries()[key]).toMatchObject({ attempts: 1, lastAttemptAt: refusedAt });
+		// After the full gap the key is tried again, and the attempt has the time of its claim.
+		expect(statuses(await run("2026-12-01T07:06:00.000Z"))).toEqual(["push:failed:ntfy_http_401"]);
+		expect(h.entries()[key]).toMatchObject({ attempts: 2, lastAttemptAt: "2026-12-01T07:06:00.000Z" });
+	});
+
 	it("records a normal entry when a send succeeds after refused attempts", async () => {
 		const h = setup();
 		h.fail.push = none("ntfy_http_401");
@@ -748,8 +774,9 @@ describe("sendDigest with two processes", () => {
 		const waited = await busy.run("morning", lagos("08:00"), { options: { lockWaitMs: 300 } });
 		clearInterval(timer);
 		expect(statuses(waited)).toEqual(["desktop:failed:state_busy", "push:failed:state_busy"]);
-		// The wait is a sleep: other work of the process ran.
-		expect(ticks).toBeGreaterThanOrEqual(3);
+		// The wait is a sleep: other work of the process ran. One callback shows it. A wait that does not
+		// yield gives none, and a slow runner cannot give fewer than one.
+		expect(ticks).toBeGreaterThanOrEqual(1);
 		expect(busy.sent).toEqual([]);
 		expect(readFileSync(lockOf(busy.stateFile), "utf8")).toBe(stale);
 		expect(existsSync(recovery)).toBe(true);

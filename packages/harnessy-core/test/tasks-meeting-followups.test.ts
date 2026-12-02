@@ -1280,6 +1280,50 @@ describe("Next Steps follow-ups before the task service is upgraded", () => {
 		expect(new TasksState(remoteFile).read().items.filter((item) => item.captureKind === "summary")).toHaveLength(4);
 	});
 
+	it("keeps the entry and its owed ids when a pass runs with no sync", async () => {
+		const { root, remoteFile, tasksFile, syncConfig } = await setup();
+		const state = new TasksState(tasksFile);
+		captureMeetingFollowups([both(root)], { tasksFile, syncConfig, ownerNames: ME, serviceCapable: false });
+		await flushTasksQueue({ tasksFile, syncConfig, transport: oldService([]) });
+		const readNote = () => both(root);
+		// The full capture stores the Next Steps items, and its queue write fails.
+		captureMeetingPending(
+			{ tasksFile, syncConfig, ownerNames: ME, queuePath: join(syncConfig.tokenFile, "queue.json") },
+			readNote,
+		);
+		const summaryIds = state
+			.read()
+			.items.filter((item) => item.captureKind === "summary")
+			.map((item) => item.id);
+		expect(readMeetingPending(tasksFile)).toMatchObject([{ queueOwed: summaryIds }]);
+		// A pass with no sync queues nothing. The entry stays, with the ids that the queue still needs.
+		expect(captureMeetingPending({ tasksFile, ownerNames: ME }, readNote)).toMatchObject({
+			captured: 0,
+			remaining: 1,
+			result: { created: 0, queued: 0, failed: 0 },
+		});
+		expect(readMeetingPending(tasksFile)).toMatchObject([{ queueOwed: summaryIds }]);
+		// The next pass with sync queues them.
+		expect(captureMeetingPending({ tasksFile, syncConfig, ownerNames: ME }, readNote)).toMatchObject({
+			captured: 1,
+			remaining: 0,
+			result: { created: 0, queued: 1, failed: 0 },
+		});
+		expect(await flushTasksQueue({ tasksFile, syncConfig })).toMatchObject({ state: "synced", remaining: 0 });
+		expect(new TasksState(remoteFile).read().items.filter((item) => item.captureKind === "summary")).toHaveLength(4);
+		// A pending note with no owed id leaves the list on a pass with no sync, as before.
+		const plain = await setup();
+		captureMeetingFollowups([both(plain.root)], {
+			tasksFile: plain.tasksFile,
+			syncConfig: plain.syncConfig,
+			ownerNames: ME,
+			serviceCapable: false,
+		});
+		expect(
+			captureMeetingPending({ tasksFile: plain.tasksFile, ownerNames: ME }, () => both(plain.root)),
+		).toMatchObject({ captured: 1, remaining: 0 });
+	});
+
 	it("reads a pending list from before the queue mark, and drops a mark that is not a list of ids", async () => {
 		const { root, tasksFile } = await setup();
 		const entry = {

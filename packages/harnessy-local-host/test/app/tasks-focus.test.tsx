@@ -821,6 +821,97 @@ it("does not send a second Done, and says so, when the Done before it is refused
 	}
 });
 
+it("sends a Done that waits for an earlier one at once, with keepalive, when the page is left", async () => {
+	const writes: Array<() => void> = [];
+	const fake = portal(richStore(), { gate: () => new Promise<void>((resolve) => writes.push(resolve)) });
+	await render(fake.client);
+	let visibility = "hidden";
+	Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+	onTestFinished(() => {
+		delete (document as { visibilityState?: unknown }).visibilityState;
+	});
+	const hide = (state: string) =>
+		act(async () => {
+			visibility = state;
+			document.dispatchEvent(new Event("visibilitychange"));
+		});
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	await hide("hidden");
+	await hide("visible");
+	// The Undo time of the second Done ends while the first one has no answer: the second one waits.
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	await click(inRow(T.today, `Mark ${T.today} done`));
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(FOCUS_UNDO_MS + 50);
+	});
+	vi.useRealTimers();
+	expect(fake.sent).toHaveLength(1);
+	// The page is left. The step that would send the second Done later does not run on a closed page.
+	await hide("hidden");
+	expect(fake.sent).toEqual([
+		{ body: { action: "complete", id: taskId(1) }, keepalive: true },
+		{ body: { action: "complete", id: taskId(2) }, keepalive: true },
+	]);
+	await act(async () => writes.shift()!());
+	await act(async () => writes.shift()!());
+	await waitFor(() => expect(fake.item(2).status).toBe("done"));
+	expect(fake.item(1).status).toBe("done");
+	// The answer of the first Done sends the second one no second time.
+	expect(fake.sent).toHaveLength(2);
+});
+
+it("does not send a held Done when the Done before it is refused before the Undo time ends", async () => {
+	const writes: Array<() => void> = [];
+	let refuse = true;
+	const fake = portal(richStore(), {
+		gate: () => new Promise<void>((resolve) => writes.push(resolve)),
+		refuse: (body) => (refuse && body.id === taskId(1) ? "Refused." : undefined),
+	});
+	await render(fake.client);
+	let visibility = "hidden";
+	Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+	onTestFinished(() => {
+		delete (document as { visibilityState?: unknown }).visibilityState;
+	});
+	const hide = (state: string) =>
+		act(async () => {
+			visibility = state;
+			document.dispatchEvent(new Event("visibilitychange"));
+		});
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	await hide("hidden");
+	await hide("visible");
+	// The second Done is held while the first one is on its way. The first one is refused before the Undo time ends.
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	await click(inRow(T.today, `Mark ${T.today} done`));
+	await act(async () => writes.shift()!());
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(50);
+	});
+	expect(fake.sent).toHaveLength(1);
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(FOCUS_UNDO_MS + 50);
+	});
+	vi.useRealTimers();
+	await waitFor(() => expect(rowOf(T.today)).toBeDefined());
+	expect(fake.sent).toHaveLength(1);
+	expect(fake.item(2).status).toBe("todo");
+	expect(container.querySelector('.focus [role="alert"]')?.textContent).toBe(
+		"Refused. Your other change was not sent.",
+	);
+	// A Done that the user starts after the refusal is sent.
+	refuse = false;
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	await click(inRow(T.today, `Mark ${T.today} done`));
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(FOCUS_UNDO_MS + 50);
+	});
+	vi.useRealTimers();
+	expect(fake.sent).toHaveLength(2);
+	await act(async () => writes.shift()!());
+	await waitFor(() => expect(fake.item(2).status).toBe("done"));
+});
+
 it("sends the waiting change when the Focus tab or the Tasks screen is left", async () => {
 	const fake = portal(richStore());
 	await render(fake.client);

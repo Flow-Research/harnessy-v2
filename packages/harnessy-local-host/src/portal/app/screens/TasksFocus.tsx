@@ -79,10 +79,12 @@ const FOCUS_UNSENT = "Your other change was not sent.";
  *   `leave`, which must not need the page to stay open.
  * - One rule of order for the Undo time and `flush`, while the page is alive: a commit is sent only
  *   after each commit that is already on its way was accepted. When one of them is refused, the commit
- *   is not sent: its row comes back and its `unsent` is called.
+ *   is not sent: its row comes back and its `unsent` is called. The commits that were on their way when
+ *   a commit was held count until it is sent, also when their answer came before the end of its Undo time.
  * - A commit that goes with `leave` does not wait for an earlier one: a page that closes runs no later
- *   step, so a commit that waits there is lost. When the user comes back, the rule of order applies
- *   again to each later commit.
+ *   step, so a commit that waits there is lost. A commit that already waits for an earlier one when the
+ *   page is hidden or closed goes with `leave` at that moment, for the same reason. When the user comes
+ *   back, the rule of order applies again to each later commit.
  *
  * `send` and `leave` must resolve only after the list was read again. `hidden` is the held row and
  * each row whose write is on its way: a row is in it from the moment its commit is held until the
@@ -123,20 +125,35 @@ export const usePendingCommit = (
 		});
 	/** Each commit that is sent and has no answer yet. `flush` waits for all of them. */
 	const flying = useRef(new Set<Promise<boolean>>());
+	/** The commits that were on their way when the held commit was held. Their answers stay here after they left `flying`. */
+	const before = useRef<ReadonlyArray<Promise<boolean>>>([]);
+	/** One function for each commit that waits for an earlier one: it starts that commit now, with `leave`. */
+	const waiting = useRef(new Set<() => void>());
 	const deliver = (
 		commit: PendingCommit,
 		run: (body: Body) => Promise<boolean>,
 		/** True when the page is hidden or goes away: the write starts now, also behind an earlier commit. */
 		leaving = false,
 	): Promise<boolean> => {
-		const earlier = [...flying.current];
-		const go = () => run(commit.body).catch(() => false);
+		const earlier = [...new Set([...before.current, ...flying.current])];
+		let started: Promise<boolean> | undefined;
+		const go = (by: (body: Body) => Promise<boolean>): Promise<boolean> => {
+			started ??= by(commit.body).catch(() => false);
+			return started;
+		};
+		const rush = () => {
+			if (leaver.current !== undefined) void go(leaver.current);
+		};
+		if (!leaving && earlier.length > 0) waiting.current.add(rush);
 		// With nothing on its way the write starts now, with no later step.
 		const answer =
 			leaving || earlier.length === 0
-				? go()
+				? go(run)
 				: Promise.all(earlier).then((saved) => {
-						if (!saved.includes(false)) return go();
+						waiting.current.delete(rush);
+						// The page was left in the meantime, and the write went then.
+						if (started !== undefined) return started;
+						if (!saved.includes(false)) return go(run);
 						commit.unsent?.();
 						return false;
 					});
@@ -158,6 +175,8 @@ export const usePendingCommit = (
 	// biome-ignore lint/correctness/useExhaustiveDependencies: `take` and `deliver` read refs only; the listeners are set one time
 	useEffect(() => {
 		const left = () => {
+			// A commit that waits for an earlier one would start in a later step, which a closed page does not run.
+			for (const rush of [...waiting.current]) rush();
 			const commit = take();
 			if (commit === null) return;
 			const run = leaver.current;
@@ -187,6 +206,7 @@ export const usePendingCommit = (
 			setPending(commit);
 			timer.current = setTimeout(() => void flusher.current(), FOCUS_UNDO_MS);
 			if (earlier !== null) void deliver(earlier, sender.current);
+			before.current = [...flying.current];
 		},
 		undo: () => {
 			held.current = null;

@@ -449,11 +449,15 @@ export const captureMeetingFollowups = (
 		} else if (options.nextSteps !== false && full.batch.items.length > 0) sources.add(full.ownerNamesSource);
 		const batch = plan.batch;
 		duplicates += plan.duplicates.length;
+		/** True when this pass has no sync and the entry of the note names ids that the queue still needs. */
+		let debtKept = false;
 		if (batch.items.length > 0) {
-			// What an earlier pass stored for this note and could not queue.
-			const listedNow = options.syncConfig === undefined ? EMPTY_PENDING : readMeetingPendingList(options.tasksFile);
+			// What an earlier pass stored for this note and could not queue. A pass with no sync reads it too:
+			// it queues nothing, so the entry and its ids must stay for a pass that has sync.
+			const listedNow = readMeetingPendingList(options.tasksFile);
 			const listedEntry = [...listedNow.items, ...listedNow.stuck].find((entry) => sameEntry(entry, note));
 			const owed = listedEntry?.queueOwed ?? [];
+			debtKept = options.syncConfig === undefined && owed.length > 0;
 			/** The ids of the queue entry of this pass, from the local write until the queue write is done. */
 			let unqueued: ReadonlyArray<string> = [];
 			/** The owed ids that this pass has not queued. A pass with the older shape queues only a part. */
@@ -503,7 +507,7 @@ export const captureMeetingFollowups = (
 			existing += applied.success.existing;
 		}
 		// A full capture of a note that was pending or stuck takes it off the list.
-		if (!defer && options.nextSteps !== false) {
+		if (!defer && options.nextSteps !== false && !debtKept) {
 			const listed = readMeetingPendingList(options.tasksFile);
 			if ([...listed.items, ...listed.stuck].some((entry) => sameEntry(entry, note)))
 				Result.try(() =>
@@ -583,10 +587,12 @@ export const captureMeetingPending = (
 			missed.push(entry);
 			continue;
 		}
-		// A full capture removes the entry from the list itself.
+		// A full capture removes the entry from the list itself. With no sync, an entry that names ids
+		// that the queue still needs stays, and the note is not counted as captured.
 		const result = captureMeetingFollowups([note], { ...options, serviceCapable: true });
 		results.push(result);
-		if (result.failed === 0) captured += 1;
+		if (result.failed === 0 && !readMeetingPending(options.tasksFile).some((listed) => sameEntry(listed, entry)))
+			captured += 1;
 	}
 	// A list that cannot be updated must not stop the pass: the host still captures the new notes and sends the queue.
 	const updated = Result.try((): ReadonlyArray<string> => {

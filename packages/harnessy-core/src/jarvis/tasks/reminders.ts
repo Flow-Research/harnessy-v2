@@ -625,8 +625,9 @@ const desktopBody = (summary: string, lines: ReadonlyArray<string>, pushBody: st
  * - A send more than 20 minutes after the scheduled time has " (late)" after
  *   the title.
  * - A failure that certainly delivered nothing (`delivery: "none"`) records
- *   an attempt. A later run tries again, not sooner than `retryGapMs` after
- *   the attempt, and at most `attemptsMax` times. Then the key is recorded as
+ *   an attempt, with the time at which the call claimed the key. A later run
+ *   tries again, not sooner than `retryGapMs` after that time by the clock at
+ *   its own claim, and at most `attemptsMax` times. Then the key is recorded as
  *   skipped (`failed`).
  * - A failure that may have delivered the reminder (`delivery: "unknown"`, or
  *   a sender that throws) records the key at once as sent and `unconfirmed`.
@@ -738,6 +739,8 @@ export const sendDigest = async (input: SendDigestInput): Promise<SendDigestResu
 		}
 		const key = reminderKey(day, slot, channel);
 		const attempt = randomUUID();
+		/** When this call claimed the key for its send: the clock at that moment, which `at` can be minutes before. */
+		let claimedAt = now;
 		const skip = (reason: ReminderSkipReason): ReminderChannelResult => ({ channel, status: "skipped", reason });
 
 		// Step 1, under the lock: decide for this channel, and mark the key when it will be sent.
@@ -782,12 +785,15 @@ export const sendDigest = async (input: SendDigestInput): Promise<SendDigestResu
 							}
 						: skip(skipped);
 				}
+				// The gap is from the last attempt to this moment. Another run can have made that attempt after `at`.
+				const claim = clock();
 				if (
 					entry?.lastAttemptAt !== undefined &&
-					Math.abs(at.getTime() - Date.parse(entry.lastAttemptAt)) < options.retryGapMs
+					Math.abs(claim.getTime() - Date.parse(entry.lastAttemptAt)) < options.retryGapMs
 				)
 					return skip("retry_wait");
-				entries[key] = { ...entry, snapshotId: focus.snapshotId, inFlight: clock().toISOString(), attempt };
+				claimedAt = claim.toISOString();
+				entries[key] = { ...entry, snapshotId: focus.snapshotId, inFlight: claimedAt, attempt };
 				return undefined;
 			};
 			const unsent = decide();
@@ -843,7 +849,7 @@ export const sendDigest = async (input: SendDigestInput): Promise<SendDigestResu
 						...kept,
 						snapshotId: focus.snapshotId,
 						attempts,
-						lastAttemptAt: now,
+						lastAttemptAt: claimedAt,
 						lastError: outcome.code,
 						...(final ? { skipped: "failed" as const, skippedAt: now } : {}),
 					};
