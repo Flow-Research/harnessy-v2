@@ -34,9 +34,11 @@ import {
 	terminalLine,
 } from "../src/notifications/notifier.ts";
 import {
+	allowedClickUrl,
 	allowedPushUrl,
 	allowedToken,
 	type Fetch,
+	isLoopbackUrl,
 	ntfyRequest,
 	type OutgoingNotification,
 	postWithRetry,
@@ -44,13 +46,22 @@ import {
 	webhookRequest,
 } from "../src/notifications/remote.ts";
 import {
+	cleanLines,
 	cleanText,
+	encodedHeaderText,
 	headerText,
 	redact,
 	redactSecrets,
 	registerSecret,
+	TASK_CONTENT_LIMITS,
 	TEXT_LIMITS,
 } from "../src/notifications/sanitize.ts";
+import {
+	ntfyTaskContentRequest,
+	prepareTaskContent,
+	sendTaskContentDesktop,
+	sendTaskContentNtfy,
+} from "../src/notifications/task-content.ts";
 
 const HOME = "/Users/someone";
 /** Joins a fake credential at runtime, so the repository's secret scanner never sees a token-shaped literal. */
@@ -1036,4 +1047,345 @@ describe("this platform", () => {
 		},
 		90_000,
 	);
+});
+
+describe("click target", () => {
+	const mac = () =>
+		machine("darwin", { PATH: "/opt/homebrew/bin" }, ["/opt/homebrew/bin/terminal-notifier", "/usr/bin/osascript"]);
+	const portal = "http://127.0.0.1:8790/#/tasks";
+
+	it("accepts https, or http only to this machine, and gives the normalised URL", () => {
+		expect(allowedClickUrl(portal)).toBe(portal);
+		expect(allowedClickUrl("https://portal.example.com/#/tasks")).toBe("https://portal.example.com/#/tasks");
+		expect(allowedClickUrl("http://localhost:8790/a b")).toBe("http://localhost:8790/a%20b");
+		expect(allowedClickUrl("http://[::1]:8790/")).toBe("http://[::1]:8790/");
+		for (const value of [
+			undefined,
+			"",
+			"not a url",
+			"http://portal.example.com/",
+			"file:///etc/passwd",
+			"javascript:alert(1)",
+			"ftp://example.com/x",
+			"x-apple.systempreferences:com.apple.preference",
+			"https://user:secret@example.com/",
+			"-open",
+			`https://example.com/${"a".repeat(2100)}`,
+		])
+			expect(allowedClickUrl(value)).toBeUndefined();
+		// A control character cannot reach an argument or a header: the parser removes or encodes it.
+		expect(allowedClickUrl("https://example.com/a\nb\u0000c")).toMatch(/^[!-~]+$/u);
+		expect(isLoopbackUrl(portal)).toBe(true);
+		expect(isLoopbackUrl("http://localhost/")).toBe(true);
+		expect(isLoopbackUrl("https://portal.example.com/")).toBe(false);
+		expect(isLoopbackUrl("nonsense")).toBe(false);
+	});
+
+	it("keeps a valid URL in the prepared notification and drops any other", () => {
+		expect(prepare({ ...needsYou, url: portal }, HOME, []).url).toBe(portal);
+		expect(prepare({ ...needsYou, url: "file:///etc/passwd" }, HOME, [])).not.toHaveProperty("url");
+		expect(prepare(needsYou, HOME, [])).not.toHaveProperty("url");
+	});
+
+	it("passes -open to terminal-notifier, and osascript ignores the URL", async () => {
+		const withNotifier = harness(base(), mac());
+		await withNotifier.notifier.notify({ ...needsYou, url: portal });
+		expect(withNotifier.started[0]?.args.slice(-2)).toEqual(["-open", portal]);
+		const plain = harness(base(), mac());
+		await plain.notifier.notify(needsYou);
+		expect(plain.started[0]?.args).not.toContain("-open");
+		const script = harness(base(), machine("darwin", { PATH: "/usr/bin" }, ["/usr/bin/osascript"]));
+		await script.notifier.notify({ ...needsYou, url: portal });
+		expect(script.started[0]?.args).toHaveLength(2);
+		expect(script.started[0]?.args.join(" ")).not.toContain("8790");
+		const linux = desktopBackend(machine("linux", { PATH: "/usr/bin", DISPLAY: ":0" }, ["/usr/bin/notify-send"]));
+		expect(linux?.args("T", "B", "e", portal)).toEqual(["--app-name=Harnessy", "--", "T", "B"]);
+	});
+
+	it("sends the Click header to ntfy and the url field to a webhook, only when there is a URL", async () => {
+		const outgoing: OutgoingNotification = { event: "e", title: "T", message: "M", nextStep: "", needsYou: false };
+		expect(ntfyRequest({ ...outgoing, url: portal }, undefined).headers.Click).toBe(portal);
+		expect(ntfyRequest(outgoing, undefined).headers).not.toHaveProperty("Click");
+		expect(JSON.parse(webhookRequest({ ...outgoing, url: portal }, 0).body)).toMatchObject({ url: portal });
+		expect(JSON.parse(webhookRequest(outgoing, 0).body)).not.toHaveProperty("url");
+		const h = harness(
+			base({
+				mode: "terminal",
+				ntfy: { url: "https://ntfy.example.com/topic" },
+				webhookUrl: "https://hooks.example.com/h",
+			}),
+			mac(),
+		);
+		await h.notifier.notify({ ...needsYou, url: "https://portal.example.com/#/tasks" });
+		expect(h.posted[0]?.headers.Click).toBe("https://portal.example.com/#/tasks");
+		expect(JSON.parse(h.posted[1]!.body)).toMatchObject({ url: "https://portal.example.com/#/tasks" });
+	});
+
+	it("refuses a URL that is not http or https: nothing carries it, and one warning says so without the value", async () => {
+		const h = harness(
+			base({ ntfy: { url: "https://ntfy.example.com/topic" }, webhookUrl: "https://hooks.example.com/h" }),
+			mac(),
+		);
+		await h.notifier.notify({ ...needsYou, url: "file:///Users/someone/secret.txt" });
+		expect(h.started[0]?.args).not.toContain("-open");
+		expect(h.posted[0]?.headers).not.toHaveProperty("Click");
+		expect(JSON.parse(h.posted[1]!.body)).not.toHaveProperty("url");
+		expect(h.logs).toEqual([
+			"[harnessy] notification warning: the click URL is ignored: use https, or http only to localhost, with no user name or password",
+		]);
+	});
+});
+
+describe("task content", () => {
+	const mac = (executables: ReadonlyArray<string> = ["/opt/homebrew/bin/terminal-notifier"]) =>
+		machine("darwin", { PATH: "/opt/homebrew/bin", HOME }, executables);
+	const digest = {
+		event: "tasks_digest",
+		title: "Tasks this morning · 1 Dec",
+		body: "2 overdue · 1 due today\n• Pay the cloud invoice · Overdue 3 days\n• Send the board note · Due today",
+		url: "http://127.0.0.1:8790/#/tasks",
+	};
+
+	it("keeps the lines of a body, applies every redaction rule to each line, and bounds lines and bytes", () => {
+		expect(cleanLines("one\r\ntwo\n\n  three   four", 10, 900)).toBe("one\ntwo\nthree\nfour");
+		expect(
+			cleanLines(
+				`- see ${HOME}/notes and /etc/hosts\ntoken=${fake("abc", "def")} for https://me:pw@example.com\n‮hidden\u0007bell`,
+				10,
+				900,
+				{ home: HOME },
+			),
+		).toBe("see ~/notes and <path>\ntoken=<redacted> for https://example.com\nhidden bell");
+		expect(cleanLines("a\nb\nc\nd", 2, 900)).toBe("a\nb");
+		// Whole lines are dropped from the end. The first line is cut only when it alone is too long.
+		expect(cleanLines(`${"x".repeat(10)}\n${"y".repeat(10)}`, 10, 15)).toBe("x".repeat(10));
+		const cut = cleanLines("é".repeat(600), 10, 900);
+		expect(Buffer.byteLength(cut, "utf8")).toBeLessThanOrEqual(900);
+		expect(cut.endsWith("...")).toBe(true);
+		// A configured secret that spans lines is still removed.
+		expect(
+			cleanLines("before first-half\nsecond-half after", 10, 900, { secrets: ["first-half\nsecond-half"] }),
+		).toBe("before <redacted> after");
+		expect(TASK_CONTENT_LIMITS).toEqual({ title: 80, bodyLines: 12, bodyBytes: 900 });
+	});
+
+	it("prepares a title of one line and a body of lines, with a checked URL", () => {
+		expect(prepareTaskContent(digest, HOME, [])).toEqual(digest);
+		expect(
+			prepareTaskContent(
+				{ event: "Bad Event", title: "  -t\nitle  ", body: "x".repeat(2000), url: "file:///x" },
+				HOME,
+				[],
+			),
+		).toEqual({ event: "notification", title: "t itle", body: `${"x".repeat(897)}...` });
+		expect(prepareTaskContent({ ...digest, title: "T".repeat(200) }, HOME, []).title).toHaveLength(80);
+	});
+
+	it("shows the desktop notification through terminal-notifier with the lines and the click target", async () => {
+		const started: Started[] = [];
+		const start: StartProcess = async (file, args, { env, timeoutMs }) => {
+			started.push({ file, args, env, timeoutMs });
+			return { ok: true, detail: "exit 0" };
+		};
+		expect(await sendTaskContentDesktop({ mode: "auto", environment: mac(), start }, digest)).toEqual({ ok: true });
+		expect(started[0]?.args).toEqual([
+			"-title",
+			digest.title,
+			"-message",
+			digest.body,
+			"-group",
+			"harnessy-tasks_digest",
+			"-open",
+			digest.url,
+		]);
+		expect(started[0]?.env).toEqual({ PATH: "/usr/bin:/bin", HOME });
+		// osascript gets one line and no URL.
+		await sendTaskContentDesktop({ mode: "auto", environment: mac(["/usr/bin/osascript"]), start }, digest);
+		expect(started[1]?.args[1]).toContain("2 overdue · 1 due today / • Pay the cloud invoice");
+		expect(started[1]?.args.join(" ")).not.toContain("8790");
+	});
+
+	it("keeps an ordinary title readable, and still redacts a token, URL credentials and the home directory", () => {
+		const clean = (title: string) =>
+			prepareTaskContent({ event: "tasks_digest", title, body: `• ${title}` }, HOME, []);
+		// The generic "key: value" rule and the generic path rule are not used for task text.
+		for (const title of [
+			"Reset password: staging for Ngozi",
+			"Review /docs page",
+			"Rotate the API key = monthly task",
+		])
+			expect(clean(title)).toMatchObject({ title, body: `• ${title}` });
+		// The ordinary notifier still applies both rules.
+		expect(cleanText("Reset password: staging for Ngozi", 80)).toBe("Reset password: <redacted> for Ngozi");
+		expect(cleanText("Review /docs page", 80)).toBe("Review <path> page");
+		const token = fake("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
+		expect(clean(`Revoke ${token} today`).title).toBe("Revoke <redacted> today");
+		expect(clean(`Revoke ${token} today`).body).toBe("• Revoke <redacted> today");
+		expect(clean(`Key ${fake("a1b2c3d4", "e5f6a7b8", "c9d0e1f2", "a3b4c5d6")} leaked`).title).toBe(
+			"Key <redacted> leaked",
+		);
+		expect(clean("Open https://me:hunter2@example.com/x").title).toBe("Open https://example.com/x");
+		expect(clean(`Edit ${HOME}/notes.md`).title).toBe("Edit ~/notes.md");
+		expect(clean("a\u202Eb\u0007c").title).toBe("ab c");
+		// A configured secret is removed here too.
+		expect(
+			prepareTaskContent({ event: "e", title: `Use ${TOKEN}`, body: `x ${TOKEN}` }, HOME, [TOKEN]),
+		).toMatchObject({ title: "Use <redacted>", body: "x <redacted>" });
+	});
+
+	it("gives a fixed code for each reason that the desktop shows nothing, and says if it may have been shown", async () => {
+		const never: StartProcess = async () => {
+			throw new Error("must not start");
+		};
+		const ending = (detail: "exit 1" | "timed out" | "stopped by a signal" | "could not start"): StartProcess => {
+			return async () => ({ ok: false, detail });
+		};
+		expect(await sendTaskContentDesktop({ mode: "off", environment: mac(), start: never }, digest)).toEqual({
+			ok: false,
+			code: "notifications_off",
+			delivery: "none",
+		});
+		expect(await sendTaskContentDesktop({ mode: "terminal", environment: mac(), start: never }, digest)).toEqual({
+			ok: false,
+			code: "desktop_disabled",
+			delivery: "none",
+		});
+		expect(
+			await sendTaskContentDesktop(
+				{ mode: "auto", environment: machine("darwin", { SSH_CONNECTION: "x" }), start: never },
+				digest,
+			),
+		).toEqual({ ok: false, code: "no_display", delivery: "none" });
+		expect(await sendTaskContentDesktop({ mode: "desktop", environment: mac([]), start: never }, digest)).toEqual({
+			ok: false,
+			code: "no_desktop_notifier",
+			delivery: "none",
+		});
+		const run = (detail: Parameters<typeof ending>[0]) =>
+			sendTaskContentDesktop({ mode: "auto", environment: mac(), start: ending(detail) }, digest);
+		expect(await run("exit 1")).toEqual({ ok: false, code: "desktop_exit_1", delivery: "none" });
+		expect(await run("could not start")).toEqual({ ok: false, code: "desktop_could_not_start", delivery: "none" });
+		// A notifier that was stopped can already have shown the notification.
+		expect(await run("timed out")).toEqual({ ok: false, code: "desktop_timed_out", delivery: "unknown" });
+		expect(await run("stopped by a signal")).toEqual({
+			ok: false,
+			code: "desktop_stopped_by_a_signal",
+			delivery: "unknown",
+		});
+	});
+
+	it("publishes once to ntfy: encoded title, default priority, bearer token only in its header", async () => {
+		expect(encodedHeaderText("Plain title")).toBe("Plain title");
+		const title = encodedHeaderText(digest.title);
+		expect(title).toMatch(/^=\?UTF-8\?B\?[A-Za-z0-9+/=]+\?=$/u);
+		expect(Buffer.from(title.slice(10, -2), "base64").toString("utf8")).toBe(digest.title);
+		expect(ntfyTaskContentRequest(prepareTaskContent({ ...digest, url: undefined }, HOME, []), TOKEN)).toEqual({
+			headers: {
+				"Content-Type": "text/plain; charset=utf-8",
+				Title: title,
+				Priority: "default",
+				Tags: "harnessy,tasks_digest",
+				Authorization: `Bearer ${TOKEN}`,
+			},
+			body: digest.body,
+		});
+		const posted: Posted[] = [];
+		const results: Array<number | Error> = [200, 503, new Error("down")];
+		const fetch: Fetch = async (url, init) => {
+			posted.push({ url, headers: init.headers, body: init.body });
+			const next = results.shift()!;
+			if (next instanceof Error) throw next;
+			return { status: next };
+		};
+		const deps = { fetch, url: "https://ntfy.example.com/topic", token: TOKEN, home: HOME };
+		const publicUrl = "https://portal.example.com/#/tasks";
+		expect(
+			await sendTaskContentNtfy(deps, { ...digest, url: publicUrl, body: `${digest.body}\nkey ${TOKEN}` }),
+		).toEqual({
+			ok: true,
+		});
+		expect(posted[0]?.headers.Click).toBe(publicUrl);
+		expect(posted[0]?.body).toBe(`${digest.body}\nkey <redacted>`);
+		// A failure is one attempt and a fixed code, with no retry.
+		expect(await sendTaskContentNtfy(deps, digest)).toEqual({
+			ok: false,
+			code: "ntfy_http_503",
+			delivery: "unknown",
+		});
+		expect(await sendTaskContentNtfy(deps, digest)).toEqual({
+			ok: false,
+			code: "ntfy_network_error",
+			delivery: "unknown",
+		});
+		expect(posted).toHaveLength(3);
+	});
+
+	it("says for each ntfy failure if the push certainly did not arrive", async () => {
+		const outcome = async (result: number | Error) => {
+			const fetch: Fetch = async () => {
+				if (result instanceof Error) throw result;
+				return { status: result };
+			};
+			return sendTaskContentNtfy({ fetch, url: "https://ntfy.example.com/topic", token: TOKEN, home: HOME }, digest);
+		};
+		const caused = (code: string) =>
+			Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error(code), { code }) });
+		// The service refused the request: nothing was delivered.
+		for (const status of [400, 401, 403, 404, 413, 429])
+			expect(await outcome(status)).toEqual({ ok: false, code: `ntfy_http_${status}`, delivery: "none" });
+		// No connection was made, so no request was written.
+		for (const code of ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH"])
+			expect(await outcome(caused(code))).toEqual({ ok: false, code: "ntfy_not_connected", delivery: "none" });
+		// A connect timeout: no socket was connected.
+		expect(await outcome(caused("UND_ERR_CONNECT_TIMEOUT"))).toEqual({
+			ok: false,
+			code: "ntfy_not_connected",
+			delivery: "none",
+		});
+		const connectTimeout = Object.assign(new TypeError("fetch failed"), {
+			cause: Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT", syscall: "connect" }),
+		});
+		expect(await outcome(connectTimeout)).toEqual({ ok: false, code: "ntfy_not_connected", delivery: "none" });
+		// A certificate that is refused: the TLS handshake failed before any request.
+		for (const code of [
+			"CERT_HAS_EXPIRED",
+			"CERT_NOT_YET_VALID",
+			"CERT_UNTRUSTED",
+			"UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+			"UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+			"ERR_TLS_CERT_ALTNAME_INVALID",
+			"DEPTH_ZERO_SELF_SIGNED_CERT",
+			"SELF_SIGNED_CERT_IN_CHAIN",
+		])
+			expect(await outcome(caused(code))).toEqual({
+				ok: false,
+				code: "ntfy_certificate_refused",
+				delivery: "none",
+			});
+		// A timeout on a connection that was made can come after the request was written.
+		for (const syscall of ["read", "write", undefined]) {
+			const error = Object.assign(new TypeError("fetch failed"), {
+				cause: Object.assign(new Error("ETIMEDOUT"), { code: "ETIMEDOUT", ...(syscall ? { syscall } : {}) }),
+			});
+			expect(await outcome(error)).toEqual({ ok: false, code: "ntfy_network_error", delivery: "unknown" });
+		}
+		for (const code of ["ERR_SSL_WRONG_VERSION_NUMBER", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"])
+			expect(await outcome(caused(code))).toEqual({ ok: false, code: "ntfy_network_error", delivery: "unknown" });
+		// The request may have arrived.
+		for (const status of [500, 502, 503, 504, 301, 302, 100])
+			expect(await outcome(status)).toEqual({ ok: false, code: `ntfy_http_${status}`, delivery: "unknown" });
+		for (const code of ["ECONNRESET", "EPIPE", "UND_ERR_SOCKET"])
+			expect(await outcome(caused(code))).toEqual({ ok: false, code: "ntfy_network_error", delivery: "unknown" });
+		expect(await outcome(new TypeError("fetch failed"))).toEqual({
+			ok: false,
+			code: "ntfy_network_error",
+			delivery: "unknown",
+		});
+		expect(await outcome(Object.assign(new Error("slow"), { name: "TimeoutError" }))).toEqual({
+			ok: false,
+			code: "ntfy_timed_out",
+			delivery: "unknown",
+		});
+		expect(await outcome(204)).toEqual({ ok: true });
+	});
 });

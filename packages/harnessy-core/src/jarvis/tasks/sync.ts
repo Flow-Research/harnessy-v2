@@ -743,7 +743,7 @@ export const createFetchTransport = (timeoutMs: number = TASKS_REQUEST_TIMEOUT_M
 export const fetchTransport: TasksTransport = createFetchTransport();
 
 /** The service capability that a queued mutation needs. Older mutations need none. */
-const capabilityOf = (mutation: QueuedMutation): string | undefined => {
+export const capabilityOf = (mutation: QueuedMutation): string | undefined => {
 	if (mutation.op === "edit" || mutation.op === "promote") return mutation.op;
 	// An older service drops the fields that it does not know, so such a batch waits for a newer one.
 	if (mutation.op === "ingestMeeting" && isRecord(mutation.batch) && Array.isArray(mutation.batch.items))

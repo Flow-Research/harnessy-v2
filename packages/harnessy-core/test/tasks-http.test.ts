@@ -51,7 +51,8 @@ describe("tasks HTTP service", () => {
 			ok: true,
 			api: 2,
 			build: "dev",
-			capabilities: ["edit", "promote", "meeting-next-steps"],
+			capabilities: ["edit", "promote", "meeting-next-steps", "reminders-status"],
+			reminders: { enabled: false },
 		});
 		const denied = await request(server, "/v1/tasks", {
 			method: "POST",
@@ -127,14 +128,16 @@ describe("health, edit and promote", () => {
 				ok: true,
 				api: 2,
 				build: "124e0d39",
-				capabilities: ["edit", "promote", "meeting-next-steps"],
+				capabilities: ["edit", "promote", "meeting-next-steps", "reminders-status"],
+				reminders: { enabled: false },
 			});
 		}
 		expect(await (await request(batch, "/v1/health", { token: null })).json()).toEqual({
 			ok: true,
 			api: 2,
 			build: "dev",
-			capabilities: ["edit", "promote", "meeting-next-steps", "priority-batch"],
+			capabilities: ["edit", "promote", "meeting-next-steps", "priority-batch", "reminders-status"],
+			reminders: { enabled: false },
 		});
 	});
 

@@ -7,6 +7,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { dirname, join } from "node:path";
 
 import * as Result from "effect/Result";
 import { extractBriefTasks } from "../../read-model/followups.ts";
@@ -17,6 +18,15 @@ import {
 	parseMeetingFollowupBatch,
 } from "./meeting-followups.ts";
 import { commitPriorityBatch } from "./priority-apply.ts";
+import {
+	lagosMinuteOfDay,
+	REMINDER_DEFAULTS,
+	REMINDER_SLOTS,
+	REMINDERS_STATE_NAME,
+	type ReminderSlot,
+	readReminderState,
+	reminderStatusView,
+} from "./reminders.ts";
 import {
 	type FollowupInput,
 	type FollowupView,
@@ -41,6 +51,18 @@ export interface TasksHttpOptions {
 	readonly enablePriorityBatch?: boolean;
 	/** A short build label for `GET /health`, for example a commit hash. Defaults to `dev`. */
 	readonly build?: string;
+	/**
+	 * The reminders of the service. `enabled` is true when the reminder timer
+	 * is on; `GET /health` reports only this boolean. `GET /v1/reminders/status`
+	 * reads `stateFile` (default: `reminders-state.json` next to the store).
+	 */
+	readonly reminders?: {
+		readonly enabled: boolean;
+		readonly stateFile?: string;
+		readonly slotMinutes?: Readonly<Record<ReminderSlot, number>>;
+	};
+	/** The clock of the reminder status route. Defaults to the system clock. */
+	readonly now?: () => Date;
 	readonly token: string;
 	readonly host?: string;
 	readonly port?: number;
@@ -184,18 +206,56 @@ const followupInput = (value: unknown): FollowupInput & { id?: string; index?: n
 const snapshot = (state: TasksState): TasksStore => state.read();
 
 /** What the service can do, for the sync client's check before it sends a newer mutation. */
-export const tasksServiceCapabilities = (enablePriorityBatch: boolean): string[] => [
+export const tasksServiceCapabilities = (enablePriorityBatch: boolean, remindersEnabled = false): string[] => [
 	"edit",
 	"promote",
 	MEETING_NEXT_STEPS_CAPABILITY,
 	...(enablePriorityBatch ? ["priority-batch"] : []),
+	...(remindersEnabled ? ["reminders"] : []),
+	// `GET /v1/reminders/status` exists also when the timer is off. It then has no entry.
+	"reminders-status",
 ];
+
+/** How many days of reminder keys `GET /v1/reminders/status` returns. */
+export const REMINDER_STATUS_DAYS = 3;
+
+interface RemindersContext {
+	readonly enabled: boolean;
+	readonly stateFile: string;
+	readonly slotMinutes: Readonly<Record<ReminderSlot, number>>;
+	readonly now: () => Date;
+}
+
+const clockText = (minutes: number): string =>
+	`${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+
+/**
+ * The body of `GET /v1/reminders/status`: the keys of the last 3 Lagos days
+ * with a status, a code, an attempt count and one time each. It has no task
+ * text, no topic, no URL and no token: the state file holds none of them.
+ */
+const reminderStatusBody = (reminders: RemindersContext) => {
+	const now = reminders.now();
+	const state = readReminderState(reminders.stateFile);
+	return {
+		ok: true,
+		enabled: reminders.enabled,
+		day: lagosCalendarDate(now),
+		slots: Object.fromEntries(REMINDER_SLOTS.map((slot) => [slot, clockText(reminders.slotMinutes[slot])])),
+		entries: reminderStatusView(
+			state,
+			{ day: lagosCalendarDate(now), minute: lagosMinuteOfDay(now), now, slotMinutes: reminders.slotMinutes },
+			REMINDER_STATUS_DAYS,
+		),
+	};
+};
 
 const handle = async (
 	state: TasksState,
 	token: string,
 	enablePriorityBatch: boolean,
 	build: string,
+	reminders: RemindersContext,
 	req: IncomingMessage,
 	res: ServerResponse,
 ): Promise<void> => {
@@ -207,12 +267,20 @@ const handle = async (
 			ok: true,
 			api: TASKS_SERVICE_API,
 			build,
-			capabilities: tasksServiceCapabilities(enablePriorityBatch),
+			capabilities: tasksServiceCapabilities(enablePriorityBatch, reminders.enabled),
+			// Only the boolean: the topic and the ntfy URL are never shown here.
+			reminders: { enabled: reminders.enabled },
 		});
 		return;
 	}
 	if (!authorised(req, token)) {
 		send(res, 401, { ok: false, error: "unauthorized" });
+		return;
+	}
+	if (method === "GET" && url.pathname === "/v1/reminders/status") {
+		const body = Result.try(() => reminderStatusBody(reminders));
+		if (Result.isFailure(body)) send(res, 500, { ok: false, error: "reminders_state_unreadable" });
+		else send(res, 200, body.success);
 		return;
 	}
 	if (method === "GET" && url.pathname === "/v1/tasks") {
@@ -415,8 +483,15 @@ export const startTasksHttpServer = (options: TasksHttpOptions): Promise<TasksHt
 		const state = new TasksState(options.file);
 		const label = options.build?.trim() ?? "";
 		const build = /^[\w.+-]{1,64}$/u.test(label) ? label : "dev";
+		const reminders: RemindersContext = {
+			enabled: options.reminders?.enabled === true,
+			stateFile: options.reminders?.stateFile ?? join(dirname(options.file), REMINDERS_STATE_NAME),
+			slotMinutes: options.reminders?.slotMinutes ?? REMINDER_DEFAULTS.slotMinutes,
+			now: options.now ?? (() => new Date()),
+		};
 		const server: Server = createServer((req, res) => {
-			void handle(state, token, options.enablePriorityBatch === true, build, req, res).catch((error: unknown) => {
+			const handled = handle(state, token, options.enablePriorityBatch === true, build, reminders, req, res);
+			void handled.catch((error: unknown) => {
 				const code = error instanceof TaskRefused ? error.code : "failed";
 				const revision = code === "stale_revision" ? state.read().revision : undefined;
 				send(

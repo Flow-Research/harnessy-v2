@@ -8,6 +8,7 @@
  */
 import { FATHOM_LAUNCH_AGENT_LABEL, FATHOM_POLL_INTERVAL_SECONDS } from "../jarvis/fathom/schedule.ts";
 import { LIFE_LAUNCH_AGENT_LABELS } from "../jarvis/life-orchestrator/schedule.ts";
+import { TASKS_DIGEST_SLOT_TIMES, TASKS_DIGEST_SLOTS, tasksDigestLabel } from "../jarvis/tasks/schedule.ts";
 
 export const JOB_SCHEDULE_TIMEZONE = "Africa/Lagos";
 /** Africa/Lagos is UTC+01:00 with no daylight saving. */
@@ -23,6 +24,12 @@ export const JOB_SCHEDULES: Readonly<Record<string, JobSchedule>> = {
 	[LIFE_LAUNCH_AGENT_LABELS[1]]: { kind: "calendar", hour: 5, minute: 30, weekday: null },
 	[LIFE_LAUNCH_AGENT_LABELS[2]]: { kind: "calendar", hour: 18, minute: 0, weekday: 0 },
 	[FATHOM_LAUNCH_AGENT_LABEL]: { kind: "interval", seconds: FATHOM_POLL_INTERVAL_SECONDS },
+	...Object.fromEntries(
+		TASKS_DIGEST_SLOTS.map((slot): [string, JobSchedule] => [
+			tasksDigestLabel(slot),
+			{ kind: "calendar", ...TASKS_DIGEST_SLOT_TIMES[slot], weekday: null },
+		]),
+	),
 };
 
 const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
