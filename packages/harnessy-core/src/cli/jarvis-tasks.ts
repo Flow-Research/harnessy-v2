@@ -8,7 +8,7 @@
  * `--write-note` is the only way a note file is appended, and only from the CLI.
  */
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import process from "node:process";
@@ -19,22 +19,34 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 
+import { JarvisConfigReader } from "../jarvis/config.ts";
+import { readFathomNoteForCapture } from "../jarvis/fathom/host.ts";
+import { FATHOM_NOTE_MAX_BYTES } from "../jarvis/fathom/import-notes.ts";
+import { JarvisPathResolver } from "../jarvis/paths.ts";
 import {
 	appendCloseoutNote,
 	applyMutation,
 	buildFocus,
 	type CloseoutEntry,
+	captureMeetingFollowups,
 	defaultTasksFile,
 	digestDocument,
 	type FocusSlot,
 	type FollowupInput,
 	type FollowupView,
+	flushTasksQueue,
 	followupsForView,
 	ingestBriefFile,
 	isRealDay,
 	lagosCalendarDate,
+	learnMeetingCapability,
+	meetingOwnerNamesNotice,
 	parseTaskEdit,
+	planMeetingCapture,
 	type ResolveEntry,
+	readMeetingPendingList,
+	renderMeetingNotePlan,
+	resolveMeetingOwnerNames,
 	renderDigest,
 	renderFocusText,
 	resolveOwnerNames,
@@ -46,6 +58,7 @@ import {
 	TaskRefused,
 	TasksState,
 	taskDayAfter,
+	tasksSyncConfigPath,
 	validateCloseoutNote,
 } from "../jarvis/tasks/index.ts";
 import {
@@ -1099,6 +1112,134 @@ export const jarvisTasksSyncCommand = Command.make(
 		}),
 );
 
+const ownerNamesOption = Options.String("owner-names").pipe(
+	Options.optional,
+	Options.withDescription(
+		'Comma-separated names that mean "me" in an owner field. Default: fathom.owner_names, then ownerNames in the tasks sync configuration, then HARNESSY_TASKS_OWNER_NAMES. The recorder of the meeting is added. The login name is used only when there is no other name.',
+	),
+);
+
+/**
+ * Capture the follow-ups of one existing meeting note: its action items and
+ * the commitments under "Next Steps". The ids come from the note's own
+ * `Fingerprint:` line, as in the poll, so a second run creates nothing. The
+ * command reads `fathom.owner_names` and `fathom.next_steps` as the poll does.
+ */
+export const jarvisTasksCaptureNoteCommand = Command.make(
+	"capture-note",
+	{
+		...shared,
+		target: targetOption,
+		note: Options.String("note").pipe(
+			Options.withDescription("Path of one meeting note that the Fathom import wrote."),
+		),
+		apply: Options.Boolean("apply").pipe(
+			Options.withDefault(false),
+			Options.withDescription("Store the follow-ups. Without this option the command only prints them."),
+		),
+		dryRun: Options.Boolean("dry-run").pipe(
+			Options.withDefault(false),
+			Options.withDescription(
+				"Print the follow-ups and store nothing. This is the default, and it wins over --apply.",
+			),
+		),
+		ownerNames: ownerNamesOption,
+	},
+	({ homeRoot, stateDir, tasksFile, endpoint, tokenFile, syncConfig, target, note, apply, dryRun, ownerNames }) =>
+		Effect.gen(function* () {
+			// The Fathom settings of the Jarvis configuration, when this process can read it.
+			const resolver = yield* Effect.serviceOption(JarvisPathResolver);
+			const reader = yield* Effect.serviceOption(JarvisConfigReader);
+			const fathom =
+				Option.isSome(resolver) && Option.isSome(reader)
+					? yield* resolver.value.resolve(target).pipe(
+							Effect.flatMap((paths) => reader.value.loadResolved(paths)),
+							Effect.map((config) => config.fathom),
+							Effect.orElseSucceed(() => undefined),
+						)
+					: undefined;
+			yield* runAsync(async () => {
+				const file = resolveFile(homeRoot, stateDir, tasksFile);
+				const path = resolve(note);
+				const size = Result.getOrUndefined(Result.try(() => statSync(path).size));
+				if (size === undefined) throw new TaskRefused("note_unreadable");
+				if (size > FATHOM_NOTE_MAX_BYTES)
+					throw new TaskRefused(
+						"note_too_large",
+						"The file is larger than 2 MB. It is not a note that the Fathom import wrote.",
+					);
+				const followupNote = readFathomNoteForCapture(path, { knownNames: fathom?.knownNames });
+				// Without the metadata and the fingerprint the ids of the poll cannot be derived, so nothing is captured.
+				if (followupNote === null)
+					throw new TaskRefused(
+						"note_without_fingerprint",
+						"The file has no Metadata section with a Date line and a Fingerprint line of the form fathom:<digits>:<time>. Only notes that the Fathom import wrote can be captured.",
+					);
+				const names = resolveMeetingOwnerNames({
+					explicit: (Option.getOrUndefined(ownerNames) ?? "").split(","),
+					configured: fathom?.ownerNames,
+					// The same path as the poll reads: the option, then the trimmed environment value, then the default.
+					syncConfigFile: Option.getOrUndefined(syncConfig)?.trim() || tasksSyncConfigPath(),
+				});
+				const config = configFrom(endpoint, tokenFile, syncConfig);
+				const store = { tasksFile: file, ...(config === undefined ? {} : { syncConfig: config }) };
+				const nextSteps = fathom?.nextSteps !== false;
+				const writes = apply && !dryRun;
+				// A service that cannot store Next Steps gets the older batch shape, and the note goes to the pending list.
+				const serviceCapable = nextSteps
+					? (await learnMeetingCapability({ ...store, persist: writes })).capable
+					: true;
+				const capture = { nextSteps, ownerNames: names.ownerNames, loginName: names.loginName, serviceCapable };
+				const [plan] = planMeetingCapture([followupNote], { tasksFile: file, ...capture });
+				const notice = meetingOwnerNamesNotice([plan!.ownerNamesSource]);
+				const report = {
+					note: {
+						path,
+						title: followupNote.title,
+						date: followupNote.date,
+						fingerprint: followupNote.fingerprint,
+						recorder: followupNote.recorder ?? null,
+					},
+					ownerNames: names.ownerNames,
+					ownerNamesSource: names.source,
+					...(notice === null ? {} : { notice }),
+					nextSteps,
+					serviceCapable,
+					lines: renderMeetingNotePlan(plan!),
+					items: plan!.items.map(({ item, dueText, state }) => ({
+						state,
+						id: item.id,
+						kind: item.captureKind ?? "action",
+						title: item.title,
+						owner: item.owner,
+						status: item.status ?? "todo",
+						due: item.due ?? null,
+						dueAuthority: item.dueAuthority ?? null,
+						dueText,
+					})),
+					duplicates: plan!.duplicates,
+					suggestions: plan!.suggestions,
+				};
+				if (!writes) return { mode: "dry-run", ...report };
+				const result = captureMeetingFollowups([followupNote], { ...store, ...capture });
+				const tasksSync = await flushTasksQueue(store);
+				const listed = readMeetingPendingList(file);
+				return {
+					mode: "applied",
+					...report,
+					result,
+					tasksSync,
+					pendingNotes: listed.items.length,
+					stuckNotes: listed.stuck.length,
+				};
+			});
+		}),
+).pipe(
+	Command.withDescription(
+		"Capture the follow-ups of one existing meeting note (action items and Next Steps). Prints by default; --apply stores them. Closes nothing.",
+	),
+);
+
 export const jarvisTasksRejectedListCommand = Command.make(
 	"list",
 	{ homeRoot: homeRootOption, stateDir: stateDirOption, tasksFile: tasksFileOption },
@@ -1211,6 +1352,7 @@ export const jarvisTasksCommand = Command.make("tasks").pipe(
 		jarvisTasksCloseoutCommand,
 		jarvisFollowupCommand,
 		jarvisTasksSyncCommand,
+		jarvisTasksCaptureNoteCommand,
 		jarvisTasksRejectedCommand,
 		jarvisTasksQueueCommand,
 		taskPriorityCommand,

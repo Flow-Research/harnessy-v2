@@ -11,7 +11,11 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import * as Result from "effect/Result";
 import { extractBriefTasks } from "../../read-model/followups.ts";
 import { candidatesFromExtracted, parsePromote, promoteTask } from "./ingest.ts";
-import { applyMeetingFollowupBatch, parseMeetingFollowupBatch } from "./meeting-followups.ts";
+import {
+	applyMeetingFollowupBatch,
+	MEETING_NEXT_STEPS_CAPABILITY,
+	parseMeetingFollowupBatch,
+} from "./meeting-followups.ts";
 import { commitPriorityBatch } from "./priority-apply.ts";
 import {
 	type FollowupInput,
@@ -183,6 +187,7 @@ const snapshot = (state: TasksState): TasksStore => state.read();
 export const tasksServiceCapabilities = (enablePriorityBatch: boolean): string[] => [
 	"edit",
 	"promote",
+	MEETING_NEXT_STEPS_CAPABILITY,
 	...(enablePriorityBatch ? ["priority-batch"] : []),
 ];
 

@@ -181,6 +181,14 @@ export interface IngestCandidate {
 	/** An http(s) link for a new item, such as the meeting recording. */
 	readonly link?: string | null;
 	readonly project?: string | null;
+	/** Which part of a meeting record a new item came from. */
+	readonly captureKind?: TaskCaptureKind | null;
+	/**
+	 * Match a stored item by fingerprint only, never by title. A meeting can state
+	 * one title in two places (an action item and a summary line), and these are
+	 * two items: neither takes the fingerprint or the source of the other.
+	 */
+	readonly exactOnly?: boolean;
 }
 
 export interface TaskSidecarItem {
@@ -1101,9 +1109,12 @@ export class TasksState {
 				const titleKey = `${source.kind}\0${normaliseTaskText(candidate.title)}`;
 				// Briefs restate titles across days; other sources (status-md, register,
 				// reminders) only match a title within the same file.
-				const titleMatches = (titleIndex.get(titleKey) ?? []).filter(
-					(item) => unused(item) && (source.kind === "brief" || item.source.path === source.path),
-				);
+				const titleMatches =
+					candidate.exactOnly === true
+						? []
+						: (titleIndex.get(titleKey) ?? []).filter(
+								(item) => unused(item) && (source.kind === "brief" || item.source.path === source.path),
+							);
 				const uniqueTitle = existing === undefined && titleMatches.length === 1 ? titleMatches[0] : undefined;
 				const nativeMatches =
 					existing === undefined && uniqueTitle === undefined && source.kind === "brief"
@@ -1175,6 +1186,8 @@ export class TasksState {
 				const idTaken = candidate.id !== undefined && items.some((row) => row.id === candidate.id);
 				const kind: TaskKind = candidate.kind ?? (source.kind === "reminders" ? "followup" : "task");
 				if (!TASK_KINDS.has(kind)) throw new TaskRefused("invalid_kind");
+				const captureKind = candidate.captureKind ?? null;
+				if (captureKind !== null && !CAPTURE_KINDS.has(captureKind)) throw new TaskRefused("invalid_body");
 				const item: StoredTask = {
 					id: candidate.id === undefined || idTaken ? randomUUID() : candidate.id,
 					title: candidate.title.slice(0, TASK_TITLE_MAX),
@@ -1203,6 +1216,7 @@ export class TasksState {
 					resolution: null,
 					...NEW_ITEM_DEFAULTS,
 					dueAuthority: candidate.due === null ? null : "candidate",
+					captureKind,
 				};
 				items = [...items, item];
 				changed = true;

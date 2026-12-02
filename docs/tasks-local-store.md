@@ -42,6 +42,7 @@ harnessy jarvis tasks snooze --id UUID --clear
 harnessy jarvis tasks chased --id UUID [--snooze-days N]
 harnessy jarvis tasks pin --id UUID --priority N [--days N]
 harnessy jarvis tasks unpin --id UUID
+harnessy jarvis tasks capture-note --note PATH [--apply] [--dry-run] [--owner-names NAMES]
 harnessy jarvis tasks rejected list
 harnessy jarvis tasks rejected clear --confirm
 harnessy jarvis tasks queue list
@@ -425,11 +426,14 @@ Install order: install a new release on the Mac first, then deploy the task
 service. The new Mac release works with the old service for every earlier
 operation. An old Mac release cannot install the items that the new service
 sends, so its commands fail after the write has arrived on the service.
+Meeting follow-ups use the same order. Until the service is new, the poll
+captures action items as before and keeps the notes in a pending list (see
+"Meeting follow-ups").
 
 - **Timeout.** A request to the hosted store has 10 seconds. A slower answer
   counts as "not reachable": the change is applied to the cache and queued.
 - **Old service.** Before the client sends an edit, it reads `GET /v1/health`.
-  The answer is `{ "ok": true, "api": 2, "build": "...", "capabilities": ["edit", "promote"] }`
+  The answer is `{ "ok": true, "api": 2, "build": "...", "capabilities": ["edit", "promote", "meeting-next-steps"] }`
   (plus `"priority-batch"` when that route is on). If the service does not list
   the capability, a new `edit` fails with `service_too_old` and a `message`
   that names the capability. Nothing is written. An edit that is already in
@@ -690,6 +694,65 @@ resolved item reopens it and clears the resolution. Refusals include
 
 For the 08:00 and 13:00 check-ins, `followup list --view overdue` gives the
 chase list and `followup list` the full open list, both as JSON.
+
+## Meeting follow-ups
+
+The Fathom poll adds follow-ups from each new meeting note. The full rules are
+in [Fathom polling](fathom-polling.md).
+
+- An open Fathom action item gives a follow-up with `captureKind: "action"`.
+- A commitment under "Next Steps" in the summary gives a follow-up with
+  `captureKind: "summary"`.
+- The transcript is not read.
+- If a different person owns the commitment, the status is `waiting` and
+  `waitingOn` is the name of that person. If you own it, or it has no owner,
+  the status is `todo`.
+- A date from the text ("by tomorrow", "by Friday", "Dec 5") is stored with
+  `dueAuthority: "candidate"`. It is not confirmed. Confirm it with
+  `harnessy jarvis tasks edit --id UUID --due YYYY-MM-DD`.
+- Nothing is closed automatically. If Fathom marks an action item complete,
+  the poll output shows the open follow-up as a suggestion and you close it.
+  The store does not keep the suggestion.
+- A follow-up that you resolved or dropped is not created again.
+
+`capture-note` does the same for one note that is already imported:
+
+```
+harnessy jarvis tasks capture-note --note PATH             # print only
+harnessy jarvis tasks capture-note --note PATH --apply     # store and sync
+```
+
+Without `--apply` the command prints `mode: "dry-run"`, the `lines` of the
+plan and the `items`, and writes nothing. With `--apply` it stores the new
+follow-ups, queues them when sync is configured, replays the queue one time
+and prints `result` and `tasksSync`. A second run creates nothing, because
+the identities come from the `Fingerprint:` line of the note. Refusals are
+`note_unreadable` and `note_without_fingerprint`. There is no command that
+captures all older notes. Other refusals are `note_too_large` (more than 2
+MB). The command reads `fathom.owner_names` and `fathom.next_steps` from the
+Jarvis configuration of `--target`.
+
+Next Steps follow-ups and the newer fields need the service capability
+`meeting-next-steps`. The poll and `capture-note --apply` read
+`GET /v1/health` before capture. If the service does not list the capability,
+or gives no answer that can be used, they capture the action items as the
+earlier release did and add the note to `meeting-capture-pending.json` (next
+to `tasks.json`, mode `0600`). A later poll captures the pending notes when
+the service lists the capability. No change waits in the queue for this
+reason, so other task changes continue to sync. `fathom.next_steps: false`
+turns Next Steps capture off.
+
+The pending file has two lists. `items` holds the notes that wait, each with
+`path`, `fingerprint`, `firstSeenAt`, `attempts` and `lastFailedDay`. `stuck`
+holds the notes whose file is gone or changed after passes on 3 different
+days or after 7 days; they are kept, and `capture-note --apply` on the note
+removes its entry. The file holds no meeting text. The capture result lists a
+note that could not be added in `failures` (`pending_full`,
+`pending_unwritable`, `fingerprint_not_standard`).
+
+The poll keeps the last capabilities of the service in
+`tasks.json.service-capabilities.json`. This file is a record only; a pass
+does not use it to decide.
 
 ## Close-out (for the 18:30 routine)
 

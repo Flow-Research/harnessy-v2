@@ -56,20 +56,32 @@ Default URL: `https://tasks.187-77-170-118.sslip.io`
 `GET /health` and `GET /v1/health` need no token. The answer is:
 
 ```json
-{ "ok": true, "api": 2, "build": "dev", "capabilities": ["edit", "promote"] }
+{ "ok": true, "api": 2, "build": "dev", "capabilities": ["edit", "promote", "meeting-next-steps"] }
 ```
 
 - `api` is the API generation. Generation 2 added `build` and `capabilities`.
 - `build` is the value of the `TASKS_BUILD` environment variable. Set it to the
   commit of the image, for example in the compose file. The default is `dev`.
-- `capabilities` always has `edit` and `promote`. It also has `priority-batch`
-  when `TASKS_ENABLE_PRIORITY_BATCH=1`.
+- `capabilities` always has `edit`, `promote` and `meeting-next-steps`. It also
+  has `priority-batch` when `TASKS_ENABLE_PRIORITY_BATCH=1`.
+- `meeting-next-steps` means that `POST /v1/followups/ingest` stores the item
+  fields `captureKind`, `status`, `waitingOn`, `due` and `dueAuthority`, and
+  accepts a batch of at most 80 items. A captured `due` is always stored with
+  `dueAuthority: "candidate"`; the route refuses `"human"`. The route also
+  refuses a `due` that is not a real day, a `waitingOn` on an item whose
+  status is not `waiting`, and a `link` that is not `https://fathom.video/...`.
 
 The Mac reads this route before it sends an edit or a promote. If the service
 does not list the capability, a new edit fails with `service_too_old` and
 nothing is written. A queued edit, and each change that was queued after it,
 stays in the queue; the sync sends the earlier changes and reports the rest
 as `heldBack`.
+
+The Mac also reads this route before it captures a meeting note. If the
+service does not list `meeting-next-steps`, the Mac captures the action items
+in the earlier form, which needs no capability, and keeps the note in a
+pending list until the service is new. A batch with the newer fields that is
+in the queue is not sent to a service without the capability.
 
 ## Deploy order: the Mac first, then the service
 
@@ -80,7 +92,8 @@ older than this one has a strict reader that cannot install such an item: its
 write arrives on the service, but its own cache stays old and the command
 fails. The new Mac release works with the old service for every earlier
 operation; only `edit` and `promote` wait (`service_too_old`) until the
-service is new.
+service is new. Meeting capture keeps the earlier form until the service is
+new, and then adds the Next Steps follow-ups of the notes that waited.
 
 ## Error status
 

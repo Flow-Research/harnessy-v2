@@ -28,7 +28,12 @@ import * as Result from "effect/Result";
 
 import { extractBriefTasks } from "../../read-model/followups.ts";
 import { candidatesFromExtracted, type PromoteRequest, parsePromote, promoteTask } from "./ingest.ts";
-import { applyMeetingFollowupBatch, type MeetingFollowupBatch } from "./meeting-followups.ts";
+import {
+	applyMeetingFollowupBatch,
+	MEETING_NEXT_STEPS_CAPABILITY,
+	type MeetingFollowupBatch,
+	meetingBatchNeedsNextSteps,
+} from "./meeting-followups.ts";
 import {
 	defaultTasksFile,
 	type FollowupInput,
@@ -96,7 +101,10 @@ export type QueuedMutation =
 			readonly allocations?: ReadonlyArray<{ readonly id: string; readonly fingerprint: string }>;
 	  }
 	| {
-			/** Follow-ups from one meeting note's action items. */
+			/**
+			 * Follow-ups from one meeting note. A batch with Next Steps items or the newer item fields needs
+			 * the service capability `meeting-next-steps`; a batch in the older shape needs none.
+			 */
 			readonly op: "ingestMeeting";
 			readonly batch: MeetingFollowupBatch;
 	  }
@@ -264,14 +272,20 @@ export const resolveSyncConfig = (input: {
 };
 
 /**
+ * The path of the tasks sync configuration file: `HARNESSY_TASKS_SYNC_CONFIG`
+ * (trimmed; an empty value is the same as no value), else
+ * `<homeRoot>/.config/harnessy/tasks-sync.json`. Every command reads the path
+ * through this function.
+ */
+export const tasksSyncConfigPath = (homeRoot: string = homedir(), env: NodeJS.ProcessEnv = process.env): string =>
+	env.HARNESSY_TASKS_SYNC_CONFIG?.trim() || join(homeRoot, ".config", "harnessy", "tasks-sync.json");
+
+/**
  * Sync settings for jobs that run for `homeRoot`: `HARNESSY_TASKS_*` first, then
  * `<homeRoot>/.config/harnessy/tasks-sync.json`. Undefined when sync is not set up.
  */
 export const homeTasksSyncConfig = (homeRoot: string, env: NodeJS.ProcessEnv = process.env) =>
-	resolveSyncConfig({
-		env,
-		configFile: env.HARNESSY_TASKS_SYNC_CONFIG?.trim() || join(homeRoot, ".config", "harnessy", "tasks-sync.json"),
-	});
+	resolveSyncConfig({ env, configFile: tasksSyncConfigPath(homeRoot, env) });
 
 export type OwnerNamesSource = "flag" | "config" | "env" | "login" | "none";
 
@@ -329,7 +343,8 @@ export const readQueue = (path: string): TasksSyncQueue => {
 	return { version: 1, items: value.items as QueuedMutation[] };
 };
 
-const atomicWrite = (file: string, value: unknown): void => {
+/** Write JSON through a temporary file and a rename, with mode 0600. */
+export const atomicWrite = (file: string, value: unknown): void => {
 	mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
 	const temp = `${file}.${randomUUID()}.tmp`;
 	const written = Result.try(() => {
@@ -728,8 +743,13 @@ export const createFetchTransport = (timeoutMs: number = TASKS_REQUEST_TIMEOUT_M
 export const fetchTransport: TasksTransport = createFetchTransport();
 
 /** The service capability that a queued mutation needs. Older mutations need none. */
-const capabilityOf = (mutation: QueuedMutation): string | undefined =>
-	mutation.op === "edit" || mutation.op === "promote" ? mutation.op : undefined;
+const capabilityOf = (mutation: QueuedMutation): string | undefined => {
+	if (mutation.op === "edit" || mutation.op === "promote") return mutation.op;
+	// An older service drops the fields that it does not know, so such a batch waits for a newer one.
+	if (mutation.op === "ingestMeeting" && isRecord(mutation.batch) && Array.isArray(mutation.batch.items))
+		return meetingBatchNeedsNextSteps(mutation.batch) ? MEETING_NEXT_STEPS_CAPABILITY : undefined;
+	return undefined;
+};
 
 /**
  * The capabilities that the mutations need and the service does not offer. The

@@ -109,6 +109,32 @@
 - The portal runs task writes and syncs one after another, so writes that
   arrive together do not get `stale_revision`.
 - The portal server option `prioritySync` is now `tasksSync`.
+- The Fathom poll gives a follow-up with another owner the status `waiting`
+  and sets `waitingOn` to that owner. A follow-up with no owner, or with the
+  user as owner, stays `todo`. Follow-ups from action items get
+  `captureKind: "action"`. The user's names come from `--owner-names`,
+  `fathom.owner_names`, `ownerNames` in the tasks sync configuration or
+  `HARNESSY_TASKS_OWNER_NAMES`, plus the recorder of the meeting. With only
+  the login name, an owner whose first word is that name is the user, and the
+  poll says so one time.
+- New meeting notes have two more metadata lines, `- Recording:` (the link, or
+  `none`) and `- Recorded By:` (only when the recorder is the user). The
+  title, the participant names and the fingerprint are written as one line
+  each. An action item with no owner whose text ends with "(owner: …)" gets
+  the mark ` (owner: )`, so the note reads back as the same items.
+- The recorder of a meeting counts as the user only when the recorder's email
+  is the account email or is in the new `fathom.owner_emails`. With no email
+  configured the poll says once that it reads the recorder as the user.
+  `fathom.known_names` lists names that are always read as an owner.
+- Next Steps follow-ups and the item fields `captureKind`, `status`,
+  `waitingOn`, `due` and `dueAuthority` need the tasks service capability
+  `meeting-next-steps`. Install order stays Mac first, then the service:
+  against a service without the capability the poll captures action items as
+  before, keeps the note in `meeting-capture-pending.json` and captures its
+  Next Steps after the service is deployed. `POST /v1/followups/ingest`
+  accepts at most 80 items (50 before) and refuses a date that does not
+  exist, a `waitingOn` without the status `waiting`, and a link that is not a
+  `fathom.video` address.
 
 ### Added
 
@@ -309,6 +335,22 @@
   in the read model). Rows that exist only in Markdown files are not in it;
   `otherSources` counts those that are yours, open and not waiting. The portal reads a cached tasks response again
   when the store file or the Lagos calendar day changes.
+- The Fathom poll captures the commitments under "Next Steps" in a meeting
+  summary as follow-ups in the task store (`captureKind: "summary"`), with the
+  owner that the summary names and the recording as link. A date phrase such
+  as "by tomorrow", "by Friday", "next week" or "Dec 5" gives a due date with
+  `dueAuthority: "candidate"`, which the user confirms. A commitment that an
+  action item of the same note states is not added again. The transcript is
+  not read, and nothing is closed: an action item that Fathom marks complete
+  is reported as a suggestion in the poll output. `fathom.next_steps: false`
+  restores the earlier capture.
+- `harnessy jarvis meeting fathom poll --dry-run` fetches and extracts, writes
+  nothing, and prints the follow-ups of each new note with kind, owner,
+  status, due date and date phrase.
+- `harnessy jarvis tasks capture-note --note PATH [--apply]` captures the
+  follow-ups of one imported note. It prints by default, stores with
+  `--apply`, and creates nothing on a second run. It reads the same settings
+  as the poll and refuses a file that is not an imported Fathom note.
 
 ### Fixed
 
