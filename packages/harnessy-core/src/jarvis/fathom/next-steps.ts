@@ -367,9 +367,13 @@ const DATE_AFTER_WEEKDAY = new RegExp(
 const NEGATION = /\b(?:not|never|don['’]?t|cannot|can['’]t|won['’]t|shouldn['’]t|no earlier than|after)\b/iu;
 /** "EOD" after the day name: "by Wednesday EOD". */
 const END_OF_DAY_AFTER = /^,? (?:eod|cob|end of day)\b/iu;
-/** A second day after "or": "by Friday or Monday", "on Dec 5 or 6". The text names two days, so none is taken. */
-const OR_ANOTHER_DAY = new RegExp(
-	`^,? or (?:by |on |this |next |the )?(?:${WEEKDAY}|${MONTH}|tomorrow|today|week|\\d)`,
+/**
+ * A second day after "or", "and" or "&": "by Friday or Monday", "on Tuesday and
+ * Thursday", "on Dec 5 or 6". The text names two days, so none is taken. A day
+ * word must be a whole word: "and decide" does not name December.
+ */
+const ANOTHER_DAY = new RegExp(
+	`^,? (?:or|and|&) (?:by |on |this |next |the )?(?:(?:${WEEKDAY}|${MONTH}|tomorrow|today|week)\\b|\\d)`,
 	"iu",
 );
 
@@ -403,7 +407,7 @@ const daysBetween = (from: string, to: string): number =>
  * with it ("by Wed 9 Dec"), and then the day and month give the date.
  *
  * No date when the clause has a negation or the word "after" before the
- * phrase, and when "or" joins the phrase to a second day.
+ * phrase, and when "or", "and" or "&" joins the phrase to a second day.
  */
 export const dueFromPhrase = (
 	input: string,
@@ -424,7 +428,7 @@ export const dueFromPhrase = (
 		const clause = before.slice(
 			Math.max(before.lastIndexOf("."), before.lastIndexOf(";"), before.lastIndexOf(",")) + 1,
 		);
-		if (day === null || NEGATION.test(clause) || OR_ANOTHER_DAY.test(text.slice(end, end + 40))) unresolved = true;
+		if (day === null || NEGATION.test(clause) || ANOTHER_DAY.test(text.slice(end, end + 40))) unresolved = true;
 		else
 			found.push({
 				day,

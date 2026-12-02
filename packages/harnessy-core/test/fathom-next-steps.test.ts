@@ -566,6 +566,15 @@ describe("dueFromPhrase", () => {
 		expect(due("Send it tomorrow or next week")).toBeNull();
 		expect(due("Send it by Friday or sooner")).toBe("2026-12-04");
 		expect(due("Send the plan or the draft by Friday")).toBe("2026-12-04");
+		// Two days joined by "and" or "&", also when the second day has no "by" or "on".
+		expect(dueFromPhrase("Hold reviews on Tuesday and Thursday.", MONDAY)).toBeNull();
+		expect(dueFromPhrase("Deliver by Dec 3 and 4.", MONDAY)).toBeNull();
+		expect(due("Hold reviews on Tuesday & Thursday")).toBeNull();
+		expect(due("Send it tomorrow and on Friday")).toBeNull();
+		// An "and" that joins no second day leaves the date.
+		expect(due("Send the terms and the pricing by Friday.")).toBe("2026-12-04");
+		expect(due("Send the terms by Friday and decide on the pricing")).toBe("2026-12-04");
+		expect(due("Send the terms by Friday or decide on the pricing")).toBe("2026-12-04");
 		expect(due("Don't publish before Dec 5")).toBeNull();
 		expect(due("Publish not before Dec 5")).toBeNull();
 		expect(due("Publish after Dec 5")).toBeNull();
