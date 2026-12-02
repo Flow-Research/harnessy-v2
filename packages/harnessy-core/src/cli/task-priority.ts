@@ -3,11 +3,13 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { Console, Effect, Option } from "effect";
 import { Command, Flag } from "effect/cli";
+import * as Result from "effect/Result";
 import { z } from "zod";
 import { finishPriorityRun } from "../jarvis/tasks/priority-apply.ts";
 import { priorityEvidence } from "../jarvis/tasks/priority-evidence.ts";
 import { formatPriorityTable, rankSnapshot, readPriorityStore } from "../jarvis/tasks/priority-shadow.ts";
 import { defaultTasksFile } from "../jarvis/tasks/store.ts";
+import { resolveOwnerNames, resolveSyncConfig } from "../jarvis/tasks/sync.ts";
 
 export const taskPriorityCommand = Command.make(
 	"priority",
@@ -15,6 +17,12 @@ export const taskPriorityCommand = Command.make(
 		tasksFile: Flag.String("tasks-file").pipe(Flag.optional),
 		evidence: Flag.String("evidence").pipe(Flag.optional),
 		at: Flag.String("at").pipe(Flag.optional),
+		ownerNames: Flag.String("owner-names").pipe(
+			Flag.optional,
+			Flag.withDescription(
+				'Comma-separated names that mean "me" for a task with no reviewed evidence. The first of these that gives a name is used: this option, ownerNames in the sync config, HARNESSY_TASKS_OWNER_NAMES, the login name.',
+			),
+		),
 		view: Flag.String("view").pipe(
 			Flag.optional,
 			Flag.withDescription("Filter the shadow view: all, mine, waiting, or candidates."),
@@ -36,7 +44,11 @@ export const taskPriorityCommand = Command.make(
 			const instant = Option.getOrUndefined(flags.at);
 			const at = instant === undefined ? new Date() : new Date(z.iso.datetime({ offset: true }).parse(instant));
 			const store = readPriorityStore(file);
-			const snapshot = await rankSnapshot(store, evidence, at);
+			const explicit = Option.getOrUndefined(flags.ownerNames);
+			// A sync config that cannot be read must not stop a local preview. An option that gives no name falls through to it.
+			const config = Result.getOrUndefined(Result.try(() => resolveSyncConfig({})));
+			const owners = resolveOwnerNames({ explicit, config }).names;
+			const snapshot = await rankSnapshot(store, evidence, at, undefined, undefined, owners);
 			const view = z.enum(["all", "mine", "waiting", "candidates"]).parse(Option.getOrElse(flags.view, () => "all"));
 			if (view !== "all" && flags.apply) throw new Error("Write-back requires the full preview");
 			if (view === "candidates")
@@ -60,6 +72,6 @@ export const taskPriorityCommand = Command.make(
 		}).pipe(Effect.flatMap(Console.log)),
 ).pipe(
 	Command.withDescription(
-		"Preview action priorities from a local task store. Calendar and mail are offline by default. Write-back requires a service with priority batches enabled, --apply, and --confirm with the preview snapshot ID. The Mac cache updates on the next successful sync.",
+		"Preview action priorities from a local task store. A task with no reviewed evidence is scored from its stored owner, due date, importance, source and age. Calendar and mail are offline by default. Write-back requires a service with priority batches enabled, --apply, and --confirm with the preview snapshot ID. The Mac cache updates on the next successful sync.",
 	),
 );

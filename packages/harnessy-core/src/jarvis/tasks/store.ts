@@ -48,6 +48,11 @@ export type TaskKind = "task" | "followup";
 /** Follow-up views: open (sorted by priority then due), overdue (open and past due), resolved, or all. */
 export type FollowupView = "open" | "overdue" | "resolved" | "all";
 export type StoredTaskSourceKind = "brief" | "reminders" | "register" | "status-md" | "meeting" | "native";
+/** Who set the due date: the user (`human`) or a capture from text that the user has not confirmed (`candidate`). */
+export type TaskDueAuthority = "human" | "candidate";
+export type TaskImportance = "I1" | "I2" | "I3" | "I4";
+/** Which part of a meeting record an item came from. */
+export type TaskCaptureKind = "action" | "summary" | "transcript";
 
 export interface StoredTaskSource {
 	readonly kind: StoredTaskSourceKind;
@@ -79,6 +84,47 @@ export interface StoredTask {
 	/** When a follow-up was resolved, and the note recorded with it. */
 	readonly resolvedAt: string | null;
 	readonly resolution: string | null;
+	/** Who set `due`. Null when there is no due date, or for a date stored before this field. */
+	readonly dueAuthority: TaskDueAuthority | null;
+	/** Reminders stay silent until this day (YYYY-MM-DD). */
+	readonly snoozedUntil: string | null;
+	/** The last day the user chased this item, and how many days were recorded. */
+	readonly chasedAt: string | null;
+	readonly chaseCount: number;
+	/** A rank the user pinned by hand, used until `pinExpiresAt`. */
+	readonly manualPriority: number | null;
+	readonly pinExpiresAt: string | null;
+	readonly importance: TaskImportance | null;
+	/** When the user last edited the title. Ingest keeps an edited title. */
+	readonly editedAt: string | null;
+	readonly captureKind: TaskCaptureKind | null;
+}
+
+/** The fields `TasksState.edit` can change. Null clears a field that can be empty. */
+export interface TaskEdit {
+	readonly title?: string;
+	readonly owner?: string | null;
+	readonly due?: string | null;
+	readonly dueAuthority?: TaskDueAuthority | null;
+	readonly project?: string | null;
+	readonly link?: string | null;
+	readonly waitingOn?: string | null;
+	/** Open statuses only. Outcome and resolve close an item. */
+	readonly status?: "todo" | "doing" | "waiting";
+	readonly importance?: TaskImportance | null;
+	readonly snoozedUntil?: string | null;
+	readonly manualPriority?: number | null;
+	readonly pinExpiresAt?: string | null;
+	/** A day (YYYY-MM-DD) on which the user chased the item. */
+	readonly chased?: string;
+}
+
+/** The derived source that `TasksState.ingest` records on its items. */
+export interface IngestSource {
+	readonly kind: Exclude<StoredTaskSourceKind, "native">;
+	readonly path: string;
+	readonly displayRef: string;
+	readonly briefDate: string | null;
 }
 
 export interface TasksStore {
@@ -107,6 +153,8 @@ export interface FollowupInput {
 	readonly owner?: string | null;
 	readonly waitingOn?: string | null;
 	readonly due?: string | null;
+	/** Who set `due`. A due date with no authority is stored as `human`. */
+	readonly dueAuthority?: TaskDueAuthority | null;
 	readonly priority?: number;
 	readonly link?: string | null;
 	readonly project?: string | null;
@@ -133,6 +181,14 @@ export interface IngestCandidate {
 	/** An http(s) link for a new item, such as the meeting recording. */
 	readonly link?: string | null;
 	readonly project?: string | null;
+	/** Which part of a meeting record a new item came from. */
+	readonly captureKind?: TaskCaptureKind | null;
+	/**
+	 * Match a stored item by fingerprint only, never by title. A meeting can state
+	 * one title in two places (an action item and a summary line), and these are
+	 * two items: neither takes the fingerprint or the source of the other.
+	 */
+	readonly exactOnly?: boolean;
 }
 
 export interface TaskSidecarItem {
@@ -157,6 +213,68 @@ export const lagosCalendarDate = (date: Date): string =>
 		day: "2-digit",
 	}).format(date);
 
+/** The calendar day `days` after `day` (YYYY-MM-DD). */
+export const taskDayAfter = (day: string, days: number): string => {
+	const [year, month, date] = day.split("-").map(Number);
+	return new Date(Date.UTC(year!, month! - 1, date! + days)).toISOString().slice(0, 10);
+};
+
+/**
+ * The day a snooze ends: a YYYY-MM-DD date, `tomorrow`, or `monday` (the next
+ * Monday after `today`). `today` is a calendar day in Africa/Lagos.
+ */
+export const snoozeDay = (value: string, today: string): string => {
+	const word = value.trim().toLowerCase();
+	if (word === "tomorrow") return taskDayAfter(today, 1);
+	if (word === "monday") return taskDayAfter(today, (8 - new Date(`${today}T00:00:00.000Z`).getUTCDay()) % 7 || 7);
+	if (!TASK_DAY.test(word)) throw new TaskRefused("invalid_snooze");
+	return word;
+};
+
+/**
+ * A dropped item stops ingest from creating the same item again for this long
+ * after the drop. The drop time is the `updatedAt` of the dropped item: a later
+ * title, link or priority change keeps `updatedAt` on a dropped item, so it
+ * does not extend the time.
+ */
+export const TASK_TOMBSTONE_MS = 14 * 24 * 60 * 60 * 1000;
+
+/**
+ * Refusal codes that mean "this exact mutation can never succeed". The sync
+ * client moves a queued mutation to the rejected file only for these codes.
+ * Every other failure (a busy or full store, a server fault, a code that this
+ * list does not know) keeps the mutation in the queue for the next sync.
+ */
+export const TASK_PERMANENT_REFUSAL_CODES: ReadonlySet<string> = new Set([
+	"duplicate_id",
+	"invalid_body",
+	"invalid_chased",
+	"invalid_due",
+	"invalid_due_authority",
+	"invalid_edit",
+	"invalid_fingerprint",
+	"invalid_id",
+	"invalid_importance",
+	"invalid_index",
+	"invalid_kind",
+	"invalid_line",
+	"invalid_link",
+	"invalid_outcome",
+	"invalid_owner",
+	"invalid_pin",
+	"invalid_priority",
+	"invalid_project",
+	"invalid_resolution",
+	"invalid_snooze",
+	"invalid_source",
+	"invalid_status",
+	"invalid_title",
+	"invalid_waiting_on",
+	"owner_required",
+	"task_closed",
+	"task_missing",
+]);
+
 /** Default store path: `<home>/.harnessy/portal/tasks.json`. */
 export const defaultTasksFile = (homeRoot: string): string => join(homeRoot, ".harnessy", "portal", "tasks.json");
 
@@ -179,8 +297,8 @@ export const taskFingerprint = (
 
 export class TaskRefused extends Error {
 	readonly code: string;
-	constructor(code: string) {
-		super(code);
+	constructor(code: string, message: string = code) {
+		super(message);
 		this.name = "TaskRefused";
 		this.code = code;
 	}
@@ -190,9 +308,7 @@ const STATUSES: ReadonlySet<string> = new Set(["todo", "doing", "waiting", "done
 const OUTCOMES: ReadonlySet<string> = new Set(["done", "carried", "dropped", "delegated"]);
 const KINDS: ReadonlySet<string> = new Set(["brief", "reminders", "register", "status-md", "meeting", "native"]);
 const SOURCE_KEYS = "briefDate,displayRef,kind,line,path";
-/** Items written before follow-ups have the base keys; they read as `kind: "task"`. */
-const BASE_ITEM_KEYS =
-	"carriedFrom,createdAt,due,fingerprint,id,outcome,owner,priority,project,source,status,title,updatedAt";
+/** The 18 keys that every stored item must have. Items written before follow-ups lack five of them and read as `kind: "task"`. */
 const ITEM_KEYS =
 	"carriedFrom,createdAt,due,fingerprint,id,kind,link,outcome,owner,priority,project,resolution,resolvedAt,source,status,title,updatedAt,waitingOn";
 const TASK_KINDS: ReadonlySet<string> = new Set(["task", "followup"]);
@@ -252,45 +368,101 @@ const isSource = (value: unknown): value is StoredTaskSource => {
 	return true;
 };
 
-/** An item with the base keys gains the follow-up fields as a plain task. */
-const upgradeItem = (value: unknown): unknown =>
-	isRecord(value) && Object.keys(value).sort().join(",") === BASE_ITEM_KEYS
-		? { ...value, ...FOLLOWUP_DEFAULTS }
-		: value;
+const isRevision = (value: unknown): value is number =>
+	typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
 
-const isStoredTask = (value: unknown): value is StoredTask => {
-	if (!isRecord(value) || Object.keys(value).sort().join(",") !== ITEM_KEYS) return false;
-	if (typeof value.kind !== "string" || !TASK_KINDS.has(value.kind)) return false;
-	if (value.waitingOn !== null && !isText(value.waitingOn, TASK_WAITING_ON_MAX)) return false;
-	if (value.link !== null && !isLink(value.link)) return false;
-	if (value.resolvedAt !== null && !isInstant(value.resolvedAt)) return false;
-	if (value.resolution !== null && !isText(value.resolution, TASK_RESOLUTION_MAX)) return false;
-	if (!isId(value.id) || !isText(value.title, TASK_TITLE_MAX)) return false;
-	if (typeof value.status !== "string" || !STATUSES.has(value.status)) return false;
-	if (value.owner !== null && !isText(value.owner, TASK_OWNER_MAX)) return false;
-	if (value.due !== null && !isDay(value.due)) return false;
-	if (value.project !== null && !isText(value.project, TASK_PROJECT_MAX)) return false;
-	if (
-		!Number.isInteger(value.priority) ||
-		(value.priority as number) < 0 ||
-		(value.priority as number) > TASK_PRIORITY_MAX
-	)
-		return false;
-	if (value.outcome !== null && (typeof value.outcome !== "string" || !OUTCOMES.has(value.outcome))) return false;
-	if (value.carriedFrom !== null && !isDay(value.carriedFrom)) return false;
+const DUE_AUTHORITIES: ReadonlySet<string> = new Set(["human", "candidate"]);
+const IMPORTANCES: ReadonlySet<string> = new Set(["I1", "I2", "I3", "I4"]);
+const CAPTURE_KINDS: ReadonlySet<string> = new Set(["action", "summary", "transcript"]);
+const REQUIRED_ITEM_KEYS = ITEM_KEYS.split(",");
+const FOLLOWUP_KEYS = Object.keys(FOLLOWUP_DEFAULTS);
+/** Fields added after the 18 required keys. A reader fills these when a stored item does not have them. */
+const NEW_ITEM_DEFAULTS = {
+	dueAuthority: null,
+	snoozedUntil: null,
+	chasedAt: null,
+	chaseCount: 0,
+	manualPriority: null,
+	pinExpiresAt: null,
+	importance: null,
+	editedAt: null,
+	captureKind: null,
+} as const;
+/** The optional item keys, in the order a new item writes them. */
+export const TASK_OPTIONAL_KEYS: ReadonlyArray<string> = Object.keys(NEW_ITEM_DEFAULTS);
+const KNOWN_ITEM_KEYS: ReadonlySet<string> = new Set([...REQUIRED_ITEM_KEYS, ...TASK_OPTIONAL_KEYS]);
+/** An item keeps at most this many keys that this version does not know. */
+export const TASK_UNKNOWN_KEYS_MAX = 16;
+/** An unknown key and its value must serialize to fewer bytes than this. */
+export const TASK_UNKNOWN_KEY_MAX_BYTES = 256;
+
+const isPriority = (value: unknown): value is number =>
+	typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= TASK_PRIORITY_MAX;
+
+/**
+ * Read one stored item. The 18 required keys are validated as before. The
+ * optional keys are validated when present and get their default when absent.
+ * A key this version does not know is kept when it is small and primitive, so
+ * an older reader does not remove data that a newer writer added. An item with
+ * none of the follow-up keys is the older 13-key shape and reads as a plain task.
+ */
+const parseItem = (raw: unknown): StoredTask | undefined => {
+	if (!isRecord(raw)) return undefined;
+	const value: Record<string, unknown> = FOLLOWUP_KEYS.some((key) => Object.hasOwn(raw, key))
+		? { ...raw }
+		: { ...raw, ...FOLLOWUP_DEFAULTS };
+	if (!REQUIRED_ITEM_KEYS.every((key) => Object.hasOwn(value, key))) return undefined;
+	if (typeof value.kind !== "string" || !TASK_KINDS.has(value.kind)) return undefined;
+	if (value.waitingOn !== null && !isText(value.waitingOn, TASK_WAITING_ON_MAX)) return undefined;
+	if (value.link !== null && !isLink(value.link)) return undefined;
+	if (value.resolvedAt !== null && !isInstant(value.resolvedAt)) return undefined;
+	if (value.resolution !== null && !isText(value.resolution, TASK_RESOLUTION_MAX)) return undefined;
+	if (!isId(value.id) || !isText(value.title, TASK_TITLE_MAX)) return undefined;
+	if (typeof value.status !== "string" || !STATUSES.has(value.status)) return undefined;
+	if (value.owner !== null && !isText(value.owner, TASK_OWNER_MAX)) return undefined;
+	if (value.due !== null && !isDay(value.due)) return undefined;
+	if (value.project !== null && !isText(value.project, TASK_PROJECT_MAX)) return undefined;
+	if (!isPriority(value.priority)) return undefined;
+	if (value.outcome !== null && (typeof value.outcome !== "string" || !OUTCOMES.has(value.outcome))) return undefined;
+	if (value.carriedFrom !== null && !isDay(value.carriedFrom)) return undefined;
 	if (
 		value.fingerprint !== null &&
 		(typeof value.fingerprint !== "string" || !TASK_FINGERPRINT.test(value.fingerprint))
 	)
-		return false;
-	if (!isSource(value.source) || !isInstant(value.createdAt) || !isInstant(value.updatedAt)) return false;
-	return true;
+		return undefined;
+	if (!isSource(value.source) || !isInstant(value.createdAt) || !isInstant(value.updatedAt)) return undefined;
+	let unknown = 0;
+	for (const [key, entry] of Object.entries(value)) {
+		if (KNOWN_ITEM_KEYS.has(key)) continue;
+		unknown += 1;
+		if (unknown > TASK_UNKNOWN_KEYS_MAX) return undefined;
+		if (entry !== null && typeof entry !== "string" && typeof entry !== "number" && typeof entry !== "boolean")
+			return undefined;
+		if (Buffer.byteLength(`${JSON.stringify(key)}:${JSON.stringify(entry)}`, "utf8") >= TASK_UNKNOWN_KEY_MAX_BYTES)
+			return undefined;
+	}
+	for (const [key, fallback] of Object.entries(NEW_ITEM_DEFAULTS))
+		if (!Object.hasOwn(value, key)) value[key] = fallback;
+	if (
+		value.dueAuthority !== null &&
+		(typeof value.dueAuthority !== "string" || !DUE_AUTHORITIES.has(value.dueAuthority))
+	)
+		return undefined;
+	if (value.snoozedUntil !== null && !isDay(value.snoozedUntil)) return undefined;
+	if (value.chasedAt !== null && !isDay(value.chasedAt)) return undefined;
+	if (!isRevision(value.chaseCount)) return undefined;
+	if (value.manualPriority !== null && !isPriority(value.manualPriority)) return undefined;
+	if (value.pinExpiresAt !== null && !isInstant(value.pinExpiresAt)) return undefined;
+	if (value.importance !== null && (typeof value.importance !== "string" || !IMPORTANCES.has(value.importance)))
+		return undefined;
+	if (value.editedAt !== null && !isInstant(value.editedAt)) return undefined;
+	if (value.captureKind !== null && (typeof value.captureKind !== "string" || !CAPTURE_KINDS.has(value.captureKind)))
+		return undefined;
+	return value as unknown as StoredTask;
 };
 
-const isRevision = (value: unknown): value is number =>
-	typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
-
-const parseStore = (value: unknown): TasksStore | undefined => {
+/** Validate a whole store document. The top level is strict; items are read by `parseItem`. */
+export const parseTasksStore = (value: unknown): TasksStore | undefined => {
 	if (
 		!isRecord(value) ||
 		value.version !== TASKS_STORE_VERSION ||
@@ -302,11 +474,168 @@ const parseStore = (value: unknown): TasksStore | undefined => {
 	if (keys !== "items,version" && keys !== "items,revision,version") return undefined;
 	const revision = value.revision === undefined ? 0 : value.revision;
 	if (!isRevision(revision)) return undefined;
-	const items = value.items.map(upgradeItem);
-	if (!items.every(isStoredTask)) return undefined;
+	const items: StoredTask[] = [];
+	for (const raw of value.items) {
+		const item = parseItem(raw);
+		if (item === undefined) return undefined;
+		items.push(item);
+	}
 	const ids = new Set(items.map((item) => item.id));
 	if (ids.size !== items.length) return undefined;
 	return { version: TASKS_STORE_VERSION, revision, items };
+};
+
+const EDIT_KEYS: ReadonlySet<string> = new Set([
+	"title",
+	"owner",
+	"due",
+	"dueAuthority",
+	"project",
+	"link",
+	"waitingOn",
+	"status",
+	"importance",
+	"snoozedUntil",
+	"manualPriority",
+	"pinExpiresAt",
+	"chased",
+]);
+/** A closed item accepts these edits only. Reopening stays with outcome. */
+const CLOSED_EDIT_KEYS: ReadonlySet<string> = new Set(["title", "link", "editedAt"]);
+
+/**
+ * Validate an edit from the CLI, the sync queue or an HTTP body, with the same
+ * limits as `add`. The result holds only the keys that were given.
+ */
+export const parseTaskEdit = (value: unknown): TaskEdit => {
+	if (!isRecord(value)) throw new TaskRefused("invalid_edit");
+	const given = Object.keys(value).filter((key) => value[key] !== undefined);
+	if (given.length === 0 || given.some((key) => !EDIT_KEYS.has(key))) throw new TaskRefused("invalid_edit");
+	const has = (key: string): boolean => value[key] !== undefined;
+	const text = (key: string, max: number, code: string): string | null => {
+		const entry = value[key];
+		if (entry !== null && typeof entry !== "string") throw new TaskRefused(code);
+		return optionalText(entry, max, code);
+	};
+	const edit: { -readonly [K in keyof TaskEdit]: TaskEdit[K] } = {};
+	if (has("title")) {
+		const title = typeof value.title === "string" ? boundedText(value.title, TASK_TITLE_MAX) : undefined;
+		if (title === undefined) throw new TaskRefused("invalid_title");
+		edit.title = title;
+	}
+	if (has("owner")) edit.owner = text("owner", TASK_OWNER_MAX, "invalid_owner");
+	if (has("due")) {
+		if (value.due !== null && typeof value.due !== "string") throw new TaskRefused("invalid_due");
+		edit.due = optionalDay(value.due, "invalid_due");
+	}
+	if (has("dueAuthority")) {
+		const authority = value.dueAuthority;
+		if (authority !== null && authority !== "human" && authority !== "candidate")
+			throw new TaskRefused("invalid_due_authority");
+		// A cleared due date has no authority.
+		if (authority !== null && edit.due === null) throw new TaskRefused("invalid_due_authority");
+		edit.dueAuthority = authority;
+	}
+	if (has("project")) edit.project = text("project", TASK_PROJECT_MAX, "invalid_project");
+	if (has("link")) {
+		if (value.link !== null && typeof value.link !== "string") throw new TaskRefused("invalid_link");
+		edit.link = optionalLink(value.link);
+	}
+	if (has("waitingOn")) edit.waitingOn = text("waitingOn", TASK_WAITING_ON_MAX, "invalid_waiting_on");
+	if (has("status")) {
+		const status = value.status;
+		if (status !== "todo" && status !== "doing" && status !== "waiting") throw new TaskRefused("invalid_status");
+		edit.status = status;
+	}
+	if (has("importance")) {
+		const importance = value.importance;
+		if (
+			importance !== null &&
+			importance !== "I1" &&
+			importance !== "I2" &&
+			importance !== "I3" &&
+			importance !== "I4"
+		)
+			throw new TaskRefused("invalid_importance");
+		edit.importance = importance;
+	}
+	if (has("snoozedUntil")) {
+		if (value.snoozedUntil !== null && !isDay(value.snoozedUntil)) throw new TaskRefused("invalid_snooze");
+		edit.snoozedUntil = value.snoozedUntil;
+	}
+	if (has("manualPriority")) {
+		if (value.manualPriority !== null && !isPriority(value.manualPriority)) throw new TaskRefused("invalid_priority");
+		edit.manualPriority = value.manualPriority;
+	}
+	if (has("pinExpiresAt")) {
+		const expires = value.pinExpiresAt;
+		// An exact ISO instant, as `Date.prototype.toISOString` writes it.
+		if (expires !== null && (!isInstant(expires) || new Date(expires).toISOString() !== expires))
+			throw new TaskRefused("invalid_pin");
+		// Removing the pin removes its expiry.
+		if (expires !== null && edit.manualPriority === null) throw new TaskRefused("invalid_pin");
+		edit.pinExpiresAt = expires;
+	}
+	if (has("chased")) {
+		if (!isDay(value.chased)) throw new TaskRefused("invalid_chased");
+		edit.chased = value.chased;
+	}
+	return edit;
+};
+
+const applyEdit = (item: StoredTask, edit: TaskEdit, now: string): StoredTask => {
+	const next: { -readonly [K in keyof StoredTask]: StoredTask[K] } = { ...item };
+	if (edit.title !== undefined && edit.title !== item.title) {
+		next.title = edit.title;
+		next.editedAt = now;
+	}
+	if (edit.owner !== undefined) {
+		// A delegated item waits on its owner, so the owner cannot be removed.
+		if (edit.owner === null && item.outcome === "delegated") throw new TaskRefused("owner_required");
+		next.owner = edit.owner;
+	}
+	if (edit.project !== undefined) next.project = edit.project;
+	if (edit.link !== undefined) next.link = edit.link;
+	if (edit.waitingOn !== undefined) next.waitingOn = edit.waitingOn;
+	if (edit.status !== undefined) next.status = edit.status;
+	if (edit.importance !== undefined) next.importance = edit.importance;
+	if (edit.snoozedUntil !== undefined) next.snoozedUntil = edit.snoozedUntil;
+	if (edit.due !== undefined) {
+		next.due = edit.due;
+		// A date that the user sets is confirmed unless the edit says who set it.
+		next.dueAuthority = edit.due === null ? null : edit.dueAuthority === undefined ? "human" : edit.dueAuthority;
+	} else if (edit.dueAuthority !== undefined) {
+		if (edit.dueAuthority !== null && item.due === null) throw new TaskRefused("invalid_due_authority");
+		next.dueAuthority = edit.dueAuthority;
+	}
+	if (edit.manualPriority !== undefined) {
+		next.manualPriority = edit.manualPriority;
+		if (edit.manualPriority === null) next.pinExpiresAt = null;
+	}
+	if (edit.pinExpiresAt !== undefined) {
+		if (edit.pinExpiresAt !== null && next.manualPriority === null) throw new TaskRefused("invalid_pin");
+		// A pin that has already ended is refused. The same stored value is a no-op.
+		if (edit.pinExpiresAt !== null && edit.pinExpiresAt !== item.pinExpiresAt && edit.pinExpiresAt <= now)
+			throw new TaskRefused("invalid_pin");
+		next.pinExpiresAt = edit.pinExpiresAt;
+	}
+	if (edit.chased !== undefined) {
+		// One day of tolerance: the clock of the sender can be a little ahead of this clock at midnight.
+		if (edit.chased > taskDayAfter(lagosCalendarDate(new Date(now)), 1)) throw new TaskRefused("invalid_chased");
+		// Only a later day counts. A replay of an earlier or equal day changes nothing.
+		if (item.chasedAt === null || edit.chased > item.chasedAt) {
+			next.chasedAt = edit.chased;
+			next.chaseCount = item.chaseCount + 1;
+		}
+	}
+	const changed = (Object.keys(next) as Array<keyof StoredTask>).filter((key) => next[key] !== item[key]);
+	if (changed.length === 0) return item;
+	// A closed item takes a new title or link only. An edit that would change nothing else is not refused,
+	// so the replay of an edit that was applied before the item was closed stays a no-op.
+	if (!isOpen(item) && changed.some((key) => !CLOSED_EDIT_KEYS.has(key))) throw new TaskRefused("task_closed");
+	// `updatedAt` of a dropped item is the time of the drop (see TASK_TOMBSTONE_MS).
+	if (item.status !== "dropped") next.updatedAt = now;
+	return next;
 };
 
 const EMPTY: TasksStore = { version: TASKS_STORE_VERSION, revision: 0, items: [] };
@@ -450,7 +779,7 @@ export class TasksState {
 		const loaded = Result.try(() => {
 			const stat = fstatSync(fd);
 			if (!stat.isFile() || stat.size > TASKS_FILE_MAX_BYTES) throw new TaskRefused("unreadable");
-			const store = parseStore(JSON.parse(readFileSync(fd, "utf8")));
+			const store = parseTasksStore(JSON.parse(readFileSync(fd, "utf8")));
 			if (store === undefined) throw new TaskRefused("unreadable");
 			return store;
 		});
@@ -470,6 +799,7 @@ export class TasksState {
 		readonly title: string;
 		readonly owner?: string | null;
 		readonly due?: string | null;
+		readonly dueAuthority?: TaskDueAuthority | null;
 		readonly project?: string | null;
 		readonly priority?: number;
 		readonly index?: number;
@@ -509,6 +839,7 @@ export class TasksState {
 		readonly title: string;
 		readonly owner?: string | null;
 		readonly due?: string | null;
+		readonly dueAuthority?: TaskDueAuthority | null;
 		readonly project?: string | null;
 		readonly priority?: number;
 		readonly status?: TaskStatus;
@@ -522,6 +853,9 @@ export class TasksState {
 		if (title === undefined) throw new TaskRefused("invalid_title");
 		const owner = optionalText(fields.owner, TASK_OWNER_MAX, "invalid_owner");
 		const due = optionalDay(fields.due, "invalid_due");
+		const authority = fields.dueAuthority ?? null;
+		if (authority !== null && (!DUE_AUTHORITIES.has(authority) || due === null))
+			throw new TaskRefused("invalid_due_authority");
 		const project = optionalText(fields.project, TASK_PROJECT_MAX, "invalid_project");
 		const priority = fields.priority ?? 100;
 		if (!Number.isInteger(priority) || priority < 0 || priority > TASK_PRIORITY_MAX)
@@ -550,7 +884,19 @@ export class TasksState {
 			link,
 			resolvedAt: null,
 			resolution: null,
+			...NEW_ITEM_DEFAULTS,
+			// A date typed with the item is confirmed unless the caller says it was captured.
+			dueAuthority: due === null ? null : (authority ?? "human"),
 		};
+	}
+
+	/**
+	 * Change fields of one item. An edit that changes nothing writes nothing. A
+	 * done or dropped item accepts a new title or link only (`task_closed`).
+	 */
+	edit(id: string, set: TaskEdit, expectedRevision?: number): StoredTask {
+		const edit = parseTaskEdit(set);
+		return this.#update(id, (item, updatedAt) => applyEdit(item, edit, updatedAt), expectedRevision);
 	}
 
 	/** Resolve a follow-up (or any task): done, with when and an optional note. Re-resolving with the same note is a no-op. */
@@ -562,7 +908,16 @@ export class TasksState {
 	setPriority(id: string, priority: number, expectedRevision?: number): StoredTask {
 		if (!Number.isInteger(priority) || priority < 0 || priority > TASK_PRIORITY_MAX)
 			throw new TaskRefused("invalid_priority");
-		return this.#update(id, (item, updatedAt) => ({ ...item, priority, updatedAt }), expectedRevision);
+		return this.#update(
+			id,
+			// `updatedAt` of a dropped item is the time of the drop (see TASK_TOMBSTONE_MS).
+			(item, updatedAt) => ({
+				...item,
+				priority,
+				updatedAt: item.status === "dropped" ? item.updatedAt : updatedAt,
+			}),
+			expectedRevision,
+		);
 	}
 
 	/** Put every item in `ids` order. `ids` must name each current item exactly once. */
@@ -689,18 +1044,15 @@ export class TasksState {
 	 */
 	ingest(
 		candidates: readonly IngestCandidate[],
-		source: {
-			readonly kind: Exclude<StoredTaskSourceKind, "native">;
-			readonly path: string;
-			readonly displayRef: string;
-			readonly briefDate: string | null;
-		},
+		source: IngestSource,
 		sidecar?: { readonly date: string; readonly path: string },
 		expectedRevision?: number,
 	): {
 		readonly items: readonly StoredTask[];
 		readonly created: number;
 		readonly matched: number;
+		/** Candidates not created because a recently dropped item has the same fingerprint. Also counted in `matched`. */
+		readonly tombstoned: number;
 		readonly sidecar?: TaskSidecar;
 	} {
 		if (source.path.length > 512) throw new TaskRefused("invalid_source");
@@ -708,6 +1060,7 @@ export class TasksState {
 			const store = this.read();
 			this.#guardRevision(store, expectedRevision);
 			let items = [...store.items];
+			let changed = false;
 			const used = new Set<string>();
 			const openByFingerprint = new Map<string, StoredTask[]>();
 			const closedByFingerprint = new Map<string, StoredTask[]>();
@@ -727,10 +1080,12 @@ export class TasksState {
 				list.push(item);
 				titleIndex.set(key, list);
 			}
-			const now = this.#clock().toISOString();
+			const clock = this.#clock();
+			const now = clock.toISOString();
 			const sidecarItems: TaskSidecarItem[] = [];
 			let created = 0;
 			let matched = 0;
+			let tombstoned = 0;
 			const sameBrief = (item: StoredTask): boolean =>
 				(source.briefDate !== null && item.source.briefDate === source.briefDate) ||
 				item.source.path === source.path;
@@ -754,9 +1109,12 @@ export class TasksState {
 				const titleKey = `${source.kind}\0${normaliseTaskText(candidate.title)}`;
 				// Briefs restate titles across days; other sources (status-md, register,
 				// reminders) only match a title within the same file.
-				const titleMatches = (titleIndex.get(titleKey) ?? []).filter(
-					(item) => unused(item) && (source.kind === "brief" || item.source.path === source.path),
-				);
+				const titleMatches =
+					candidate.exactOnly === true
+						? []
+						: (titleIndex.get(titleKey) ?? []).filter(
+								(item) => unused(item) && (source.kind === "brief" || item.source.path === source.path),
+							);
 				const uniqueTitle = existing === undefined && titleMatches.length === 1 ? titleMatches[0] : undefined;
 				const nativeMatches =
 					existing === undefined && uniqueTitle === undefined && source.kind === "brief"
@@ -769,9 +1127,13 @@ export class TasksState {
 					matched += 1;
 					const next: StoredTask = {
 						...current,
-						title: candidate.title.slice(0, TASK_TITLE_MAX),
+						// A title that the user edited is kept; the source title does not replace it.
+						title: current.editedAt === null ? candidate.title.slice(0, TASK_TITLE_MAX) : current.title,
 						owner: current.owner ?? candidate.owner,
-						due: current.due ?? candidate.due,
+						// A date taken from the source text is not confirmed by the user.
+						...(current.due === null && candidate.due !== null
+							? { due: candidate.due, dueAuthority: "candidate" as const }
+							: {}),
 						link: current.link ?? optionalLink(candidate.link),
 						fingerprint: candidate.fingerprint,
 						source: {
@@ -784,6 +1146,7 @@ export class TasksState {
 						updatedAt: now,
 					};
 					items = items.map((item) => (item.id === current.id ? next : item));
+					changed = true;
 					sidecarItems.push({
 						id: current.id,
 						fingerprint: candidate.fingerprint,
@@ -798,15 +1161,35 @@ export class TasksState {
 						);
 					continue;
 				}
+				// Tombstone: the user dropped this item a short time ago. Do not create it
+				// again and do not reopen it. Every earlier match keeps its behaviour.
+				const tombstone = (closedByFingerprint.get(candidate.fingerprint) ?? []).find(
+					(item) => item.status === "dropped" && clock.getTime() - Date.parse(item.updatedAt) <= TASK_TOMBSTONE_MS,
+				);
+				if (tombstone !== undefined) {
+					used.add(tombstone.id);
+					matched += 1;
+					tombstoned += 1;
+					sidecarItems.push({
+						id: tombstone.id,
+						fingerprint: candidate.fingerprint,
+						line: candidate.line,
+						title: tombstone.title,
+					});
+					continue;
+				}
 				if (items.length >= TASKS_MAX) throw new TaskRefused("tasks_full");
 				created += 1;
 				if (candidate.id !== undefined && !isId(candidate.id)) throw new TaskRefused("invalid_id");
-				if (candidate.id !== undefined && items.some((row) => row.id === candidate.id))
-					throw new TaskRefused("duplicate_id");
+				// The given id belongs to another stored item (this candidate did not match it). The new item gets a
+				// new id and the caller reads it from the result; the batch is not refused.
+				const idTaken = candidate.id !== undefined && items.some((row) => row.id === candidate.id);
 				const kind: TaskKind = candidate.kind ?? (source.kind === "reminders" ? "followup" : "task");
 				if (!TASK_KINDS.has(kind)) throw new TaskRefused("invalid_kind");
+				const captureKind = candidate.captureKind ?? null;
+				if (captureKind !== null && !CAPTURE_KINDS.has(captureKind)) throw new TaskRefused("invalid_body");
 				const item: StoredTask = {
-					id: candidate.id ?? randomUUID(),
+					id: candidate.id === undefined || idTaken ? randomUUID() : candidate.id,
 					title: candidate.title.slice(0, TASK_TITLE_MAX),
 					status: candidate.status,
 					owner: candidate.owner,
@@ -831,8 +1214,12 @@ export class TasksState {
 					link: optionalLink(candidate.link),
 					resolvedAt: null,
 					resolution: null,
+					...NEW_ITEM_DEFAULTS,
+					dueAuthority: candidate.due === null ? null : "candidate",
+					captureKind,
 				};
 				items = [...items, item];
+				changed = true;
 				sidecarItems.push({
 					id: item.id,
 					fingerprint: candidate.fingerprint,
@@ -840,7 +1227,8 @@ export class TasksState {
 					title: item.title,
 				});
 			}
-			this.#write(this.#bumped(store, items));
+			// A batch that only meets closed or dropped items changes nothing: no write and no new revision.
+			if (changed) this.#write(this.#bumped(store, items));
 			const sidecarDocument: TaskSidecar | undefined =
 				sidecar === undefined ? undefined : { version: 1, date: sidecar.date, items: sidecarItems };
 			if (sidecar !== undefined && sidecarDocument !== undefined) this.#writeSidecar(sidecar.path, sidecarDocument);
@@ -848,6 +1236,7 @@ export class TasksState {
 				items: sidecarItems.map((entry) => items.find((item) => item.id === entry.id)!),
 				created,
 				matched,
+				tombstoned,
 				sidecar: sidecarDocument,
 			};
 		});
@@ -880,7 +1269,7 @@ export class TasksState {
 	 * Used by the sync client to install the remote primary copy as the local cache.
 	 */
 	installSnapshot(store: TasksStore): void {
-		const parsed = parseStore(JSON.parse(JSON.stringify(store)));
+		const parsed = parseTasksStore(JSON.parse(JSON.stringify(store)));
 		if (parsed === undefined) throw new TaskRefused("unwritable");
 		this.#locked(() => {
 			this.#write(parsed);
@@ -943,7 +1332,7 @@ export class TasksState {
 
 	#write(store: TasksStore): void {
 		const payload = { version: TASKS_STORE_VERSION, revision: store.revision, items: store.items };
-		if (parseStore(JSON.parse(JSON.stringify(payload))) === undefined) throw new TaskRefused("unwritable");
+		if (parseTasksStore(JSON.parse(JSON.stringify(payload))) === undefined) throw new TaskRefused("unwritable");
 		if (Buffer.byteLength(`${JSON.stringify(payload)}\n`, "utf8") > TASKS_FILE_MAX_BYTES)
 			throw new TaskRefused("unwritable");
 		this.#atomicWrite(this.file, payload);

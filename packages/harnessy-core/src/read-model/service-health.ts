@@ -15,6 +15,7 @@ import * as Result from "effect/Result";
 
 import { FATHOM_LAUNCH_AGENT_LABEL } from "../jarvis/fathom/schedule.ts";
 import { LIFE_LAUNCH_AGENT_LABELS } from "../jarvis/life-orchestrator/schedule.ts";
+import { TASKS_DIGEST_LAUNCH_AGENT_LABELS } from "../jarvis/tasks/schedule.ts";
 import { readBoundedFile } from "./files.ts";
 import { SERVICE_LOG_CODES, type ServiceHealthData } from "./schemas.ts";
 import {
@@ -37,6 +38,7 @@ export const LEARNING_WIKI_SERVICE_LABEL = "tech.flowresearch.learning-wiki";
 export const PORTAL_SERVICE_LABELS = [
 	...LIFE_LAUNCH_AGENT_LABELS,
 	FATHOM_LAUNCH_AGENT_LABEL,
+	...TASKS_DIGEST_LAUNCH_AGENT_LABELS,
 	MEETING_PUBLICATION_SERVICE_LABEL,
 	COMMUNITY_REVIEW_SERVICE_LABEL,
 	PORTAL_SERVICE_LABEL,

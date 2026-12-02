@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -20,6 +20,7 @@ const run = async (
 	hostFailure = false,
 	selection = "[personal, flowresearch]",
 	accounts: readonly string[] = [],
+	extra: { readonly args?: readonly string[]; readonly items?: ReadonlyArray<unknown> } = {},
 ) => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "harnessy-fathom-cli-")));
 	const source = join(root, "source");
@@ -43,7 +44,7 @@ const run = async (
 		else
 			response.end(
 				JSON.stringify({
-					items: hostFailure ? [{ recording_id: 42, created_at: new Date().toISOString() }] : [],
+					items: extra.items ?? (hostFailure ? [{ recording_id: 42, created_at: new Date().toISOString() }] : []),
 					limit: 20,
 					next_cursor: "",
 				}),
@@ -79,6 +80,7 @@ globalThis.fetch = (input, init) => {
 					source,
 					...accounts.flatMap((account) => ["--account", account]),
 					...(json ? ["--json"] : []),
+					...(extra.args ?? []),
 				],
 				{
 					cwd: packageRoot,
@@ -108,7 +110,11 @@ globalThis.fetch = (input, init) => {
 				signal ? reject(new Error(`child interrupted: ${signal}`)) : resolve({ code, stdout, stderr }),
 			);
 		});
-		return { ...result, requests };
+		const files = readdirSync(root, { recursive: true, withFileTypes: true })
+			.filter((entry) => entry.isFile())
+			.map((entry) => join(entry.parentPath, entry.name).slice(root.length + 1))
+			.sort();
+		return { ...result, requests, files };
 	} finally {
 		server.closeAllConnections();
 		await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -150,6 +156,55 @@ describe("actual Fathom CLI aggregate exit status", () => {
 		} else expect(result.stdout).toContain("failed (provider)");
 		expect(result.stdout + result.stderr).not.toContain("PRIVATE_BODY_SENTINEL");
 		expect(result.stdout + result.stderr).not.toContain("synthetic-personal");
+	});
+	it("prints the follow-ups of a new note in a dry run and writes no file", async () => {
+		// Invented people and commitments.
+		const recorded = new Date(Date.now() - 60 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/u, "Z");
+		const link = (text: string) => `[${text}](https://fathom.video/share/example-77?tab=summary&timestamp=9.0)`;
+		const items = [
+			{
+				recording_id: 77,
+				meeting_title: "Garden shed plan",
+				recording_start_time: recorded,
+				created_at: recorded,
+				share_url: "https://fathom.video/share/example-77",
+				default_summary: {
+					markdown_formatted: [
+						"## Next Steps",
+						"",
+						`  - ${link("**Tunde:**")}`,
+						`      - ${link("Measure the shed floor; send the numbers by tomorrow.")}`,
+						`  - ${link("**Kemi:**")}`,
+						`      - ${link("Buy the roof panels.")}`,
+					].join("\n"),
+				},
+			},
+		];
+		const dry = await run(false, false, false, "[personal]", [], {
+			args: ["--dry-run", "--owner-names", "Tunde Bello"],
+			items,
+		});
+		expect(dry.code, dry.stderr).toBe(0);
+		const lines = dry.stdout.trim().split("\n");
+		expect(lines[0]).toBe("Fathom V2 poll (dry run, nothing written): personal");
+		expect(lines[1]).toBe("personal: fetched 1, new 1, duplicates 0");
+		expect(lines[2]).toBe("notes: would import 1");
+		expect(lines[3]).toMatch(
+			/^note \d{4}-\d{2}-\d{2} Garden shed plan: 2 to create, 0 stored already, 0 same as an action item$/u,
+		);
+		expect(lines[4]).toMatch(
+			/^ {2}\+ summary \| owner Tunde \| todo \| due \d{4}-\d{2}-\d{2} unconfirmed \| dueText "by tomorrow" \| Measure the shed floor; send the numbers by tomorrow\.$/u,
+		);
+		expect(lines[5]).toBe("  + summary | owner Kemi | waiting | due none | dueText none | Buy the roof panels.");
+		expect(lines).toHaveLength(6);
+		expect(dry.files).toEqual([".jarvis/config.yaml"]);
+		// The same pass without --dry-run writes the envelope, the checkpoint, the note and the tasks.
+		const real = await run(false, false, false, "[personal]", [], { args: ["--owner-names", "Tunde Bello"], items });
+		expect(real.code, real.stderr).toBe(0);
+		expect(real.stdout).toContain("follow-ups: created 2, existing 0, queued 0");
+		expect(real.files.filter((file) => file.endsWith("-garden-shed-plan-77.md"))).toHaveLength(1);
+		expect(real.files).toContain(".harnessy/portal/tasks.json");
+		expect(real.files.length).toBeGreaterThan(3);
 	});
 	it("sanitizes a thrown note-import host failure and exits nonzero", async () => {
 		const result = await run(false, true, true);

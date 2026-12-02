@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { describe, expect, it } from "vitest";
-import { importRecentFathomNotes } from "../src/jarvis/fathom/import-notes.ts";
+import { readFathomNoteForCapture } from "../src/jarvis/fathom/host.ts";
+import { FATHOM_NOTE_MAX_BYTES, importRecentFathomNotes, parseFathomNote } from "../src/jarvis/fathom/import-notes.ts";
 import { loadMeetingRouteRules } from "../src/jarvis/fathom/routes.ts";
 
 /** `<root>/private` with Flow, an aliased Garden, and one routed project; inbox under meeting-inbox/fathom. */
@@ -222,6 +223,104 @@ describe("importRecentFathomNotes", () => {
 			writeFileSync(note, "owner edits");
 			expect(importRecentFathomNotes(fixture.options)).toMatchObject({ imported: 0, existing: 1, notes: [] });
 			expect(readFileSync(note, "utf8")).toBe("owner edits");
+		} finally {
+			rmSync(fixture.root, { recursive: true, force: true });
+		}
+	});
+	it("keeps a subsection of Next Steps a subsection and a sibling heading a section end", () => {
+		const fixture = routedFixture();
+		try {
+			const meeting = (id: number, summary: string) =>
+				fixture.envelope(`levels-${id}`, {
+					recording_id: id,
+					meeting_title: `Levels ${id}`,
+					recording_start_time: "2026-11-27T09:00:00Z",
+					created_at: "2026-11-27T09:40:00Z",
+					default_summary: { markdown_formatted: summary },
+				});
+			meeting(
+				701,
+				[
+					"## Meeting Purpose",
+					"",
+					"Review the pilot.",
+					"",
+					"## Next Steps",
+					"",
+					"### This week",
+					"",
+					"- Ada Obi to send the pilot plan",
+					"",
+					"### Later",
+					"",
+					"- Sam Eze to book the venue",
+					"",
+					"## Topics",
+					"",
+					"- Kemi Ade to review nothing here",
+				].join("\n"),
+			);
+			// A summary with no level 2 heading is written as it is.
+			meeting(702, "### Next Steps\n\n#### This week\n\n- Ada Obi to send the pilot plan\n\n###### Deep");
+			const result = importRecentFathomNotes(fixture.options);
+			expect(result.imported).toBe(2);
+			const [first, second] = [701, 702].map((id) => result.notes.find((note) => note.path.endsWith(`-${id}.md`))!);
+			const text = readFileSync(first!.path, "utf8");
+			expect(text).toContain("### Meeting Purpose\n");
+			expect(text).toContain("### Next Steps\n\n#### This week\n");
+			expect(text).toContain("#### Later\n");
+			expect(text).toContain("\n### Topics\n");
+			expect(text.split("\n").filter((line) => line.startsWith("## "))).toEqual([
+				"## Metadata",
+				"## Executive Summary",
+			]);
+			expect(first!.nextSteps.map((step) => [step.owner, step.text])).toEqual([
+				["Ada Obi", "Ada Obi to send the pilot plan"],
+				["Sam Eze", "Sam Eze to book the venue"],
+			]);
+			// `capture-note` reads the same items from the file.
+			expect(parseFathomNote(text)!.nextSteps).toEqual(first!.nextSteps);
+			const plain = readFileSync(second!.path, "utf8");
+			expect(plain).toContain(
+				"### Next Steps\n\n#### This week\n\n- Ada Obi to send the pilot plan\n\n###### Deep\n",
+			);
+			expect(second!.nextSteps).toHaveLength(1);
+		} finally {
+			rmSync(fixture.root, { recursive: true, force: true });
+		}
+	});
+	it("cuts a summary that is too large, so the note that it writes can be captured from its file", () => {
+		const fixture = routedFixture();
+		try {
+			const filler = "Ünïcode filler line for a very long summary — not a commitment.\n".repeat(40_000);
+			fixture.envelope("large", {
+				recording_id: 801,
+				meeting_title: "Large summary",
+				recording_start_time: "2026-11-27T09:00:00Z",
+				created_at: "2026-11-27T09:40:00Z",
+				default_summary: {
+					markdown_formatted: `## Next Steps\n\n- Ada Obi to send the pilot plan by Friday\n\n## Notes\n\n${filler}`,
+				},
+				action_items: [{ description: "Book the venue", completed: false, assignee: { name: "Sam Eze" } }],
+			});
+			expect(Buffer.byteLength(filler, "utf8")).toBeGreaterThan(FATHOM_NOTE_MAX_BYTES);
+			const result = importRecentFathomNotes(fixture.options);
+			expect(result).toMatchObject({ imported: 1, skipped: 0 });
+			const note = result.notes[0]!;
+			expect(statSync(note.path).size).toBeLessThanOrEqual(FATHOM_NOTE_MAX_BYTES);
+			expect(statSync(note.path).size).toBeGreaterThan(FATHOM_NOTE_MAX_BYTES - 200);
+			const text = readFileSync(note.path, "utf8");
+			// The cut is at the end of a line, the notice follows, and the parts after the summary are whole.
+			expect(text).toContain(
+				"not a commitment.\n\n> The import cut the summary here. The summary from Fathom is larger than a note can hold.\n\n## Action Items\n\n- [ ] Book the venue (owner: Sam Eze)\n\n<!-- Imported",
+			);
+			expect(text).not.toContain("\uFFFD");
+			expect(note.nextSteps.map((step) => step.text)).toEqual(["Ada Obi to send the pilot plan by Friday"]);
+			// The pending list and `capture-note --apply` read the note through this reader.
+			const read = readFathomNoteForCapture(note.path);
+			expect(read).not.toBeNull();
+			expect(read!.nextSteps).toEqual(note.nextSteps);
+			expect(read!.actionItems).toEqual(note.actionItems);
 		} finally {
 			rmSync(fixture.root, { recursive: true, force: true });
 		}

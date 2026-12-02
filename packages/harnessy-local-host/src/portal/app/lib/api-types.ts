@@ -23,12 +23,15 @@ export type {
 	AppActionData as AppAction,
 	CommunityGenerationData,
 	FathomAccountsData,
+	FocusData as Focus,
+	FocusRowData as FocusRow,
 	InboxItemData as InboxItem,
 	InboxListData,
 	JobData as Job,
 	JobListData,
 	TaskData as Task,
 	TaskListData,
+	TaskSyncData as TaskSync,
 } from "../../../../../harnessy-core/src/read-model/app-schemas.ts";
 
 export type TodayResponse = Static<typeof TodayResponseSchema>;

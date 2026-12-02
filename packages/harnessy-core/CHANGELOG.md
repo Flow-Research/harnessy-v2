@@ -50,6 +50,91 @@
   `PULL_REQUEST_TEMPLATE.md`, filling the sections it can answer and keeping
   the rest for the reviewer, so the PR template check passes
   ([#154](https://github.com/Flow-Research/harnessy-v2/issues/154)).
+- `harnessy jarvis tasks priority` scores a task that has no reviewed evidence
+  from its stored owner, due date, importance, source and age, and applies its
+  stored pin. Before, each such task got rank 10000 with an unknown owner.
+  Reviewed evidence still replaces the stored facts for its task, and
+  `--apply` still refuses to write while an open task has no reviewed
+  evidence. `--owner-names` gives the names that mean "me".
+- The task store reader accepts an item without the nine optional fields and
+  keeps small primitive keys that it does not know. A read does not rewrite
+  the file. The tasks service sends the nine fields on every item, so a
+  release older than this one cannot install what the new service sends: its
+  write arrives, but its cache stays old and the command fails. Install this
+  version on each Mac that syncs first, then deploy the tasks service. The
+  new Mac release works with the old service for every earlier operation.
+- `GET /health` of the tasks service returns
+  `{ ok, api: 2, build, capabilities }`. `build` comes from `TASKS_BUILD`.
+  The sync client reads it before it sends an edit or a promote. A new edit
+  fails with `service_too_old` when the service does not offer the capability.
+  A queued edit, and each change queued after it, stays in the queue while
+  the sync sends the earlier changes and reports `heldBack`.
+- A task write with no sync set up reports `mode: "local"` (it was `remote`).
+  An absent token file gives `missing_token` with no local write, as an empty
+  one does (it was applied locally and queued).
+- When the service answers a queued promote, or a brief ingest with minted
+  ids, with an item that it already holds under another id, the sync sends
+  the later queued changes for that item with the id of the service.
+- The tasks service answers 500, not 400, for a fault that is not a refusal
+  and for a code that it does not know.
+- A request to the tasks service times out after 10 seconds. A timeout counts
+  as "not reachable", so the change is applied locally and queued.
+- Brief ingest keeps a title that the user edited. For 14 days after a drop
+  it does not create again, and does not reopen, the dropped item, and it
+  reports the number as `tombstoned`. A title, link or priority change on a
+  dropped item keeps its `updatedAt`. An ingest that changes nothing does not
+  write the store. A due date
+  that ingest takes from a source is stored as `dueAuthority: "candidate"`; a
+  date given to `add`, `followup add` or `edit` is stored as `human`.
+- `tasks sync`, each task write and the Fathom poll line give the path of a
+  new safety copy (`safetyCopy`). For 7 days `tasks list` and `followup list`
+  add `safetyCopyWarning`. A task write also gives `rejectedQuarantined`.
+- A sync removes one queue entry for each replayed change. An equal change
+  later in the queue stays.
+- An empty proxy error (a 5xx with no error code, or a failure with an empty
+  body) counts as "not reachable".
+- The tasks service accepts a `chased` day up to tomorrow (Africa/Lagos). A
+  brief ingest that names an id of another item gets a new id for its item
+  and is not refused.
+- A stored meeting follow-up is in the primary group of the portal Tasks
+  page, so the Mine and Waiting tabs show it without "Other sources".
+- The Tasks page shows "me" for a brief or list item with no owner, and
+  "unknown" for an item from another source with no owner.
+- The answer of a task action in the portal has `mode`: `remote` (saved on the
+  hosted store), `queued` (saved locally, waits for the hosted store) or
+  `local` (task sync is not set up). It has `rejected`, and `heldBack`,
+  `rejectedQuarantined` and `safetyCopy` when they apply. A change that is
+  queued behind a change for a newer task service is a success. A refused
+  action can have a `message`.
+- The portal runs task writes and syncs one after another, so writes that
+  arrive together do not get `stale_revision`.
+- The portal server option `prioritySync` is now `tasksSync`.
+- The Fathom poll gives a follow-up with another owner the status `waiting`
+  and sets `waitingOn` to that owner. A follow-up with no owner, or with the
+  user as owner, stays `todo`. Follow-ups from action items get
+  `captureKind: "action"`. The user's names come from `--owner-names`,
+  `fathom.owner_names`, `ownerNames` in the tasks sync configuration or
+  `HARNESSY_TASKS_OWNER_NAMES`, plus the recorder of the meeting. With only
+  the login name, an owner whose first word is that name is the user, and the
+  poll says so one time.
+- New meeting notes have two more metadata lines, `- Recording:` (the link, or
+  `none`) and `- Recorded By:` (only when the recorder is the user). The
+  title, the participant names and the fingerprint are written as one line
+  each. An action item with no owner whose text ends with "(owner: …)" gets
+  the mark ` (owner: )`, so the note reads back as the same items.
+- The recorder of a meeting counts as the user only when the recorder's email
+  is the account email or is in the new `fathom.owner_emails`. With no email
+  configured the poll says once that it reads the recorder as the user.
+  `fathom.known_names` lists names that are always read as an owner.
+- Next Steps follow-ups and the item fields `captureKind`, `status`,
+  `waitingOn`, `due` and `dueAuthority` need the tasks service capability
+  `meeting-next-steps`. Install order stays Mac first, then the service:
+  against a service without the capability the poll captures action items as
+  before, keeps the note in `meeting-capture-pending.json` and captures its
+  Next Steps after the service is deployed. `POST /v1/followups/ingest`
+  accepts at most 80 items (50 before) and refuses a date that does not
+  exist, a `waitingOn` without the status `waiting`, and a link that is not a
+  `fathom.video` address.
 
 ### Added
 
@@ -172,9 +257,149 @@
   reports `accepted` (exit 0), or `rejected` or `needs_revision` (exit 2),
   records the decision so a re-run neither asks again nor notifies again, and
   reports `submitted` as before while the review is open.
+- `harnessy jarvis tasks focus` prints the open stored tasks in eight ranked
+  groups: overdue, due today, chase, next up, needs attention, new, waiting
+  and later. Each open item that is not snoozed is in one group. Each row has
+  a fixed reason code and a short reason phrase. `harnessy jarvis tasks
+  digest --slot morning|midday|evening|now` prints the reminder text for one
+  time of the day, as plain text or JSON, with a `push` title and body for a
+  later phone notification. The two commands sync first, like `tasks list`,
+  and send no notification. They always report a failed sync, a sync config
+  that is not valid and owner names that are not set, and they fail when
+  there is no task store. The names that mean "me" come from the first of `--owner-names`,
+  `ownerNames` in the task sync config, `HARNESSY_TASKS_OWNER_NAMES` and the
+  login name. See "Focus and digest" in `docs/tasks-local-store.md`.
+- `harnessy jarvis tasks edit`, `snooze`, `chased`, `pin` and `unpin` change
+  one stored task. They write to the hosted store first and queue the change
+  when it is not reachable. The tasks service adds `POST /v1/tasks/edit` and
+  `POST /v1/tasks/promote`.
+- Task items have nine optional fields: `dueAuthority`, `snoozedUntil`,
+  `chasedAt`, `chaseCount`, `manualPriority`, `pinExpiresAt`, `importance`,
+  `editedAt` and `captureKind`. The store schema stays at version 1.
+- A task sync moves a queued change that the service refuses for good to
+  `tasks-sync-rejected.json` and continues with the rest of the queue. Only a
+  listed refusal code moves a change; every other failure keeps the queue.
+  Write commands and the Fathom poll report the number. `tasks list` and
+  `followup list` always warn while the file has entries.
+  `tasks rejected list` shows the entries and `tasks rejected clear --confirm`
+  moves the file to `tasks-sync-rejected.<UTC time>.json`.
+- Before a task sync replaces a cache that has changes that were never queued,
+  it copies the cache to `tasks.json.pre-sync-<UTC time>` and keeps the five
+  newest copies. This also applies when the queue holds other changes.
+- `tasks-service/README.md` has a `jq` command that removes the nine optional
+  fields, for a rollback to a release with the strict reader.
+- `tasks queue list` shows the changes that wait for the tasks service.
+  `tasks queue reject-first --confirm` moves the first one to the rejected
+  file with code `moved_by_user`, for a change that blocks the queue.
+- The portal Tasks page shows the sync state in its header: "Synced 2 min
+  ago", "3 waiting to sync", "N changes wait for a service update", "Sync
+  failed: ...", "Not syncing (local only)" and "Saving…" during a write. It
+  shows the number of rejected changes and "A local change was set aside" for
+  a safety copy of the last 7 days, each with the command that gives the
+  details, and it has a "Sync now" control. The tasks tile of `GET /v1/tasks`
+  has a `sync` object: `configured`, `lastSyncedAt`, `pending`, `rejected`,
+  `heldBack`, `safetyCopies`, `lastError` and `revision`.
+- The detail of a stored task on the Tasks page edits the title, the owner,
+  the waiting-on text and the due date (Today, Tomorrow, Friday, Next week, a
+  date picker and Clear). A due-date choice also saves the text that is typed
+  in the other fields. `POST /v1/tasks/action` accepts the new actions `edit`
+  (`{ id, set }`) and `sync`.
+- The `add` and `insert` actions of the portal accept an `id` (a UUID). The
+  Tasks page makes one id for each entry and sends it again when you submit
+  the entry again after a failure, so the store keeps one item.
+- Each stored row of the tasks tile has `createdAt` and the nine optional
+  task fields.
+- The portal Tasks page opens on a new Focus tab. It shows the stored items
+  in the groups of `buildFocus`, in its order: Overdue, Due today, Chase, Next
+  up, Needs a date or an owner and New since yesterday, with Waiting on others
+  and Later closed below them. The header shows four counts (Overdue, Due
+  today, To chase, Open for me). A row shows the owner, the due date ("late" or
+  "unconfirmed" in words), the age, the source and the reason. The old tabs
+  are unchanged.
+- A Focus row can be marked done or dropped, snoozed until tomorrow or
+  Monday, dated, delegated and marked as chased. One click confirms a captured
+  date. The detail also pins an item to the top for 7 days and sets its
+  importance (I1 to I4). Each action uses the existing `complete`, `outcome`
+  and `edit` actions of the portal.
+- Done and Drop on the Focus tab are sent after 6 seconds. Undo in that time
+  sends nothing. Another change, a sync, another tab or screen, and a hidden
+  or closed page send the waiting change immediately. The row stays hidden
+  until the page shows the list that it read after the change. The key `z`
+  is Undo while the notice shows.
+- The Focus tab has keys: `j`/`k` or the arrow keys, Enter, `x`, `s` then `t`
+  or `m`, `d`, `a`, `c`, `#`, `e`, `n` and `?`. They are off while a field has
+  the focus. An action key runs one time for each press and needs a cursor
+  that you put on a row. Below 760 px the rows are cards, each group can
+  close, and the detail opens as a sheet.
+- The tasks tile of the portal has an optional `focus` object (`FocusSchema`
+  in the read model). Rows that exist only in Markdown files are not in it;
+  `otherSources` counts those that are yours, open and not waiting. The portal reads a cached tasks response again
+  when the store file or the Lagos calendar day changes.
+- The Fathom poll captures the commitments under "Next Steps" in a meeting
+  summary as follow-ups in the task store (`captureKind: "summary"`), with the
+  owner that the summary names and the recording as link. A date phrase such
+  as "by tomorrow", "by Friday", "next week" or "Dec 5" gives a due date with
+  `dueAuthority: "candidate"`, which the user confirms. A commitment that an
+  action item of the same note states is not added again. The transcript is
+  not read, and nothing is closed: an action item that Fathom marks complete
+  is reported as a suggestion in the poll output. `fathom.next_steps: false`
+  restores the earlier capture.
+- `harnessy jarvis meeting fathom poll --dry-run` fetches and extracts, writes
+  nothing, and prints the follow-ups of each new note with kind, owner,
+  status, due date and date phrase.
+- `harnessy jarvis tasks capture-note --note PATH [--apply]` captures the
+  follow-ups of one imported note. It prints by default, stores with
+  `--apply`, and creates nothing on a second run. It reads the same settings
+  as the poll and refuses a file that is not an imported Fathom note.
+- A notification can have a click target (`url`). terminal-notifier opens it,
+  ntfy gets the `Click` header and a webhook gets the `url` field. Only an
+  `https` URL, or an `http` URL to this machine, is accepted.
+- `harnessy jarvis tasks digest --send [--channels desktop,push]` sends the
+  task reminder of a slot, once for each day, slot and channel. The midday
+  reminder is sent only when it has an item. A reminder that starts more than
+  20 minutes late is marked "(late)", and one that starts after the next slot
+  is not sent. A send that was refused is tried again one minute later, at
+  most 10 times; a send that may have arrived is recorded as `unconfirmed`
+  and is never sent again. `--force` only sends and does not count as the
+  reminder of the slot. `--at` with `--send` needs `--force`. `--scheduled`
+  is for the LaunchAgents: the rules then use the clock and the calendar day
+  of the Mac, so a Mac that is not on Lagos time sends at its local times. The push channel on the Mac needs
+  `HARNESSY_TASKS_NTFY_URL`, `HARNESSY_TASKS_NTFY_TOPIC` and
+  `HARNESSY_TASKS_NTFY_TOKEN_FILE`. `tasks reminders status` prints the last
+  3 days of `reminders-state.json`, and with `--server` the phone reminders
+  of the tasks service. See "Reminders" in
+  `docs/tasks-local-store.md`.
+- `harnessy jarvis tasks schedule plan` prints three LaunchAgents
+  (`com.flow-harness.tasks-digest.morning`, `.midday`, `.evening`) and
+  `schedule install --apply` writes them with a backup. Neither loads a job.
+  The portal Jobs page lists the three jobs, as "not installed" until their
+  plist files exist.
+- The tasks service can send the reminder to a phone through ntfy when
+  `TASKS_REMINDER_SLOTS`, `TASKS_NTFY_URL`, `TASKS_NTFY_TOPIC`,
+  `TASKS_NTFY_TOKEN_FILE` and `TASKS_OWNER_NAMES` are set. It is off by
+  default. `TASKS_NTFY_ALLOW_INTERNAL_HTTP=1` with the host in
+  `TASKS_NTFY_INTERNAL_HOSTS` allows plain `http` to an ntfy host on the
+  internal network. `GET /health` adds `reminders: { enabled }` and the
+  capabilities `reminders` and `reminders-status`. `GET /v1/reminders/status`
+  returns the status of the phone reminders of the last 3 days, with no task
+  text.
+- `harnessy jarvis tasks health` prints one report on the task service, the
+  queue, the reminders and the scheduled jobs. Its exit code is 1 when the
+  service does not answer or refuses the token, a change was refused or is
+  held back, or a reminder failed, is missing, or its job failed or is not
+  loaded. It also reads the phone reminders of the service and reports one
+  that failed or is missing.
+- The morning task digest has a "Needs a look:" line when a change was
+  refused or the last run of a scheduled job failed.
 
 ### Fixed
 
+- The portal sent add, insert, complete, outcome and resolve actions, and the
+  first action on a row from a Markdown file, only to the local cache. The next
+  sync replaced the cache with the hosted copy and erased them. The portal now
+  sends each of these changes to the hosted store first, and queues it when
+  that store is not reachable, as the CLI does. A row from a Markdown file is
+  stored on the hosted store with its source, one time only.
 - `harnessy engineering tick` admits a proof-only job whose pinned source is an
   ancestor of the current base. Before, merging the reviewed pull request moved
   the base, and the controller refused every proof-only successor that pinned
@@ -221,3 +446,7 @@
   workspace also moves `ip-address` to 10.7.4 (GHSA-rxp7-6hxx-x8q5), and the
   Executor moves `dompurify` to 3.4.17 (GHSA-cg2g-xh64-v4q7,
   GHSA-mrv2-3pqr-j5jr, GHSA-c6gr-qvv4-5v3f).
+- The Tasks page showed the list of a read that started before a change for
+  up to 30 seconds. The read after a change now waits for a read that is in
+  progress and then reads again, and the page stays busy until that list is
+  shown.

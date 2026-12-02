@@ -133,6 +133,22 @@ export const TaskSchema = Type.Object(
 		/** Stable kind+title fingerprint, or null for a native task that has none. */
 		fingerprint: nullable(Type.String({ pattern: "^[a-f0-9]{64}$" })),
 		inStore: Type.Boolean(),
+		/** The fields below come from the store. A row derived from Markdown that is not stored has none of them. */
+		createdAt: Type.Optional(instant),
+		/** Who set `due`: the user (`human`) or a capture that the user did not confirm (`candidate`). */
+		dueAuthority: Type.Optional(nullable(literals(["human", "candidate"] as const))),
+		/** Reminders stay silent until this day. */
+		snoozedUntil: Type.Optional(nullable(day)),
+		/** The last day the user chased the item, and the number of days recorded. */
+		chasedAt: Type.Optional(nullable(day)),
+		chaseCount: Type.Optional(count),
+		/** A rank the user pinned by hand, used until `pinExpiresAt`. */
+		manualPriority: Type.Optional(nullable(Type.Integer({ minimum: 0, maximum: 10_000 }))),
+		pinExpiresAt: Type.Optional(nullable(instant)),
+		importance: Type.Optional(nullable(literals(["I1", "I2", "I3", "I4"] as const))),
+		/** When the user last edited the title. */
+		editedAt: Type.Optional(nullable(instant)),
+		captureKind: Type.Optional(nullable(literals(["action", "summary", "transcript"] as const))),
 		source: Type.Object(
 			{
 				kind: TaskSourceKindSchema,
@@ -160,12 +176,144 @@ export const TaskSourceSchema = Type.Object(
 	strict,
 );
 
+/** How the local task store stands against the hosted store. Absent when the portal has no task store. */
+export const TaskSyncSchema = Type.Object(
+	{
+		/** False when no hosted store is set up: every change stays in the local store. */
+		configured: Type.Boolean(),
+		/** The last sync that left no queued change, or null when none is recorded. */
+		lastSyncedAt: nullable(instant),
+		/** Changes applied locally that wait for the hosted store. */
+		pending: count,
+		/** Queued changes that the hosted store refused for good. */
+		rejected: count,
+		/**
+		 * Queued changes that wait because the hosted store is too old for one of them, with the
+		 * capabilities that it does not offer. Null when none wait, or when the portal has not asked yet.
+		 */
+		heldBack: nullable(Type.Object({ count, missing: Type.Array(code, { maxItems: 16 }) }, strict)),
+		/**
+		 * The copies of the local store that a sync made in the last 7 days, before it replaced a store with
+		 * changes that were never queued: how many, and when the newest was made. Null when there is none.
+		 */
+		safetyCopies: nullable(Type.Object({ count, newest: instant }, strict)),
+		/** The last failed portal write or sync since the portal started. A later success clears it. */
+		lastError: nullable(Type.Object({ code, at: instant }, strict)),
+		/** The revision of the local store, or null when it cannot be read. */
+		revision: nullable(count),
+	},
+	strict,
+);
+
+/** One row of the focus view, as `buildFocus` returns it. */
+export const FocusRowSchema = Type.Object(
+	{
+		id: Type.String({ pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" }),
+		title: Type.String({ maxLength: 300 }),
+		kind: literals(["task", "followup"] as const),
+		/** A row is always open: `todo`, `doing` or `waiting`. */
+		status: TaskStatusSchema,
+		owner: nullable(Type.String({ maxLength: 64 })),
+		waitingOn: nullable(Type.String({ maxLength: 120 })),
+		/** Whose item it is under the owner names: the user's, another person's, or not known. */
+		ownerClass: literals(["self", "other", "unknown"] as const),
+		counterparty: nullable(Type.String({ maxLength: 120 })),
+		/** The stored due date. When `dueValid` is false it is not a real calendar day. */
+		due: nullable(day),
+		dueValid: Type.Boolean(),
+		dueAuthority: nullable(literals(["human", "candidate"] as const)),
+		/** False for a date that a capture set and the user did not confirm. */
+		dateConfirmed: Type.Boolean(),
+		daysLate: count,
+		ageDays: count,
+		project: nullable(Type.String({ maxLength: 64 })),
+		link: nullable(Type.String({ maxLength: 2048 })),
+		source: Type.Object({ kind: TaskSourceKindSchema, displayRef: Type.String({ maxLength: 96 }) }, strict),
+		/** The pinned rank when a pin is active, else the computed rank. Lower comes first. */
+		effectivePriority: Type.Number(),
+		computedPriority: Type.Number(),
+		quadrant: literals(["Q1", "Q2", "Q3", "Q4"] as const),
+		pinned: Type.Boolean(),
+		pinExpiresAt: nullable(instant),
+		reasonCode: code,
+		/** The one short phrase that says why the row is in its group. */
+		reason: Type.String({ maxLength: 200 }),
+		isNew: Type.Boolean(),
+		newToChase: Type.Boolean(),
+		chaseCount: count,
+		chasedAt: nullable(day),
+		createdAt: instant,
+		needs: Type.Optional(literals(["owner", "date", "confirm-date"] as const)),
+	},
+	strict,
+);
+
+const focusRows = Type.Array(FocusRowSchema, { maxItems: 500 });
+
+/**
+ * The focus view of the stored tasks: ranked groups, built by `buildFocus` in Core. The page shows
+ * the rows in this order. A row that exists only as a line in a Markdown file is in no group.
+ */
+export const FocusSchema = Type.Object(
+	{
+		/** The same ID means the same groups, order, reasons and warnings. */
+		snapshotId: Type.String({ pattern: "^[a-f0-9]{64}$" }),
+		revision: count,
+		/** The Lagos calendar day of the read. */
+		day,
+		policyVersion: Type.String({ maxLength: 96 }),
+		evaluatedAt: instant,
+		/** Where the owner names came from. `login` and `none` give the warning `owner_names_not_configured`. */
+		ownerNamesSource: literals(["flag", "config", "env", "login", "none"] as const),
+		warnings: Type.Array(code, { maxItems: 16 }),
+		groups: Type.Object(
+			{
+				overdue: focusRows,
+				dueToday: focusRows,
+				chase: focusRows,
+				nextUp: focusRows,
+				needsAttention: focusRows,
+				new: focusRows,
+				waiting: focusRows,
+				later: focusRows,
+			},
+			strict,
+		),
+		counts: Type.Object(
+			{
+				overdue: count,
+				dueToday: count,
+				chase: count,
+				nextUp: count,
+				needsAttention: count,
+				new: count,
+				waiting: count,
+				later: count,
+				snoozed: count,
+				open: count,
+				mineOpen: count,
+				unplaced: count,
+			},
+			strict,
+		),
+		/**
+		 * The user's open rows that exist only as lines in Markdown files and do not wait on another
+		 * person. They are in no group. The Mine tab shows them with Other sources on.
+		 */
+		otherSources: count,
+	},
+	strict,
+);
+
 export const TaskListSchema = Type.Object(
 	{
 		tasks: Type.Array(TaskSchema, { maxItems: 500 }),
 		sources: Type.Array(TaskSourceSchema, { maxItems: 256 }),
 		omitted: count,
 		projectsTruncated: Type.Boolean(),
+		sync: Type.Optional(TaskSyncSchema),
+		/** Absent when the portal has no task store, or when the store cannot be read. */
+		focus: Type.Optional(FocusSchema),
 	},
 	strict,
 );
@@ -268,6 +416,9 @@ export type InboxSeverity = Static<typeof InboxSeveritySchema>;
 export type TaskData = Static<typeof TaskSchema>;
 export type TaskSourceData = Static<typeof TaskSourceSchema>;
 export type TaskListData = Static<typeof TaskListSchema>;
+export type TaskSyncData = Static<typeof TaskSyncSchema>;
+export type FocusRowData = Static<typeof FocusRowSchema>;
+export type FocusData = Static<typeof FocusSchema>;
 export type JobData = Static<typeof JobSchema>;
 export type JobListData = Static<typeof JobListSchema>;
 export type FathomAccountsData = Static<typeof FathomAccountsSchema>;

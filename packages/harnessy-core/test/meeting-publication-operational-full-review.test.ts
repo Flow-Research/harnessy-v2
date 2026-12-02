@@ -541,7 +541,8 @@ const approveForDispatch = async (fixture: Awaited<ReturnType<typeof setup>>, or
 	return { cookie, csrf, approved };
 };
 
-const settleWithin = async <A>(promise: Promise<A>, milliseconds = 4_000) =>
+// The cap only stops a hung test. A busy CI machine needs more than a few seconds for one step.
+const settleWithin = async <A>(promise: Promise<A>, milliseconds = 20_000) =>
 	Promise.race([
 		promise,
 		new Promise<never>((_resolve, reject) => {

@@ -152,8 +152,19 @@ export const TileState = ({ tile }: { tile: Tile<unknown> | undefined }) => {
 export const WithTile = <A,>({ tile, children }: { tile: Tile<A> | undefined; children: (data: A) => ReactNode }) =>
 	tile?.state === "ok" && tile.data !== undefined ? children(tile.data) : <TileState tile={tile} />;
 
-export const Stat = ({ value, label, tone }: { value: ReactNode; label: string; tone?: Tone }) => (
-	<div className="stat">
+export const Stat = ({
+	value,
+	label,
+	tone,
+	title,
+}: {
+	value: ReactNode;
+	label: string;
+	tone?: Tone;
+	/** What the number counts, when the label alone can be read two ways. */
+	title?: string;
+}) => (
+	<div className="stat" title={title}>
 		<div className={tone === undefined ? "stat-value" : `stat-value tone-${tone}`}>{value}</div>
 		<div className="stat-label">{label}</div>
 	</div>

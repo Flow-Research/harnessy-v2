@@ -16,7 +16,14 @@ import {
 	type StartProcess,
 	startProcess,
 } from "./desktop.ts";
-import { type Fetch, ntfyRequest, type OutgoingNotification, postWithRetry, webhookRequest } from "./remote.ts";
+import {
+	allowedClickUrl,
+	type Fetch,
+	ntfyRequest,
+	type OutgoingNotification,
+	postWithRetry,
+	webhookRequest,
+} from "./remote.ts";
 import { cleanText, TEXT_LIMITS } from "./sanitize.ts";
 
 /** One thing worth telling the person. Use fixed text, short ids, PR numbers and SHAs only. */
@@ -29,6 +36,14 @@ export interface Notification {
 	readonly nextStep?: string;
 	/** True when the person must act; remote pushes use high priority. Defaults to true. */
 	readonly needsYou?: boolean;
+	/**
+	 * Where a click on the notification goes: an `https:` URL, or an `http:` URL
+	 * to this machine. Any other value is dropped with a logged warning.
+	 * terminal-notifier opens it (`-open`), ntfy gets it as the `Click` header and
+	 * a webhook gets it as the `url` field. osascript, notify-send and the Windows
+	 * toast have no click target and ignore it.
+	 */
+	readonly url?: string;
 }
 
 export interface Notifier {
@@ -64,12 +79,14 @@ export const prepare = (
 	secrets: ReadonlyArray<string>,
 ): OutgoingNotification => {
 	const options = { home, secrets };
+	const url = allowedClickUrl(notification.url);
 	return {
 		event: EVENT.test(notification.event) ? notification.event : "notification",
 		title: cleanText(notification.title, TEXT_LIMITS.title, options) || "Harnessy",
 		message: cleanText(notification.message, TEXT_LIMITS.message, options),
 		nextStep: cleanText(notification.nextStep ?? "", TEXT_LIMITS.nextStep, options),
 		needsYou: notification.needsYou ?? true,
+		...(url === undefined ? {} : { url }),
 	};
 };
 
@@ -93,7 +110,7 @@ export const createNotifier = (deps: NotifierDeps): Notifier => {
 		}
 		const title = `Harnessy: ${outgoing.title}`;
 		const body = outgoing.nextStep === "" ? outgoing.message : `${outgoing.message} Next: ${outgoing.nextStep}`;
-		const outcome = await deps.start(backend.file, backend.args(title, body, outgoing.event), {
+		const outcome = await deps.start(backend.file, backend.args(title, body, outgoing.event, outgoing.url), {
 			env: backend.env(title, body),
 			timeoutMs,
 		});
@@ -131,6 +148,8 @@ export const createNotifier = (deps: NotifierDeps): Notifier => {
 		}
 		if (config.mode === "off") return;
 		const outgoing = prepare(notification, environment.home, secrets);
+		if (notification.url !== undefined && outgoing.url === undefined)
+			warn("the click URL is ignored: use https, or http only to localhost, with no user name or password");
 		const [shown] = await Promise.all([desktop(outgoing), remote(outgoing)]);
 		if (!shown) deps.log(terminalLine(outgoing));
 	};

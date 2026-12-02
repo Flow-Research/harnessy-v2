@@ -104,6 +104,59 @@ stops a process, and it asks for confirmation first.
   page. A command chip scrolls inside itself.
 - Status is always a dot and a word. Colour is never the only signal.
 
+## Notices
+
+- Use `banner` for a standing explanation of a view.
+- Use `banner banner-danger` for a fault that the user must know about.
+- Use `banner banner-attention` for a notice that asks for a setting or a later
+  action, for example "Owner names are not set". Show one notice at the start
+  of the view it is about. The words carry the meaning. The rule at the start
+  edge only marks the notice.
+- Use `focus-notice` for the result of an action that removed a row, with its
+  Undo button beside the text. It stays for 6 seconds and it does not cover
+  content. Keep one visually hidden `<output>` mounted for the whole life of
+  the view and change only its text, so that a screen reader says the notice.
+  The visible text is `aria-hidden`. Do not move the focus to the notice. Give
+  Undo a key (`z` on the Focus tab). For an action that closes an item, send the
+  change when the 6 seconds end, so that Undo has nothing to take back. Send
+  it immediately when the user starts another change or leaves the view.
+
+## Ranked rows (Tasks, Focus tab)
+
+The Focus tab is a list of ranked rows in groups. Use this pattern when a list
+has an order that the server decided and several fast actions for each row.
+
+- Each group is a `<section>` with an `<h2>` and a count. A group that can
+  close has a button in its heading with `aria-expanded`.
+- A row (`focus-row`) has the done control, the title (two lines at most), one
+  line of secondary text with the reason and the chips, and the row actions.
+  Below 760 px the same row is a `stack-card`, and its actions are in the
+  detail sheet as full-width buttons.
+- A chip (`focus-chip`) is a short fact, not a status dot. A chip that uses a
+  tone also says the state in words: `focus-chip-danger` says "late", and
+  `focus-chip-unconfirmed` (dashed outline) says "unconfirmed". A chip that
+  does something is a `<button>` with a full accessible name.
+- The done control (`focus-check`) shows an 18 px box in a target of
+  `--control-h-sm`, and 44 px on a touch screen or a phone. The title, which
+  opens the detail, is 44 px high on a touch screen too.
+- A row menu (`focus-menu`) opens under its row from a button with
+  `aria-haspopup` and `aria-expanded`. Focus moves into the menu. The arrow
+  keys move between its controls, Escape closes it and returns the focus to
+  its button, and a press outside closes it. Only one menu is open. The menu
+  is not a floating layer, so it has a border and no shadow.
+- The keyboard cursor (`focus-cursor`) uses the shared focus ring colour with a
+  raised fill. Show it only after the user moves with the keyboard, puts the
+  keyboard focus in a row or presses a row. When a row leaves the list, no row
+  has the cursor: do not pass it to the row that takes the place. An action
+  key must run one time for each press (ignore `event.repeat`). Screen keys
+  must be off while a field has the focus, in a menu, in the detail and in a
+  dialog.
+- A row keeps `scroll-margin-block-end: var(--fab-clearance)`, so the Actions
+  button does not cover a row that scrolls into view. A row menu uses
+  `--z-sheet`, which is above the Actions button (`--z-fab`).
+- The detail uses `DetailPane`. It opens when the user asks for it, beside the
+  list at 1100 px and wider, and as a sheet below.
+
 ## Accessibility and touch
 
 The target is WCAG 2.2 AA. Automatic checks do not prove compliance. A manual
@@ -148,6 +201,8 @@ packaged or installed. `test/app/showcase.test.tsx` renders it.
 | Same-tab native sign-in keeps the route and opens no new tab | `test/app/browser-signin-button.test.tsx` |
 | Terminal state words, input ownership, takeover, resume, rename, detach on close, reconnect, End session confirmation | `test/app/terminal.test.tsx` |
 | Brief section to agent composer, recovery beside a failed brief | `test/app/today.test.tsx` |
+| Focus tab groups, row actions, Undo, menus, keys, phone cards and the detail | `test/app/tasks-focus.test.tsx` |
+| Focus tab journey in a real browser (date with the pointer, done with `x`, sync, reload) | `scripts/check-portal-app-browser.mjs` |
 | Per-file coverage floors for each screen and component | `vitest.config.ts`, `test/coverage-floors.test.ts` |
 
 ## Audit, 3 November 2026

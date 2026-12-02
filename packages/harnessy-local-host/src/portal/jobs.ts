@@ -10,6 +10,7 @@
  * The community review service is never offered a pause, stop or restart: a
  * loaded label without a process escalates to stopping publication.
  */
+import { lstatSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -37,6 +38,12 @@ const FATHOM_LABEL = "com.flow-harness.meeting-fathom-poll";
 const LIFE_RESEARCH_LABEL = "com.flow-harness.life-orchestrator.learning-research";
 const LIFE_DAILY_LABEL = "com.flow-harness.life-orchestrator.daily-brief";
 const LIFE_WEEKLY_LABEL = "com.flow-harness.life-orchestrator.weekly-plan";
+/** The three task reminder jobs: the row id, the name, and the slot that ends the launchd label. */
+const TASKS_DIGEST_JOBS = [
+	["tasks-digest-morning", "Task reminder, morning", "morning"],
+	["tasks-digest-midday", "Task reminder, midday", "midday"],
+	["tasks-digest-evening", "Task reminder, evening", "evening"],
+] as const;
 
 export const MEETING_REVIEW_DEFAULT_PORT = 8770;
 export const COMMUNITY_REVIEW_DEFAULT_PORT = 8872;
@@ -135,6 +142,8 @@ interface JobDefinition {
 	readonly timing?: JobSchedule;
 	/** A row that reports a fault of its own, not a launchd job. */
 	readonly fault?: string;
+	/** True for a job that the owner may leave uninstalled. With no plist file it is idle, not an error. */
+	readonly optional?: boolean;
 }
 
 /** The id of the row that reports an unusable `jobs.json`. */
@@ -246,6 +255,26 @@ export const jobDefinitions = (context: JobsContext): ReadonlyArray<JobDefinitio
 			],
 			neverPause: false,
 		},
+		...TASKS_DIGEST_JOBS.map(([id, name, slot]) => ({
+			id,
+			name,
+			label: `com.flow-harness.tasks-digest.${slot}`,
+			kind: "timed" as const,
+			port: null,
+			hosts: [],
+			notes: [
+				"Shows the task reminder on this Mac, once for each day.",
+				"The time is in the time zone of this Mac.",
+			],
+			controls: [
+				// The same clock and the same key as the job: the time zone and the calendar day of this Mac.
+				copy("Run now", `harnessy jarvis tasks digest --slot ${slot} --send --scheduled --channels desktop`),
+				copy("Status", "harnessy jarvis tasks reminders status"),
+				reinstall("harnessy jarvis tasks schedule install --apply --cli-entry <path to dist/cli.js>"),
+			],
+			neverPause: false,
+			optional: true,
+		})),
 		{
 			id: "community-review",
 			name: "Community review and weekly drafts",
@@ -333,6 +362,7 @@ export const FIXED_JOB_IDS: ReadonlySet<string> = new Set([
 	"learning-research",
 	"daily-brief",
 	"weekly-plan",
+	...TASKS_DIGEST_JOBS.map(([id]) => id),
 	"community-review",
 	"meeting-publication",
 	"portal",
@@ -414,6 +444,18 @@ export const readProgramArguments = (homeRoot: string, label: string): ReadonlyA
 	}
 };
 
+/** True when the LaunchAgent plist of `label` is a file in the home. A missing or unreadable one is false. */
+export const launchAgentPlistExists = (homeRoot: string, label: string): boolean => {
+	try {
+		return lstatSync(join(homeRoot, "Library", "LaunchAgents", `${label}.plist`)).isFile();
+	} catch {
+		return false;
+	}
+};
+
+/** The health reason of an optional job that has no plist file. */
+export const NOT_INSTALLED = "not installed";
+
 /** The health reason of a job whose launchd state cannot be read on this platform at all. */
 export const LAUNCHD_UNAVAILABLE = "launchd not available";
 
@@ -421,11 +463,20 @@ const healthOf = (
 	definition: JobDefinition,
 	tile: TileResult<ServiceHealthData> | undefined,
 	open: boolean | null,
+	homeRoot: string,
 ): { readonly health: JobData["health"]; readonly reason: string } => {
 	if (definition.fault !== undefined) return { health: "error", reason: definition.fault };
 	if (definition.kind === "on-demand")
 		return open === true ? { health: "ok", reason: "running" } : { health: "idle", reason: "not running" };
 	if (tile === undefined || tile.state === "unsupported") return { health: "unknown", reason: LAUNCHD_UNAVAILABLE };
+	// An optional job with no plist was never installed. A plist that exists and is not loaded stays an error.
+	if (
+		tile.state === "missing" &&
+		definition.optional === true &&
+		definition.label !== null &&
+		!launchAgentPlistExists(homeRoot, definition.label)
+	)
+		return { health: "idle", reason: NOT_INSTALLED };
 	if (tile.state === "missing") return { health: "error", reason: "not loaded" };
 	if (tile.state !== "ok") return { health: "unknown", reason: `launchd ${tile.reason ?? tile.state}` };
 	const data = tile.data!;
@@ -474,7 +525,7 @@ export const readJobs = async (context: JobsContext): Promise<JobListData> => {
 				schedule === undefined
 					? null
 					: nextJobRun(schedule, context.now, lastActivity === null ? null : new Date(lastActivity.at));
-			const { health, reason } = healthOf(definition, tile, open);
+			const { health, reason } = healthOf(definition, tile, open, context.homeRoot);
 			return {
 				id: definition.id,
 				name: definition.name,

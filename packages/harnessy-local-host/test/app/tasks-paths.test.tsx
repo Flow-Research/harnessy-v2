@@ -295,6 +295,7 @@ it("inserts at a position with owner, due and priority, and can cancel the form"
 	await waitFor(() =>
 		expect(calls).toContainEqual({
 			action: "insert",
+			id: expect.any(String),
 			title: "Call the bank",
 			owner: "Seyi",
 			due: "2026-11-30",
@@ -302,6 +303,8 @@ it("inserts at a position with owner, due and priority, and can cancel the form"
 			index: 1,
 		}),
 	);
+	// The form closes when the add is confirmed.
+	await waitFor(() => expect(button("Add task")).toBeDefined());
 	await click(button("Add task"));
 	expect(field("Owner").value).toBe("");
 	expect(field("Insert at position").value).toBe("");
@@ -311,7 +314,9 @@ it("inserts at a position with owner, due and priority, and can cancel the form"
 	await act(async () => {
 		container.querySelector<HTMLFormElement>(".task-add")!.requestSubmit();
 	});
-	await waitFor(() => expect(calls).toContainEqual({ action: "add", title: "Not a number", priority: 0 }));
+	await waitFor(() =>
+		expect(calls).toContainEqual({ action: "add", id: expect.any(String), title: "Not a number", priority: 0 }),
+	);
 });
 
 it("shows a refusal beside the expanded task and keeps the list", async () => {
@@ -406,7 +411,7 @@ it("shows the tile state when the tasks read fails", async () => {
 		}),
 		taskAction: async (): Promise<ApiResult> => ({ kind: "ok", body: {} }),
 	} as unknown as SessionClient;
-	await render([], client);
+	await render(["mine"], client);
 	await waitFor(() => expect(container.querySelector(".task-toolbar")).not.toBeNull());
 	expect(container.querySelector("table")).toBeNull();
 });

@@ -5,6 +5,7 @@ import { applyPriorityBatch, finishPriorityRun, priorityActionBatch } from "../s
 import { offlineProviders, priorityEvidence } from "../src/jarvis/tasks/priority-evidence.ts";
 import { rankSnapshot, readPriorityStore } from "../src/jarvis/tasks/priority-shadow.ts";
 import type { TasksTransport } from "../src/jarvis/tasks/sync.ts";
+import { realisticStore, storedTask, storeOf, taskId } from "./support/tasks-focus-fixture.ts";
 
 const at = new Date("2026-11-28T11:00:00Z");
 const template = readPriorityStore(fileURLToPath(new URL("../fixtures/task-priority/tasks.json", import.meta.url)))
@@ -104,6 +105,64 @@ describe("scoring review", () => {
 			[108, 4999, 0],
 			[106, 4999, -3],
 		]);
+	});
+	it("keeps the replay numbers when the store also has owners, dates and pins: evidence wins", async () => {
+		const { store, evidence } = replay();
+		const plain = await rankSnapshot(store, evidence, at);
+		const loud = {
+			...store,
+			items: store.items.map((item) => ({
+				...item,
+				owner: "Julian Duru",
+				due: "2026-11-28",
+				dueAuthority: "human" as const,
+				importance: "I3" as const,
+				manualPriority: 1,
+				pinExpiresAt: null,
+			})),
+		};
+		const snap = await rankSnapshot(loud, evidence, at, offlineProviders, deriveV3DueDates, ["Julian Duru"]);
+		expect(snap.rows.map((r) => [r.current, r.effective, r.pinned])).toEqual(
+			plain.rows.map((r) => [r.current, r.effective, false]),
+		);
+		expect(snap.blockers).toEqual([]);
+	});
+	it("scores a task with no evidence from its stored fields, and still blocks write-back", async () => {
+		const realistic = realisticStore();
+		const store = storeOf([
+			...realistic.items,
+			storedTask(20, { sourceKind: "brief", title: "Overdue and confirmed", due: "2026-11-25" }),
+			storedTask(21, { sourceKind: "brief", title: "Captured date", due: "2026-11-25", dueAuthority: "candidate" }),
+			storedTask(22, { title: "Pinned", manualPriority: 7, pinExpiresAt: "2026-12-05T00:00:00.000Z" }),
+			storedTask(23, { title: "Expired pin", manualPriority: 7, pinExpiresAt: "2026-11-01T00:00:00.000Z" }),
+		]);
+		const empty = { version: 1 as const, tasks: [] };
+		const snap = await rankSnapshot(store, empty, at, offlineProviders, deriveV3DueDates, ["Julian Duru"]);
+		const row = (n: number) => snap.rows.find((r) => r.id === taskId(n))!;
+		// Before, every row was Q4 at 10000 with an unknown owner.
+		expect(snap.rows.some((r) => r.effective !== 10000)).toBe(true);
+		expect(new Set(snap.rows.map((r) => r.winner.quadrant))).toEqual(new Set(["Q3", "Q4"]));
+		expect(row(1)).toMatchObject({ effective: 9670, mine: true, reason: "ownership+250 context+80" });
+		expect(row(12)).toMatchObject({ effective: 9570, mine: true });
+		expect(row(5)).toMatchObject({ effective: 10000, waiting: true, reason: "watch-only" });
+		expect(row(15)).toMatchObject({ effective: 10000, reason: "unknown-owner" });
+		// An overdue confirmed item of the user ranks above every undated one.
+		expect(row(20)).toMatchObject({ effective: 6459, winner: { quadrant: "Q3", due: "2026-11-25" } });
+		expect(snap.rows[1]!.id).toBe(taskId(20));
+		// A captured date earns nothing.
+		expect(row(21)).toMatchObject({ effective: 9660, winner: { quadrant: "Q4", due: null } });
+		// A stored pin wins until it expires.
+		expect(snap.rows[0]).toMatchObject({ id: taskId(22), effective: 7, pinned: true });
+		expect(row(23)).toMatchObject({ pinned: false, effective: 9660 });
+		// Stored fields are not reviewed evidence: write-back stays blocked.
+		expect(snap.blockers).toEqual(["missing reviewed evidence"]);
+		const request = vi.fn(() => {
+			throw Error("unexpected network");
+		});
+		await expect(
+			finishPriorityRun(snap, true, snap.snapshotId, { request }, () => ({ endpoint: "x", token: "y" })),
+		).rejects.toThrow(/missing reviewed evidence/);
+		expect(request).not.toHaveBeenCalled();
 	});
 	it("scores edges only from open independent targets and rejects cycles", async () => {
 		const { store, evidence, actions } = replay();
