@@ -296,6 +296,7 @@ it("adds a follow-up with waiting-on and link, then starts the next add clean", 
 		expect(calls).toEqual([
 			{
 				action: "add",
+				id: expect.any(String),
 				title: "Hear back from Vazi",
 				owner: "Vazi",
 				due: "2026-11-30",
@@ -306,7 +307,7 @@ it("adds a follow-up with waiting-on and link, then starts the next add clean", 
 			},
 		]),
 	);
-	await waitFor(() => expect(button("Add task").disabled).toBe(false));
+	await waitFor(() => expect(button("Add task")?.disabled).toBe(false));
 	await click(button("Add task"));
 	expect(container.textContent).not.toContain("Waiting on (optional)");
 	await click(
@@ -319,6 +320,12 @@ it("adds a follow-up with waiting-on and link, then starts the next add clean", 
 		container.querySelector("form")!.requestSubmit();
 	});
 	await waitFor(() =>
-		expect(calls.at(-1)).toEqual({ action: "add", title: "Bare follow-up", kind: "followup", priority: 0 }),
+		expect(calls.at(-1)).toEqual({
+			action: "add",
+			id: expect.any(String),
+			title: "Bare follow-up",
+			kind: "followup",
+			priority: 0,
+		}),
 	);
 });

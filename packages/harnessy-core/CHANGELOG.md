@@ -90,6 +90,19 @@
 - The tasks service accepts a `chased` day up to tomorrow (Africa/Lagos). A
   brief ingest that names an id of another item gets a new id for its item
   and is not refused.
+- A stored meeting follow-up is in the primary group of the portal Tasks
+  page, so the Mine and Waiting tabs show it without "Other sources".
+- The Tasks page shows "me" for a brief or list item with no owner, and
+  "unknown" for an item from another source with no owner.
+- The answer of a task action in the portal has `mode`: `remote` (saved on the
+  hosted store), `queued` (saved locally, waits for the hosted store) or
+  `local` (task sync is not set up). It has `rejected`, and `heldBack`,
+  `rejectedQuarantined` and `safetyCopy` when they apply. A change that is
+  queued behind a change for a newer task service is a success. A refused
+  action can have a `message`.
+- The portal runs task writes and syncs one after another, so writes that
+  arrive together do not get `stale_revision`.
+- The portal server option `prioritySync` is now `tasksSync`.
 
 ### Added
 
@@ -234,9 +247,33 @@
 - `tasks queue list` shows the changes that wait for the tasks service.
   `tasks queue reject-first --confirm` moves the first one to the rejected
   file with code `moved_by_user`, for a change that blocks the queue.
+- The portal Tasks page shows the sync state in its header: "Synced 2 min
+  ago", "3 waiting to sync", "N changes wait for a service update", "Sync
+  failed: ...", "Not syncing (local only)" and "Saving…" during a write. It
+  shows the number of rejected changes and "A local change was set aside" for
+  a safety copy of the last 7 days, each with the command that gives the
+  details, and it has a "Sync now" control. The tasks tile of `GET /v1/tasks`
+  has a `sync` object: `configured`, `lastSyncedAt`, `pending`, `rejected`,
+  `heldBack`, `safetyCopies`, `lastError` and `revision`.
+- The detail of a stored task on the Tasks page edits the title, the owner,
+  the waiting-on text and the due date (Today, Tomorrow, Friday, Next week, a
+  date picker and Clear). A due-date choice also saves the text that is typed
+  in the other fields. `POST /v1/tasks/action` accepts the new actions `edit`
+  (`{ id, set }`) and `sync`.
+- The `add` and `insert` actions of the portal accept an `id` (a UUID). The
+  Tasks page makes one id for each entry and sends it again when you submit
+  the entry again after a failure, so the store keeps one item.
+- Each stored row of the tasks tile has `createdAt` and the nine optional
+  task fields.
 
 ### Fixed
 
+- The portal sent add, insert, complete, outcome and resolve actions, and the
+  first action on a row from a Markdown file, only to the local cache. The next
+  sync replaced the cache with the hosted copy and erased them. The portal now
+  sends each of these changes to the hosted store first, and queues it when
+  that store is not reachable, as the CLI does. A row from a Markdown file is
+  stored on the hosted store with its source, one time only.
 - `harnessy engineering tick` admits a proof-only job whose pinned source is an
   ancestor of the current base. Before, merging the reviewed pull request moved
   the base, and the controller refused every proof-only successor that pinned

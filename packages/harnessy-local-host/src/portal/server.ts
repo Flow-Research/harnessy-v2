@@ -9,6 +9,7 @@
  * `page`, it also serves the local page's static files under the same headers
  * and CSP; those files hold no secret and need no credential.
  */
+import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
@@ -22,14 +23,25 @@ import {
 	type TileResult,
 } from "@harnessy/core/read-model";
 import {
-	ensureStoredTask,
+	applyMutation,
+	applyQueuedLocally,
+	defaultQueuePath,
+	enqueueMutation,
 	lagosCalendarDate,
+	parsePromote,
+	parseTaskEdit,
+	promoteTask,
+	type QueuedMutation,
 	savePortalPriority,
+	syncTasks,
 	TASK_ID,
 	TASKS_MAX,
 	TaskRefused,
+	type TasksHeldBack,
 	type TasksState,
 	type TasksSyncConfig,
+	type TasksTransport,
+	taskFingerprint,
 } from "@harnessy/core/tasks";
 
 import { bearerSecret, PortalSessions } from "./auth.ts";
@@ -44,6 +56,7 @@ import { buildPortalOpenApi } from "./openapi.ts";
 import type { PortalPageAssets } from "./page-assets.ts";
 import { matchPortalRoute, PORTAL_ROUTES, type PortalRoute, type PortalRouteParams } from "./routes.ts";
 import type { PortalSources } from "./sources.ts";
+import type { TasksSyncStatus } from "./tasks-sync-status.ts";
 import { TerminalError } from "./terminal.ts";
 import type { TerminalBackend } from "./terminal-contract.ts";
 
@@ -79,7 +92,16 @@ export interface PortalServerOptions {
 	readonly links?: LinksState;
 	/** The owner's local task store; page-token actions only. */
 	readonly tasks?: TasksState;
-	readonly prioritySync?: () => TasksSyncConfig | undefined;
+	/**
+	 * The hosted task store, read for each task action. With it, each change is sent to the hosted
+	 * store before it is acknowledged, or queued when that store cannot be reached. Without it,
+	 * changes stay in the local store and priority edits are refused.
+	 */
+	readonly tasksSync?: () => TasksSyncConfig | undefined;
+	/** The transport to the hosted task store. Tests count or change its requests; the default uses `fetch`. */
+	readonly tasksTransport?: TasksTransport;
+	/** Where the last failed task write or sync is recorded for the Tasks page. */
+	readonly tasksSyncStatus?: TasksSyncStatus;
 	readonly installToken: string;
 	readonly sources: PortalSources;
 	readonly version: string;
@@ -117,13 +139,45 @@ export interface PortalServer {
 class RequestRefused extends Error {
 	readonly status: number;
 	readonly code: string;
+	/** A fixed sentence for the person at the page. Never text from a request. */
+	readonly detail: string | undefined;
 
-	constructor(status: number, code: string) {
+	constructor(status: number, code: string, detail?: string) {
 		super(code);
 		this.status = status;
 		this.code = code;
+		this.detail = detail;
 	}
 }
+
+/** Refusals that leave the local and hosted stores in different states, or that a sync can solve. */
+const TASK_CONFLICT_CODES: ReadonlySet<string> = new Set([
+	"stale_revision",
+	"sync_conflict",
+	"sync_task_first",
+	"sync_pending_edits_first",
+	"priority_saved_remotely_sync_required",
+	"service_too_old",
+	"sync_unauthorized",
+	"sync_unconfigured",
+]);
+/** Refusals where the task service or the sync files failed; the request itself was valid. */
+const TASK_UNAVAILABLE_CODES: ReadonlySet<string> = new Set([
+	"sync_failed",
+	"failed",
+	"missing_token",
+	"invalid_sync_config",
+	"invalid_queue",
+	"invalid_rejected",
+	"pre_sync_copy_failed",
+	"unreadable",
+	"unwritable",
+]);
+const TASK_REFUSAL_DETAIL: Readonly<Record<string, string>> = {
+	sync_unauthorized: "The task service refused the sync token. Nothing was changed.",
+	sync_unconfigured: "Task sync is not set up, so there is nothing to sync.",
+	sync_unreachable: "The task service could not be reached. Queued changes are kept.",
+};
 
 const readBody = (request: IncomingMessage, limit = PORTAL_MAX_BODY_BYTES): Promise<Buffer> =>
 	new Promise((resolveBody, rejectBody) => {
@@ -175,6 +229,18 @@ export const startPortalServer = async (options: PortalServerOptions): Promise<P
 	const cache = new Map<string, { readonly expiresAt: number; readonly value: unknown }>();
 	/** Requests for the same path while its sources are read share one read. */
 	const inFlight = new Map<string, Promise<unknown>>();
+	/** Derived task rows that this process stored, by their derived id. */
+	const promoted = new Map<string, string>();
+	/**
+	 * Task writes and syncs run one after another. Two at the same time would each replay the queue
+	 * and one would get a stale revision. A failure of one does not stop the next.
+	 */
+	let lastTaskWork: Promise<unknown> = Promise.resolve();
+	const afterTaskWork = <A>(run: () => Promise<A>): Promise<A> => {
+		const next = lastTaskWork.then(run, run);
+		lastTaskWork = next.catch(() => undefined);
+		return next;
+	};
 	let host = "";
 	let origin = "";
 	let opening = false;
@@ -455,103 +521,281 @@ export const startPortalServer = async (options: PortalServerOptions): Promise<P
 				const optionalString = (name: string): string | undefined =>
 					typeof fields[name] === "string" ? (fields[name] as string) : undefined;
 				const tasks = options.tasks;
-				const resolveId = (id: string): string => {
-					if (TASK_ID.test(id)) return id;
+				const status = options.tasksSyncStatus;
+				/** Drain reads started before this write, then drop their cached result. */
+				const invalidate = async () => {
+					await Promise.allSettled(inFlight.values());
+					cache.clear();
+				};
+				/** Where a row's change goes: the store id, and whether storing the row found the service unreachable. */
+				interface Target {
+					readonly id: string;
+					/** Set when the row was stored in this request by a queued change. */
+					readonly queued?: { readonly heldBack?: TasksHeldBack };
+				}
+				/**
+				 * Send one change to the hosted store and install its answer, or apply it locally and queue
+				 * it when that store cannot be reached. Without sync settings the change is local only.
+				 */
+				const write = async (
+					mutation: QueuedMutation,
+					applyLocal: (state: TasksState) => unknown,
+					target?: Target,
+				) => {
+					if (target?.queued !== undefined) {
+						// Storing the row already found no service in this request. Do not wait for the network again.
+						const item = applyQueuedLocally(tasks, () => {
+							const applied = applyLocal(tasks);
+							enqueueMutation(defaultQueuePath(tasks.file), mutation, tasks);
+							return applied;
+						});
+						const held = target.queued.heldBack;
+						const heldBack = held === undefined ? undefined : { count: held.count + 1, missing: held.missing };
+						if (heldBack !== undefined) status?.reached(heldBack);
+						return {
+							mode: "queued" as const,
+							revision: tasks.read().revision,
+							item,
+							rejected: 0,
+							...(heldBack === undefined ? {} : { heldBack }),
+						};
+					}
+					// `applyLocal` gets the store object that holds the lock, and must write through it.
+					const applied = await applyMutation({
+						tasksFile: tasks.file,
+						config: options.tasksSync?.(),
+						...(options.tasksTransport === undefined ? {} : { transport: options.tasksTransport }),
+						mutation,
+						applyLocal,
+					});
+					// A change that is queued behind a change for a newer service reached the service: it is no failure.
+					if (applied.mode === "queued" && applied.heldBack === undefined)
+						status?.fail("unreachable", new Date(clock()));
+					else if (applied.mode !== "local") status?.reached(applied.heldBack);
+					return {
+						mode: applied.mode,
+						revision: applied.revision,
+						// The service answers `{ item }`; a local change returns the item itself.
+						item: applied.mode === "remote" ? (applied.result as { item?: unknown }).item : applied.result,
+						rejected: applied.rejected,
+						...(applied.heldBack === undefined ? {} : { heldBack: applied.heldBack }),
+						...(applied.rejectedQuarantined === undefined
+							? {}
+							: { rejectedQuarantined: applied.rejectedQuarantined }),
+						...(applied.safetyCopy === undefined ? {} : { safetyCopy: applied.safetyCopy }),
+					};
+				};
+				/** The store id for a row. A row derived from Markdown is stored first, with its source. */
+				const resolveId = async (id: string): Promise<Target> => {
+					if (TASK_ID.test(id)) return { id };
+					// A second action on the same row, sent before the page read the list again, reuses the stored item.
+					const known = promoted.get(id);
+					if (known !== undefined && tasks.read().items.some((item) => item.id === known)) return { id: known };
 					const tile = (options.sources.tasks() as { tasks: TileResult<TaskListData> }).tasks;
 					if (tile.state !== "ok" || tile.data === undefined || tile.data === null)
 						throw new RequestRefused(503, "tasks_unavailable");
 					const task = tile.data.tasks.find((entry) => entry.id === id);
-					if (task === undefined) throw new TaskRefused("task_missing");
-					return ensureStoredTask(tasks, task, lagosCalendarDate(new Date())).id;
+					if (task === undefined || task.source.kind === "native") throw new TaskRefused("task_missing");
+					const kind = task.source.kind;
+					const request = parsePromote({
+						candidate: {
+							id: randomUUID(),
+							title: task.title,
+							status: task.status,
+							owner: task.owner,
+							due: task.due,
+							line: task.source.line,
+							fingerprint: task.fingerprint ?? taskFingerprint(kind, task.title),
+							displayRef: task.source.displayRef,
+							kind: task.kind,
+							waitingOn: task.waitingOn,
+							link: task.link,
+							project: task.project,
+						},
+						source: {
+							kind,
+							path: task.source.path,
+							displayRef: task.source.displayRef,
+							briefDate: kind === "brief" ? lagosCalendarDate(new Date(clock())) : null,
+						},
+					});
+					// Online, the answer is the item that the service holds, which can be an older item with another id.
+					const stored = await write({ op: "promote", ...request }, (state) => promoteTask(state, request).item);
+					const storedId = (stored.item as { id?: unknown } | undefined)?.id;
+					if (typeof storedId !== "string") throw new TaskRefused("task_missing");
+					if (promoted.size >= 1000) promoted.clear();
+					promoted.set(id, storedId);
+					return stored.mode === "queued"
+						? { id: storedId, queued: stored.heldBack === undefined ? {} : { heldBack: stored.heldBack } }
+						: { id: storedId };
 				};
-				try {
-					if (fields.action === "add" || fields.action === "insert") {
-						if (typeof fields.title !== "string") throw new RequestRefused(400, "invalid_body");
-						const index = fields.index === undefined ? undefined : fields.index;
-						if (fields.action === "insert" && index === undefined) throw new RequestRefused(400, "invalid_index");
+				let syncFailure = false;
+				const transport = options.tasksTransport;
+				const run = async (): Promise<unknown> => {
+					try {
+						if (fields.action === "sync" && keys === "action") {
+							const config = options.tasksSync?.();
+							if (config === undefined) throw new TaskRefused("sync_unconfigured");
+							syncFailure = true;
+							const result = await syncTasks({
+								tasksFile: tasks.file,
+								config,
+								...(transport === undefined ? {} : { transport }),
+							}).catch((error: unknown) => {
+								// A refusal keeps its code. Any other failure means that the service did not answer.
+								throw error instanceof TaskRefused ? error : new TaskRefused("sync_unreachable");
+							});
+							status?.reached(result.heldBack);
+							await invalidate();
+							return {
+								ok: true,
+								pulled: result.pulled,
+								replayed: result.replayed,
+								rejected: result.rejected,
+								remaining: result.remaining,
+								revision: result.revision,
+								heldBack: result.heldBack ?? null,
+								rejectedQuarantined: result.rejectedQuarantined ?? null,
+								safetyCopy: result.safetyCopy ?? null,
+							};
+						}
+						if (fields.action === "add" || fields.action === "insert") {
+							if (typeof fields.title !== "string") throw new RequestRefused(400, "invalid_body");
+							const index = fields.index === undefined ? undefined : fields.index;
+							if (fields.action === "insert" && index === undefined)
+								throw new RequestRefused(400, "invalid_index");
+							if (
+								index !== undefined &&
+								(!Number.isInteger(index) || (index as number) < 0 || (index as number) > TASKS_MAX)
+							)
+								throw new RequestRefused(400, "invalid_index");
+							if (fields.priority !== undefined && !Number.isInteger(fields.priority))
+								throw new RequestRefused(400, "invalid_priority");
+							if (fields.kind !== undefined && fields.kind !== "task" && fields.kind !== "followup")
+								throw new TaskRefused("invalid_kind");
+							if (fields.id !== undefined && !(typeof fields.id === "string" && TASK_ID.test(fields.id)))
+								throw new TaskRefused("invalid_id");
+							const followup = fields.kind === "followup";
+							// The page mints the id once for each entry, so a submission that is sent again after a
+							// failure is the same item, and a replay of the queued add cannot create a second item.
+							// Another caller can leave the id out. The position travels in the same change as the add.
+							const added = {
+								id: fields.id === undefined ? randomUUID() : (fields.id as string).toLowerCase(),
+								title: fields.title,
+								owner: optionalString("owner") ?? null,
+								due: optionalString("due") ?? null,
+								project: optionalString("project") ?? null,
+								...(fields.waitingOn === undefined ? {} : { waitingOn: optionalString("waitingOn") ?? null }),
+								...(fields.link === undefined ? {} : { link: optionalString("link") ?? null }),
+								...(fields.priority === undefined ? {} : { priority: fields.priority as number }),
+								...(index === undefined ? {} : { index: index as number }),
+							};
+							syncFailure = true;
+							// The task route of the service ignores `kind`, so a follow-up uses the follow-up route.
+							const result = await write({ op: followup ? "addFollowup" : "add", fields: added }, (state) =>
+								followup ? state.addFollowup(added) : state.add(added),
+							);
+							await invalidate();
+							return result;
+						}
 						if (
-							index !== undefined &&
-							(!Number.isInteger(index) || (index as number) < 0 || (index as number) > TASKS_MAX)
-						)
-							throw new RequestRefused(400, "invalid_index");
-						if (fields.priority !== undefined && !Number.isInteger(fields.priority))
-							throw new RequestRefused(400, "invalid_priority");
-						const item = tasks.add({
-							title: fields.title,
-							owner: optionalString("owner") ?? null,
-							due: optionalString("due") ?? null,
-							project: optionalString("project") ?? null,
-							...(fields.kind === undefined ? {} : { kind: fields.kind as "task" }),
-							...(fields.waitingOn === undefined ? {} : { waitingOn: optionalString("waitingOn") ?? null }),
-							...(fields.link === undefined ? {} : { link: optionalString("link") ?? null }),
-							...(fields.priority === undefined ? {} : { priority: fields.priority as number }),
-							...(index === undefined ? {} : { index: index as number }),
-						});
-						cache.clear();
-						return { item };
+							fields.action === "setPriority" &&
+							keys === "action,id,priority" &&
+							isTaskRef(fields.id) &&
+							Number.isInteger(fields.priority)
+						) {
+							const item = await savePortalPriority(
+								tasks,
+								{ id: fields.id, priority: fields.priority as number },
+								options.tasksSync?.(),
+								transport,
+							);
+							await invalidate();
+							return { item };
+						}
+						if (
+							fields.action === "reorder" &&
+							keys === "action,ids" &&
+							Array.isArray(fields.ids) &&
+							fields.ids.length <= TASKS_MAX &&
+							fields.ids.every(isTaskRef)
+						) {
+							await savePortalPriority(tasks, { ids: fields.ids as string[] }, options.tasksSync?.(), transport);
+							await invalidate();
+							return { ok: true };
+						}
+						if (
+							fields.action === "resolve" &&
+							(keys === "action,id" || keys === "action,id,note") &&
+							isTaskRef(fields.id) &&
+							(fields.note === undefined || typeof fields.note === "string")
+						) {
+							const note = optionalString("note") ?? null;
+							syncFailure = true;
+							const target = await resolveId(fields.id);
+							const id = target.id;
+							const result = await write(
+								{ op: "resolve", id, note },
+								(state) => state.resolve(id, note),
+								target,
+							);
+							await invalidate();
+							return result;
+						}
+						if ((fields.action === "outcome" || fields.action === "complete") && isTaskRef(fields.id)) {
+							const outcome = fields.action === "complete" ? "done" : fields.outcome;
+							if (
+								outcome !== "done" &&
+								outcome !== "carried" &&
+								outcome !== "dropped" &&
+								outcome !== "delegated"
+							)
+								throw new RequestRefused(400, "invalid_outcome");
+							const owner = optionalString("owner") ?? null;
+							// The day is fixed here, so the service and a later replay record the same day.
+							const date = optionalString("date") ?? lagosCalendarDate(new Date(clock()));
+							syncFailure = true;
+							const target = await resolveId(fields.id);
+							const id = target.id;
+							const result = await write(
+								{ op: "outcome", id, outcome, owner, date },
+								(state) => state.applyOutcome(id, outcome, { owner, date }),
+								target,
+							);
+							await invalidate();
+							return result;
+						}
+						if (fields.action === "edit" && keys === "action,id,set" && isTaskRef(fields.id)) {
+							const set = parseTaskEdit(fields.set);
+							syncFailure = true;
+							const target = await resolveId(fields.id);
+							const id = target.id;
+							const result = await write({ op: "edit", id, set }, (state) => state.edit(id, set), target);
+							await invalidate();
+							return result;
+						}
+					} catch (error) {
+						// A failed write can still have stored a derived row or changed the queue.
+						if (syncFailure) await invalidate();
+						if (error instanceof RequestRefused) throw error;
+						if (error instanceof TaskRefused) {
+							// The portal's own 401 signs the page out, so a token that the task service refuses has its own code.
+							const code = error.code === "unauthorized" ? "sync_unauthorized" : error.code;
+							const unavailable =
+								TASK_UNAVAILABLE_CODES.has(code) || code.startsWith("priority_") || code === "sync_unreachable";
+							if (syncFailure && (unavailable || TASK_CONFLICT_CODES.has(code)))
+								status?.fail(code, new Date(clock()));
+							throw new RequestRefused(
+								TASK_CONFLICT_CODES.has(code) ? 409 : unavailable ? 503 : 400,
+								code,
+								code === "service_too_old" ? error.message : TASK_REFUSAL_DETAIL[code],
+							);
+						}
+						throw new RequestRefused(503, "tasks_unwritable");
 					}
-					if (
-						fields.action === "setPriority" &&
-						keys === "action,id,priority" &&
-						isTaskRef(fields.id) &&
-						Number.isInteger(fields.priority)
-					) {
-						const item = await savePortalPriority(
-							tasks,
-							{ id: fields.id, priority: fields.priority as number },
-							options.prioritySync?.(),
-						);
-						await Promise.allSettled(inFlight.values());
-						cache.clear();
-						return { item };
-					}
-					if (
-						fields.action === "reorder" &&
-						keys === "action,ids" &&
-						Array.isArray(fields.ids) &&
-						fields.ids.length <= TASKS_MAX &&
-						fields.ids.every(isTaskRef)
-					) {
-						await savePortalPriority(tasks, { ids: fields.ids as string[] }, options.prioritySync?.());
-						await Promise.allSettled(inFlight.values());
-						cache.clear();
-						return { ok: true };
-					}
-					if (
-						fields.action === "resolve" &&
-						(keys === "action,id" || keys === "action,id,note") &&
-						isTaskRef(fields.id) &&
-						(fields.note === undefined || typeof fields.note === "string")
-					) {
-						const item = tasks.resolve(resolveId(fields.id), optionalString("note") ?? null);
-						cache.clear();
-						return { item };
-					}
-					if ((fields.action === "outcome" || fields.action === "complete") && isTaskRef(fields.id)) {
-						const outcome = fields.action === "complete" ? "done" : fields.outcome;
-						if (outcome !== "done" && outcome !== "carried" && outcome !== "dropped" && outcome !== "delegated")
-							throw new RequestRefused(400, "invalid_outcome");
-						const item = tasks.applyOutcome(resolveId(fields.id), outcome, {
-							owner: optionalString("owner") ?? null,
-							date: optionalString("date"),
-						});
-						cache.clear();
-						return { item };
-					}
-				} catch (error) {
-					if (error instanceof RequestRefused) throw error;
-					if (error instanceof TaskRefused) {
-						const conflict = [
-							"stale_revision",
-							"sync_task_first",
-							"sync_pending_edits_first",
-							"priority_saved_remotely_sync_required",
-						].includes(error.code);
-						throw new RequestRefused(conflict ? 409 : error.code.startsWith("priority_") ? 503 : 400, error.code);
-					}
-					throw new RequestRefused(503, "tasks_unwritable");
-				}
-				throw new RequestRefused(400, "invalid_body");
+					throw new RequestRefused(400, "invalid_body");
+				};
+				return afterTaskWork(run);
 			}
 			case "none":
 				return route.schema === null
@@ -830,7 +1074,7 @@ export const startPortalServer = async (options: PortalServerOptions): Promise<P
 				respond(
 					response,
 					refused.status,
-					{ error: refused.code },
+					{ error: refused.code, ...(refused.detail === undefined ? {} : { message: refused.detail }) },
 					refused.status === 413 ? { Connection: "close" } : {},
 				);
 			});

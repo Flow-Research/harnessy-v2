@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import { Value } from "typebox/value";
 import { afterEach, describe, expect, it } from "vitest";
 import { candidatesFromExtracted, ingestBriefFile, parsePromote, promoteTask } from "../src/jarvis/tasks/ingest.ts";
 import { mergeTasks } from "../src/jarvis/tasks/merge.ts";
@@ -17,7 +18,7 @@ import {
 	taskDayAfter,
 	taskFingerprint,
 } from "../src/jarvis/tasks/store.ts";
-import type { TaskData, TaskListData } from "../src/read-model/app-schemas.ts";
+import { type TaskData, type TaskListData, TaskListSchema } from "../src/read-model/app-schemas.ts";
 import { extractBriefTasks } from "../src/read-model/followups.ts";
 
 const roots: string[] = [];
@@ -691,6 +692,104 @@ describe("mergeTasks", () => {
 		expect(merged.tasks[2]!.id).toBe("b".repeat(64));
 	});
 
+	it("puts a stored meeting follow-up in the primary group and carries the store fields", () => {
+		const { state } = stateFile("merge-meeting");
+		const meeting = state.ingest(
+			[
+				{
+					title: "Send the terms",
+					status: "todo",
+					owner: "Ada",
+					due: null,
+					line: 4,
+					fingerprint: taskFingerprint("meeting", "Send the terms"),
+					displayRef: "meeting 26 Nov",
+					kind: "followup",
+				},
+			],
+			{ kind: "meeting", path: "/tmp/meeting.md", displayRef: "meeting 26 Nov", briefDate: null },
+		).items[0]!;
+		const reminder = state.ingest(
+			candidatesFromExtracted(
+				"reminders",
+				[{ title: "Stored reminder", status: "todo", owner: null, due: null, line: 2, raw: false }],
+				"reminders.md",
+			),
+			{ kind: "reminders", path: "/tmp/reminders.md", displayRef: "reminders.md", briefDate: null },
+		).items[0]!;
+		const native = state.add({ title: "Dated native", due: "2026-11-30" });
+		state.edit(native.id, {
+			title: "Dated native task",
+			snoozedUntil: "2026-11-29",
+			importance: "I2",
+			chased: "2026-11-27",
+		});
+		const brief = state.ingest(
+			candidatesFromExtracted(
+				"brief",
+				[{ title: "Settle the plan", status: "todo", owner: null, due: null, line: 8, raw: false }],
+				"brief 27 Nov",
+			),
+			{ kind: "brief", path: "/tmp/brief.md", displayRef: "brief 27 Nov", briefDate: "2026-11-27" },
+		).items[0]!;
+		const merged = mergeTasks({
+			derived: {
+				tasks: [
+					task({
+						id: "a".repeat(64),
+						title: "Settle the plan",
+						source: {
+							kind: "brief",
+							path: "/tmp/brief.md",
+							line: 8,
+							revision: "2026-11-27T05:00:00.000Z",
+							displayRef: "brief 27 Nov",
+						},
+					}),
+					// A row that is only in its Markdown file keeps its group and has no store fields.
+					task({
+						id: "b".repeat(64),
+						title: "Derived reminder",
+						source: {
+							kind: "reminders",
+							path: "/tmp/reminders.md",
+							line: 3,
+							revision: "2026-11-27T05:00:00.000Z",
+							displayRef: "reminders.md",
+						},
+					}),
+				],
+				sources: [],
+				omitted: 0,
+				projectsTruncated: false,
+			},
+			store: state.read(),
+			today: "2026-11-27",
+			now: new Date("2026-11-27T13:00:00.000Z"),
+			ownerNames: [],
+		});
+		const row = (id: string) => merged.tasks.find((item) => item.id === id)!;
+		expect(row(meeting.id)).toMatchObject({ group: "primary", inStore: true, kind: "followup" });
+		expect(row(reminder.id).group).toBe("other");
+		expect(row("b".repeat(64))).toMatchObject({ group: "other", inStore: false });
+		expect(row("b".repeat(64))).not.toHaveProperty("createdAt");
+		expect(row(native.id)).toMatchObject({
+			createdAt: "2026-11-27T13:00:00.000Z",
+			dueAuthority: "human",
+			snoozedUntil: "2026-11-29",
+			chasedAt: "2026-11-27",
+			chaseCount: 1,
+			manualPriority: null,
+			pinExpiresAt: null,
+			importance: "I2",
+			editedAt: "2026-11-27T13:00:00.000Z",
+			captureKind: null,
+		});
+		// A stored row that is also in its source file carries the store fields too.
+		expect(row(brief.id)).toMatchObject({ group: "primary", createdAt: "2026-11-27T13:00:00.000Z", chaseCount: 0 });
+		expect(Value.Check(TaskListSchema, merged)).toBe(true);
+	});
+
 	it("keeps stored order among equal-priority native tasks after a reorder", () => {
 		const { state } = stateFile("merge-order");
 		const a = state.add({ title: "Alpha" });
@@ -704,6 +803,51 @@ describe("mergeTasks", () => {
 			ownerNames: [],
 		});
 		expect(merged.tasks.map((item) => item.title)).toEqual(["Zulu", "Alpha"]);
+	});
+
+	it("takes mine from the stored owner when a stored task still matches a derived row", () => {
+		const { state } = stateFile("merge-owner");
+		const path = "/tmp/reminders.md";
+		const stored = state.ingest(
+			candidatesFromExtracted(
+				"reminders",
+				[{ title: "Send the notes", status: "todo", owner: null, due: null, line: 3, raw: false }],
+				"reminders.md",
+			),
+			{ kind: "reminders", path, displayRef: "reminders.md", briefDate: null },
+		).items[0]!;
+		const derived: TaskListData = {
+			tasks: [
+				task({
+					id: "c".repeat(64),
+					title: "Send the notes",
+					mine: true,
+					source: {
+						kind: "reminders",
+						path,
+						line: 3,
+						revision: "2026-11-27T05:00:00.000Z",
+						displayRef: "reminders.md",
+					},
+				}),
+			],
+			sources: [],
+			omitted: 0,
+			projectsTruncated: false,
+		};
+		const merge = () =>
+			mergeTasks({
+				derived,
+				store: state.read(),
+				today: "2026-11-27",
+				now: new Date("2026-11-27T13:00:00.000Z"),
+				ownerNames: ["Julian"],
+			}).tasks;
+		expect(merge()).toMatchObject([{ id: stored.id, inStore: true, owner: null, mine: true }]);
+		state.edit(stored.id, { owner: "Ada" });
+		expect(merge()).toMatchObject([{ id: stored.id, inStore: true, owner: "Ada", mine: false }]);
+		state.edit(stored.id, { owner: "Julian D" });
+		expect(merge()).toMatchObject([{ id: stored.id, inStore: true, owner: "Julian D", mine: true }]);
 	});
 
 	it("still lists a closed register item so reorder can name every stored id", () => {

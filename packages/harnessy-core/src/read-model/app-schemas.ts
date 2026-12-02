@@ -133,6 +133,22 @@ export const TaskSchema = Type.Object(
 		/** Stable kind+title fingerprint, or null for a native task that has none. */
 		fingerprint: nullable(Type.String({ pattern: "^[a-f0-9]{64}$" })),
 		inStore: Type.Boolean(),
+		/** The fields below come from the store. A row derived from Markdown that is not stored has none of them. */
+		createdAt: Type.Optional(instant),
+		/** Who set `due`: the user (`human`) or a capture that the user did not confirm (`candidate`). */
+		dueAuthority: Type.Optional(nullable(literals(["human", "candidate"] as const))),
+		/** Reminders stay silent until this day. */
+		snoozedUntil: Type.Optional(nullable(day)),
+		/** The last day the user chased the item, and the number of days recorded. */
+		chasedAt: Type.Optional(nullable(day)),
+		chaseCount: Type.Optional(count),
+		/** A rank the user pinned by hand, used until `pinExpiresAt`. */
+		manualPriority: Type.Optional(nullable(Type.Integer({ minimum: 0, maximum: 10_000 }))),
+		pinExpiresAt: Type.Optional(nullable(instant)),
+		importance: Type.Optional(nullable(literals(["I1", "I2", "I3", "I4"] as const))),
+		/** When the user last edited the title. */
+		editedAt: Type.Optional(nullable(instant)),
+		captureKind: Type.Optional(nullable(literals(["action", "summary", "transcript"] as const))),
 		source: Type.Object(
 			{
 				kind: TaskSourceKindSchema,
@@ -160,12 +176,42 @@ export const TaskSourceSchema = Type.Object(
 	strict,
 );
 
+/** How the local task store stands against the hosted store. Absent when the portal has no task store. */
+export const TaskSyncSchema = Type.Object(
+	{
+		/** False when no hosted store is set up: every change stays in the local store. */
+		configured: Type.Boolean(),
+		/** The last sync that left no queued change, or null when none is recorded. */
+		lastSyncedAt: nullable(instant),
+		/** Changes applied locally that wait for the hosted store. */
+		pending: count,
+		/** Queued changes that the hosted store refused for good. */
+		rejected: count,
+		/**
+		 * Queued changes that wait because the hosted store is too old for one of them, with the
+		 * capabilities that it does not offer. Null when none wait, or when the portal has not asked yet.
+		 */
+		heldBack: nullable(Type.Object({ count, missing: Type.Array(code, { maxItems: 16 }) }, strict)),
+		/**
+		 * The copies of the local store that a sync made in the last 7 days, before it replaced a store with
+		 * changes that were never queued: how many, and when the newest was made. Null when there is none.
+		 */
+		safetyCopies: nullable(Type.Object({ count, newest: instant }, strict)),
+		/** The last failed portal write or sync since the portal started. A later success clears it. */
+		lastError: nullable(Type.Object({ code, at: instant }, strict)),
+		/** The revision of the local store, or null when it cannot be read. */
+		revision: nullable(count),
+	},
+	strict,
+);
+
 export const TaskListSchema = Type.Object(
 	{
 		tasks: Type.Array(TaskSchema, { maxItems: 500 }),
 		sources: Type.Array(TaskSourceSchema, { maxItems: 256 }),
 		omitted: count,
 		projectsTruncated: Type.Boolean(),
+		sync: Type.Optional(TaskSyncSchema),
 	},
 	strict,
 );
@@ -268,6 +314,7 @@ export type InboxSeverity = Static<typeof InboxSeveritySchema>;
 export type TaskData = Static<typeof TaskSchema>;
 export type TaskSourceData = Static<typeof TaskSourceSchema>;
 export type TaskListData = Static<typeof TaskListSchema>;
+export type TaskSyncData = Static<typeof TaskSyncSchema>;
 export type JobData = Static<typeof JobSchema>;
 export type JobListData = Static<typeof JobListSchema>;
 export type FathomAccountsData = Static<typeof FathomAccountsSchema>;

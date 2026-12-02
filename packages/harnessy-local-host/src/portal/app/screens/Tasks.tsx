@@ -3,18 +3,19 @@
  * first-week register and project status.md lists sit behind Other sources.
  * Follow-ups (things waiting on someone, or owed to someone) have their own
  * tabs: open follow-ups by priority then due date, and the overdue ones.
- * Completion, add, insert, reorder, priority, outcomes and resolving a
- * follow-up write only to the local store. Source Markdown and notes files are
- * never written from here.
+ * Completion, add, insert, edit, reorder, priority, outcomes and resolving a
+ * follow-up go to the task store through the portal, which sends each change to
+ * the hosted store or queues it. The header shows the sync state. Source
+ * Markdown and notes files are never written from here.
  */
 import { type FormEvent, useState } from "react";
 
 import { CommandChip } from "../components/actions.tsx";
 import { EmptyState, StatusDot, type TabItem, Tabs, type Tone, WithTile } from "../components/primitives.tsx";
 import { ScreenHeader } from "../components/Shell.tsx";
-import type { Task, TasksResponse } from "../lib/api-types.ts";
+import type { Task, TaskSync, TasksResponse } from "../lib/api-types.ts";
 import { useResource } from "../lib/data.tsx";
-import { dayLabel, visibleTitle } from "../lib/format.ts";
+import { dayLabel, relativeTime, visibleTitle } from "../lib/format.ts";
 import { usePhoneLayout } from "../lib/media.ts";
 import { routeHref } from "../lib/router.ts";
 import type { SessionClient } from "../lib/session.ts";
@@ -42,6 +43,110 @@ export const lagosToday = (now: Date = new Date()): string =>
 		month: "2-digit",
 		day: "2-digit",
 	}).format(now);
+
+/** The calendar day `days` after `day` (YYYY-MM-DD). */
+const dayAfter = (day: string, days: number): string => {
+	const [year, month, date] = day.split("-").map(Number);
+	return new Date(Date.UTC(year!, month! - 1, date! + days)).toISOString().slice(0, 10);
+};
+
+/**
+ * The quick due dates, as Lagos days. Friday is the next Friday after `today`,
+ * and Next week is the next Monday after `today`.
+ */
+export const dueChoices = (today: string): ReadonlyArray<{ readonly label: string; readonly day: string }> => {
+	const weekday = new Date(`${today}T00:00:00.000Z`).getUTCDay();
+	return [
+		{ label: "Today", day: today },
+		{ label: "Tomorrow", day: dayAfter(today, 1) },
+		{ label: "Friday", day: dayAfter(today, (5 - weekday + 7) % 7 || 7) },
+		{ label: "Next week", day: dayAfter(today, (8 - weekday) % 7 || 7) },
+	];
+};
+
+/** The owner as the list shows it. An item from the brief or your own list with no owner is yours. */
+export const ownerText = (task: Task): string =>
+	task.owner ?? (task.source.kind === "brief" || task.source.kind === "native" ? "me" : "unknown");
+
+const SYNC_REASON: Readonly<Record<string, string>> = {
+	unreachable: "the task service did not answer",
+	sync_unreachable: "the task service did not answer",
+	service_too_old: "the task service is too old",
+	sync_unauthorized: "the task service refused the token",
+	missing_token: "token missing",
+	invalid_sync_config: "the sync settings are not valid",
+	invalid_queue: "the queue file cannot be read",
+	invalid_rejected: "the rejected file cannot be read",
+	pre_sync_copy_failed: "the safety copy could not be written",
+	stale_revision: "the hosted list changed",
+	sync_conflict: "the hosted list changed",
+};
+
+/** The sync state as one dot and a few words. */
+export const syncStatus = (sync: TaskSync, now: number): { readonly tone: Tone; readonly label: string } => {
+	if (!sync.configured) return { tone: "idle", label: "Not syncing (local only)" };
+	// Changes that wait for a newer task service are not sent by a sync, so they are counted apart.
+	const held = sync.heldBack?.count ?? 0;
+	const sendable = Math.max(0, sync.pending - held);
+	const waiting = sendable > 0 ? `${sendable} waiting to sync` : undefined;
+	if (sync.lastError !== null) {
+		const reason = SYNC_REASON[sync.lastError.code] ?? "the task service reported an error";
+		return { tone: "danger", label: `Sync failed: ${reason}${waiting === undefined ? "" : `. ${waiting}`}` };
+	}
+	if (held > 0) {
+		const text = held === 1 ? "1 change waits for a service update" : `${held} changes wait for a service update`;
+		return { tone: "attention", label: waiting === undefined ? text : `${text}. ${waiting}` };
+	}
+	if (waiting !== undefined) return { tone: "attention", label: waiting };
+	if (sync.lastSyncedAt === null) return { tone: "idle", label: "Not synced yet" };
+	return { tone: "ok", label: `Synced ${relativeTime(sync.lastSyncedAt, now)}` };
+};
+
+const SyncChip = ({
+	sync,
+	now,
+	busy,
+	onSync,
+}: {
+	sync: TaskSync;
+	now: number;
+	busy: boolean;
+	onSync: (() => void) | undefined;
+}) => {
+	const status = syncStatus(sync, now);
+	return (
+		<div className="task-sync">
+			<StatusDot tone={status.tone} label={status.label} />
+			{/* A write can wait for the task service for some seconds; say that it is in progress. */}
+			{busy ? (
+				<output>
+					<StatusDot tone="attention" label="Saving…" pulse />
+				</output>
+			) : null}
+			{sync.rejected > 0 ? (
+				<>
+					<StatusDot tone="danger" label={`${sync.rejected} rejected`} />
+					<span className="fine-print">
+						To see them, run <code>harnessy jarvis tasks rejected list</code>
+					</span>
+				</>
+			) : null}
+			{sync.safetyCopies !== null ? (
+				<>
+					<StatusDot tone="attention" label="A local change was set aside" />
+					<span className="fine-print">
+						For details, run <code>harnessy jarvis tasks list</code>
+					</span>
+				</>
+			) : null}
+			{sync.configured && onSync !== undefined ? (
+				<button type="button" className="button button-sm" disabled={busy} onClick={onSync}>
+					Sync now
+				</button>
+			) : null}
+		</div>
+	);
+};
 
 const isOverdue = (task: Task, today: string): boolean =>
 	task.kind === "followup" && open(task) && task.due !== null && task.due < today;
@@ -154,6 +259,121 @@ const TaskTitle = ({ task, expanded, onToggle }: { task: Task; expanded: boolean
 	</>
 );
 
+/** Edit a stored item. A closed item keeps its owner and dates; only its title can change. */
+const TaskEdit = ({
+	task,
+	onAct,
+	busy,
+}: {
+	task: Task;
+	onAct: (body: Record<string, unknown>) => void;
+	busy: boolean;
+}) => {
+	const [title, setTitle] = useState(task.title);
+	const [owner, setOwner] = useState(task.owner ?? "");
+	const [waitingOn, setWaitingOn] = useState(task.waitingOn ?? "");
+	const [date, setDate] = useState("");
+	const editable = open(task);
+	const set: Record<string, unknown> = {};
+	if (title.trim() !== "" && title.trim() !== task.title) set.title = title.trim();
+	if (editable && owner.trim() !== (task.owner ?? "")) set.owner = owner.trim() === "" ? null : owner.trim();
+	if (editable && waitingOn.trim() !== (task.waitingOn ?? ""))
+		set.waitingOn = waitingOn.trim() === "" ? null : waitingOn.trim();
+	// A due-date choice also saves what is typed in the fields above, so that text is not lost.
+	const setDue = (due: string | null) => onAct({ action: "edit", id: task.id, set: { ...set, due } });
+	const save = (event: FormEvent) => {
+		event.preventDefault();
+		if (Object.keys(set).length > 0) onAct({ action: "edit", id: task.id, set });
+	};
+	return (
+		<div className="task-actions">
+			<form className="task-edit" onSubmit={save}>
+				<label className="task-field">
+					<span className="label">Title</span>
+					<input
+						className="input"
+						value={title}
+						onChange={(event) => setTitle(event.target.value)}
+						maxLength={300}
+					/>
+				</label>
+				{editable ? (
+					<>
+						<label className="task-field">
+							<span className="label">Owner (empty: no owner)</span>
+							<input
+								className="input"
+								value={owner}
+								onChange={(event) => setOwner(event.target.value)}
+								maxLength={64}
+							/>
+						</label>
+						<label className="task-field">
+							<span className="label">Waiting on</span>
+							<input
+								className="input"
+								value={waitingOn}
+								onChange={(event) => setWaitingOn(event.target.value)}
+								maxLength={120}
+							/>
+						</label>
+					</>
+				) : null}
+				<div className="task-action-row">
+					<button type="submit" className="button button-sm" disabled={busy || Object.keys(set).length === 0}>
+						Save changes
+					</button>
+				</div>
+			</form>
+			{editable ? (
+				<>
+					<p className="label">Due date: {task.due === null ? "none" : dayLabel(task.due)}</p>
+					<div className="task-action-row">
+						{dueChoices(lagosToday()).map((choice) => (
+							<button
+								key={choice.label}
+								type="button"
+								className="button button-sm"
+								disabled={busy || task.due === choice.day}
+								onClick={() => setDue(choice.day)}
+							>
+								{choice.label}
+							</button>
+						))}
+						<button
+							type="button"
+							className="button button-sm"
+							disabled={busy || task.due === null}
+							onClick={() => setDue(null)}
+						>
+							Clear
+						</button>
+					</div>
+					<div className="task-action-row">
+						<label className="task-field">
+							<span className="label">Another date</span>
+							<input
+								className="input"
+								type="date"
+								value={date}
+								onChange={(event) => setDate(event.target.value)}
+							/>
+						</label>
+						<button
+							type="button"
+							className="button button-sm"
+							disabled={busy || !/^\d{4}-\d{2}-\d{2}$/u.test(date)}
+							onClick={() => setDue(date)}
+						>
+							Set date
+						</button>
+					</div>
+				</>
+			) : null}
+		</div>
+	);
+};
+
 const TaskDetail = ({
 	task,
 	client,
@@ -198,6 +418,16 @@ const TaskDetail = ({
 			)}
 			<p className="label">Copy the task</p>
 			<CommandChip command={task.title} />
+			{client !== undefined && task.inStore ? (
+				// A saved title, owner or waiting-on text remounts the form, so its fields show what the store holds.
+				// A new due date does not: text that is typed and not saved stays in the fields.
+				<TaskEdit
+					key={`${task.title}\n${task.owner ?? ""}\n${task.waitingOn ?? ""}`}
+					task={task}
+					onAct={onAct}
+					busy={busy}
+				/>
+			) : null}
 			{client !== undefined && open(task) ? (
 				<div className="task-actions">
 					{task.kind === "followup" ? (
@@ -275,8 +505,12 @@ const TaskDetail = ({
 							Delegate
 						</button>
 					</div>
-					{error !== undefined ? <p className="tone-danger">{error}</p> : null}
 				</div>
+			) : null}
+			{client !== undefined && error !== undefined ? (
+				<p className="tone-danger" role="alert">
+					{error}
+				</p>
 			) : null}
 		</>
 	);
@@ -323,7 +557,7 @@ const TaskRow = ({
 			<td>
 				<TaskTitle task={task} expanded={expanded} onToggle={onToggle} />
 			</td>
-			<td className="text-2">{task.owner ?? "Julian"}</td>
+			<td className="text-2">{ownerText(task)}</td>
 			<td className="text-2">{dueText(task)}</td>
 			<td>
 				<StatusDot tone={STATUS_TONE[task.status]} label={task.status} />
@@ -425,7 +659,7 @@ const TaskCard = ({
 					onClick={() => onAct({ action: "complete", id: task.id })}
 				/>
 			) : null}
-			<span className="text-2">{task.owner ?? "Julian"}</span>
+			<span className="text-2">{ownerText(task)}</span>
 			<span className="text-2">Due {dueText(task)}</span>
 			<StatusDot tone={STATUS_TONE[task.status]} label={task.status} />
 			<span className="source-chip">{task.source.displayRef}</span>
@@ -451,14 +685,16 @@ const TaskCard = ({
 const AddForm = ({
 	onAdd,
 	busy,
-	error,
 }: {
-	onAdd: (body: Record<string, unknown>) => void;
+	/** Resolves to true when the add is confirmed. */
+	onAdd: (body: Record<string, unknown>) => Promise<boolean>;
 	busy: boolean;
-	error: string | undefined;
 }) => {
 	const [openForm, setOpen] = useState(false);
 	const [title, setTitle] = useState("");
+	// The id of this entry, made at its first submission. A submission that is sent again after a
+	// failure has the same id, so the store keeps one item. A new title is a new entry.
+	const [entryId, setEntryId] = useState<string | undefined>(undefined);
 	const [owner, setOwner] = useState("");
 	const [due, setDue] = useState("");
 	const [priority, setPriority] = useState("0");
@@ -485,17 +721,24 @@ const AddForm = ({
 				body.index = value;
 			}
 		}
-		onAdd(body);
-		// Start the next add clean, so an owner, due date or position is never reused unseen.
-		setTitle("");
-		setOwner("");
-		setDue("");
-		setPriority("0");
-		setIndex("");
-		setFollowup(false);
-		setWaitingOn("");
-		setLink("");
-		setOpen(false);
+		const id = entryId ?? globalThis.crypto.randomUUID();
+		setEntryId(id);
+		body.id = id;
+		void onAdd(body).then((saved) => {
+			// A failed add keeps the entry and its id, so the same item can be sent again.
+			if (!saved) return;
+			// Start the next add clean, so an owner, due date or position is never reused unseen.
+			setTitle("");
+			setEntryId(undefined);
+			setOwner("");
+			setDue("");
+			setPriority("0");
+			setIndex("");
+			setFollowup(false);
+			setWaitingOn("");
+			setLink("");
+			setOpen(false);
+		});
 	};
 	if (!openForm)
 		return (
@@ -510,7 +753,10 @@ const AddForm = ({
 				<input
 					className="input"
 					value={title}
-					onChange={(event) => setTitle(event.target.value)}
+					onChange={(event) => {
+						setTitle(event.target.value);
+						setEntryId(undefined);
+					}}
 					required
 					maxLength={300}
 				/>
@@ -578,7 +824,6 @@ const AddForm = ({
 					Cancel
 				</button>
 			</div>
-			{error !== undefined ? <p className="tone-danger">{error}</p> : null}
 		</form>
 	);
 };
@@ -595,24 +840,33 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 	const tile = tasks.data?.tiles.tasks;
 	const all = tile?.state === "ok" ? (tile.data?.tasks ?? []) : [];
 	/** Send each change in order, stopping at the first refusal; refresh after any success. */
-	const actAll = (bodies: ReadonlyArray<Record<string, unknown>>) => {
-		if (client === undefined) return;
+	const actAll = (bodies: ReadonlyArray<Record<string, unknown>>): Promise<boolean> => {
+		if (client === undefined) return Promise.resolve(false);
 		setBusy(true);
 		setError(undefined);
 		const run = async () => {
 			let changed = false;
+			let saved = true;
 			for (const body of bodies) {
 				const result = await client.taskAction(body);
-				if (result.kind === "error") {
-					setError(result.message);
+				if (result.kind !== "ok") {
+					// A refused write can still have stored a derived row or changed the queue.
+					changed = true;
+					saved = false;
+					if (result.kind === "error") setError(result.message);
 					break;
 				}
 				changed = true;
+				// A row derived from Markdown gets a store id on its first action; keep its detail open.
+				const stored = (result.body as { item?: { id?: unknown } } | null)?.item?.id;
+				if (typeof stored === "string" && typeof body.id === "string" && stored !== body.id)
+					setExpanded((current) => (current === body.id ? stored : current));
 			}
 			setBusy(false);
 			if (changed) tasks.refresh();
+			return saved;
 		};
-		void run();
+		return run();
 	};
 	const act = (body: Record<string, unknown>) => actAll([body]);
 	const move = (id: string, direction: -1 | 1) => {
@@ -642,7 +896,21 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 	return (
 		<div className="screen">
 			<ScreenHeader title="Tasks">
-				{client !== undefined ? <AddForm onAdd={act} busy={busy} error={error} /> : null}
+				{tile?.state === "ok" && tile.data?.sync !== undefined ? (
+					<SyncChip
+						sync={tile.data.sync}
+						now={tasks.fetchedAt ?? Date.now()}
+						busy={busy}
+						onSync={client === undefined ? undefined : () => act({ action: "sync" })}
+					/>
+				) : null}
+				{client !== undefined ? <AddForm onAdd={act} busy={busy} /> : null}
+				{/* A refusal for a row with an open detail shows in that detail. */}
+				{error !== undefined && !all.some((task) => task.id === expanded) ? (
+					<p className="form-error" role="alert">
+						{error}
+					</p>
+				) : null}
 			</ScreenHeader>
 			<Tabs
 				label="Task views"
@@ -661,7 +929,7 @@ export const TasksScreen = ({ rest, client }: { rest: ReadonlyArray<string>; cli
 				</label>
 				<p className="banner">
 					Today&apos;s brief and your list come first. Reminders, the first-week register and project status files
-					are under Other sources. Outcomes write only to the local store, never to those files.
+					are under Other sources. Changes are saved to your task list, never to those files.
 				</p>
 			</div>
 			{tasks.status === "loading" ? <p className="muted">Loading</p> : null}

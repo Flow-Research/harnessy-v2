@@ -29,6 +29,7 @@ export type {
 	JobListData,
 	TaskData as Task,
 	TaskListData,
+	TaskSyncData as TaskSync,
 } from "../../../../../harnessy-core/src/read-model/app-schemas.ts";
 
 export type TodayResponse = Static<typeof TodayResponseSchema>;

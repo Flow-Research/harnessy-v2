@@ -1,10 +1,12 @@
 /**
  * Merge derived follow-ups with the local task store for the portal Tasks page.
  *
- * Today's brief items and store-native or still-open store items are `primary`.
- * Reminders, the first-week register and project status.md items are `other`.
+ * Today's brief items, store-native items and stored meeting follow-ups are
+ * `primary`. Reminders, the first-week register and project status.md items are
+ * `other`.
  */
 import type { TaskData, TaskListData } from "../../read-model/app-schemas.ts";
+import { taskIsMine } from "../../read-model/followups.ts";
 import { type StoredTask, TASKS_MAX, type TasksStore, taskFingerprint } from "./store.ts";
 
 const derivedFingerprint = (task: TaskData, occurrence: number): string => {
@@ -20,15 +22,39 @@ const groupOfDerived = (task: TaskData): "primary" | "other" => (task.source.kin
 const groupOfStored = (item: StoredTask, _today: string | null): "primary" | "other" => {
 	if (item.source.kind === "native") return "primary";
 	if (item.source.kind === "brief") return "primary";
+	// A stored meeting follow-up is the owner's own list item, so it shows without Other sources.
+	if (item.source.kind === "meeting") return "primary";
 	return "other";
 };
 
-const overlay = (derived: TaskData, stored: StoredTask, group: "primary" | "other"): TaskData => ({
+/** The store-only fields that the Tasks page shows or edits. */
+const storedFields = (item: StoredTask) => ({
+	createdAt: item.createdAt,
+	dueAuthority: item.dueAuthority,
+	snoozedUntil: item.snoozedUntil,
+	chasedAt: item.chasedAt,
+	chaseCount: item.chaseCount,
+	manualPriority: item.manualPriority,
+	pinExpiresAt: item.pinExpiresAt,
+	importance: item.importance,
+	editedAt: item.editedAt,
+	captureKind: item.captureKind,
+});
+
+const overlay = (
+	derived: TaskData,
+	stored: StoredTask,
+	ownerNames: ReadonlyArray<string>,
+	group: "primary" | "other",
+): TaskData => ({
 	...derived,
+	...storedFields(stored),
 	id: stored.id,
 	title: stored.title,
 	status: stored.status,
 	owner: stored.owner,
+	// The stored owner replaces the derived one, so the derived flag no longer applies.
+	mine: taskIsMine(stored.owner, ownerNames),
 	due: stored.due,
 	project: stored.project ?? derived.project,
 	priority: stored.priority,
@@ -57,15 +83,14 @@ const fromStoreOnly = (
 	ownerNames: ReadonlyArray<string>,
 	group: "primary" | "other",
 ): TaskData => {
-	const owner = item.owner;
 	return {
 		id: item.id,
 		title: item.title,
 		status: item.status,
-		owner,
+		owner: item.owner,
 		due: item.due,
 		project: item.project,
-		mine: owner === null || ownerNames.some((name) => owner.toLowerCase().includes(name.toLowerCase())),
+		mine: taskIsMine(item.owner, ownerNames),
 		raw: false,
 		sourceChanged: false,
 		previousTitle: null,
@@ -80,6 +105,7 @@ const fromStoreOnly = (
 		resolution: item.resolution,
 		fingerprint: item.fingerprint,
 		inStore: true,
+		...storedFields(item),
 		source: {
 			kind: item.source.kind,
 			path: item.source.path ?? "store",
@@ -138,7 +164,7 @@ export const mergeTasks = (options: MergeTasksOptions): TaskListData => {
 			continue;
 		}
 		used.add(stored.id);
-		push(overlay(derived, stored, groupOfDerived(task)));
+		push(overlay(derived, stored, options.ownerNames, groupOfDerived(task)));
 	}
 	for (const item of options.store.items) {
 		if (used.has(item.id)) continue;

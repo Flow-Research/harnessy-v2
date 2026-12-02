@@ -220,6 +220,76 @@ sends, so its commands fail after the write has arrived on the service.
   the cache is ahead of the service while changes wait. Deploy the newer
   service and sync, or move the waiting change with `queue reject-first`.
 
+## The portal Tasks page
+
+The Tasks page sends each change to `POST /v1/tasks/action` of the portal. The
+portal uses the same sync settings as the CLI (`HARNESSY_TASKS_ENDPOINT` and
+`HARNESSY_TASKS_TOKEN_FILE`, or `~/.config/harnessy/tasks-sync.json`).
+
+The actions are `add`, `insert`, `complete`, `outcome`, `resolve`, `edit`,
+`setPriority`, `reorder` and `sync`. The answer of a change has `mode`:
+
+| `mode`   | Meaning                                                                  |
+| -------- | ------------------------------------------------------------------------ |
+| `remote` | The hosted store saved the change. The cache holds the hosted copy.      |
+| `queued` | The hosted store was not reachable. The cache has the change, and the queue holds it for the next sync. |
+| `local`  | Task sync is not set up. The change is in the local store only.           |
+
+- `add` and `insert` accept an `id` (a UUID). The Tasks page makes one ID for
+  each entry. If a submission fails, the page keeps the entry and sends the
+  same ID again, so the store keeps one item. If the request has no `id`, the
+  portal makes one. A replay of the queue cannot make a second item.
+  `insert` sends the position in the same change as the item.
+- When you act on a row that comes from a Markdown file, the portal first
+  stores that row on the hosted store with its source (a `promote` change).
+  Then it applies your action to the stored item. A second action on the same
+  row uses the stored item. If the hosted store was not reachable for the
+  `promote` change, the portal queues your action immediately and does not
+  try the network again in that request.
+- The portal runs changes and syncs one after another. Requests that arrive
+  together wait for their turn.
+- `edit` has `{ "action": "edit", "id": "...", "set": { ... } }`. `set` has the
+  fields of `harnessy jarvis tasks edit`.
+- `sync` runs a sync and answers
+  `{ "ok": true, "pulled", "replayed", "rejected", "remaining", "revision", "heldBack", "rejectedQuarantined", "safetyCopy" }`.
+  `heldBack` is `{ "count", "missing" }` or `null`. `rejectedQuarantined` is
+  the path of a damaged rejected file that the sync moved, or `null`.
+  `safetyCopy` is the path of the copy that this sync made, or `null`. The
+  answer of a change has `rejectedQuarantined` and `safetyCopy` only when
+  they apply.
+- The answer of a change also has `rejected` (the number of queued changes
+  that the hosted store refused during this change). It has `heldBack` when
+  the change is queued behind a change that waits for a newer task service.
+  That answer is a success.
+- `setPriority` and `reorder` are saved only on the hosted store. They are
+  refused when the hosted store is not reachable or when changes are queued.
+
+If the hosted store refuses a change, the answer is an HTTP 4xx status with the
+error code, and nothing is queued. `service_too_old` and `sync_unauthorized`
+(the hosted store refused the token) have the status 409 and a `message`. An
+`edit` gets `service_too_old` only when the hosted store cannot take that
+edit. If the hosted store has an error, a sync cannot reach it, or the token
+file is absent or empty (`missing_token`), the status is 503.
+
+The tasks tile of `GET /v1/tasks` has a `sync` object:
+
+| Field          | Meaning                                                                 |
+| -------------- | ----------------------------------------------------------------------- |
+| `configured`   | `false` when task sync is not set up.                                    |
+| `lastSyncedAt` | The time of the last complete sync, from `<tasksFile>.last-sync.json`, or `null`. |
+| `pending`      | The number of changes in the queue.                                      |
+| `rejected`     | The number of changes in `tasks-sync-rejected.json`. `harnessy jarvis tasks rejected list` shows them. |
+| `heldBack`     | `{ "count", "missing" }` for queued changes that wait for a newer task service, or `null`. |
+| `safetyCopies` | `{ "count", "newest" }` for the safety copies of the last 7 days, or `null`. `newest` is the time in the file name. |
+| `lastError`    | `{ "code", "at" }` for the last failed write or sync of the portal, or `null`. |
+| `revision`     | The revision of the local store.                                         |
+
+The portal keeps `lastError` and `heldBack` in memory. A change or a sync that
+reaches the hosted store clears `lastError` and sets `heldBack` again. A
+restart of the portal clears both, so `heldBack` is `null` until the next
+change or sync. The code of `lastError` is `unreachable` when a change was
+queued because the hosted store did not answer.
+
 ## Follow-ups
 
 A follow-up is a store item with `kind: "followup"`: something you are waiting

@@ -38,10 +38,23 @@ import {
 	resolveLifeOrchestratorSettings,
 	stateTile,
 	type TaskListData,
+	type TaskSyncData,
 	type TileResult,
 	type WaitingData,
 } from "@harnessy/core/read-model";
-import { lagosCalendarDate, mergeTasks, type TasksState } from "@harnessy/core/tasks";
+import {
+	defaultQueuePath,
+	defaultRejectedPath,
+	lagosCalendarDate,
+	lastSuccessfulSync,
+	mergeTasks,
+	readQueue,
+	readRejected,
+	recentSafetyCopies,
+	TaskRefused,
+	type TasksState,
+	type TasksSyncConfig,
+} from "@harnessy/core/tasks";
 import {
 	cockpitConnections,
 	codexConnections,
@@ -57,6 +70,7 @@ import { type PortProbe, tcpPortProbe } from "./liveness.ts";
 import { NO_OWNER_JOBS, readOwnerJobs } from "./owner-jobs.ts";
 import type { PortalRouteParams } from "./routes.ts";
 import { TaskChangeTracker } from "./task-changes.ts";
+import type { TasksSyncStatus } from "./tasks-sync-status.ts";
 
 export interface PortalSourceOptions {
 	/** The home directory whose Harnessy state is read. */
@@ -74,6 +88,10 @@ export interface PortalSourceOptions {
 	readonly ownerJobsPath?: string;
 	/** Local task store; when omitted the page is still derived-only. */
 	readonly tasks?: TasksState;
+	/** The hosted task store, as the server reads it. Undefined, or a result of undefined: local only. */
+	readonly tasksSync?: () => TasksSyncConfig | undefined;
+	/** The last failed task write or sync that the server recorded. */
+	readonly tasksSyncStatus?: TasksSyncStatus;
 }
 
 export type PortalTiles = Readonly<Record<string, TileResult<unknown>>>;
@@ -181,6 +199,54 @@ export const fathomAccountsTile = (summary: FathomSummary, now: Date): TileResul
 		},
 		now,
 	);
+};
+
+/**
+ * How the local task store stands against the hosted store. It reads the queue,
+ * the rejected file and the last-sync timestamp beside the store; it never
+ * calls the hosted store. A sync file that cannot be read counts as zero and is
+ * named in `lastError`.
+ */
+export const readTaskSync = (
+	tasks: TasksState,
+	now: Date,
+	config: (() => TasksSyncConfig | undefined) | undefined,
+	status: TasksSyncStatus | undefined,
+): TaskSyncData => {
+	let unreadable: string | undefined;
+	const guarded = <A>(fallback: A, read: () => A): A => {
+		try {
+			return read();
+		} catch (error) {
+			unreadable ??= error instanceof TaskRefused ? error.code : "unreadable";
+			return fallback;
+		}
+	};
+	const configured = guarded(true, () => config?.() !== undefined);
+	const pending = guarded(0, () => readQueue(defaultQueuePath(tasks.file)).items.length);
+	const rejected = guarded(0, () => readRejected(defaultRejectedPath(tasks.file)).items.length);
+	const revision = guarded<number | null>(null, () => tasks.read().revision);
+	const held = status?.heldBack() ?? null;
+	// The newest first. The time of a copy is the UTC time in its file name.
+	const copies = recentSafetyCopies(tasks.file, now);
+	const stamp = /\.pre-sync-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{3})Z/u.exec(copies[0] ?? "");
+	return {
+		configured,
+		lastSyncedAt: lastSuccessfulSync(tasks.file),
+		pending,
+		rejected,
+		// Only queued changes can wait for a newer service.
+		heldBack: pending > 0 && held !== null ? { count: held.count, missing: [...held.missing] } : null,
+		safetyCopies:
+			stamp === null
+				? null
+				: {
+						count: copies.length,
+						newest: `${stamp[1]}-${stamp[2]}-${stamp[3]}T${stamp[4]}:${stamp[5]}:${stamp[6]}.${stamp[7]}Z`,
+					},
+		lastError: unreadable === undefined ? (status?.read() ?? null) : { code: unreadable, at: now.toISOString() },
+		revision,
+	};
 };
 
 /** Build the portal's sources. Each call reads afresh; the server caches the results. */
@@ -396,7 +462,11 @@ export const createPortalSources = (options: PortalSourceOptions): PortalSources
 					/* A malformed store is reported as a source; derived tasks still show. */
 				}
 			}
-			return { tasks: { ...tile, data: { ...list, tasks: [...taskChanges.apply(list.tasks, now)] } } };
+			const sync =
+				options.tasks === undefined
+					? {}
+					: { sync: readTaskSync(options.tasks, now, options.tasksSync, options.tasksSyncStatus) };
+			return { tasks: { ...tile, data: { ...list, tasks: [...taskChanges.apply(list.tasks, now)], ...sync } } };
 		},
 		jobs: async () => {
 			const now = options.clock();

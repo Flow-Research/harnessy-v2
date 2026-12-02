@@ -310,7 +310,9 @@ describe("the app against a real portal", () => {
 
 		await navigate("#/tasks");
 		await waitFor(() => expect(text()).toContain("Settle the mandate"));
-		expect(text()).toContain("Outcomes write only to the local store");
+		expect(text()).toContain("Changes are saved to your task list");
+		// This portal has no task sync settings, and the page says so.
+		expect(text()).toContain("Not syncing (local only)");
 		expect(text()).not.toContain("Garden delivery");
 		expect(container.querySelector('.tabs a[aria-current="page"]')?.getAttribute("href")).toBe("#/tasks/mine");
 		await act(async () => {
@@ -483,7 +485,8 @@ describe("the app against a real portal", () => {
 		expect(card.firstElementChild?.className).toBe("stack-card-title");
 		expect(card.firstElementChild?.querySelector("button")?.textContent).toContain("Settle the mandate");
 		const meta = card.querySelector(".stack-card-meta")!;
-		expect(meta.textContent).toMatch(/^Julian/u);
+		// A brief item with no owner named is the reader's own.
+		expect(meta.textContent).toMatch(/^me/u);
 		expect(meta.textContent).toContain("Due ");
 		expect(meta.querySelector(".status")).not.toBeNull();
 		expect(meta.querySelector(".source-chip")).not.toBeNull();
