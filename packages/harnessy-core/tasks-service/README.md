@@ -50,3 +50,86 @@ Then start the compose project. The token is mounted into the container and is
 not set as an environment variable. Keep the service non-root.
 
 Default URL: `https://tasks.187-77-170-118.sslip.io`
+
+## Health and capabilities
+
+`GET /health` and `GET /v1/health` need no token. The answer is:
+
+```json
+{ "ok": true, "api": 2, "build": "dev", "capabilities": ["edit", "promote"] }
+```
+
+- `api` is the API generation. Generation 2 added `build` and `capabilities`.
+- `build` is the value of the `TASKS_BUILD` environment variable. Set it to the
+  commit of the image, for example in the compose file. The default is `dev`.
+- `capabilities` always has `edit` and `promote`. It also has `priority-batch`
+  when `TASKS_ENABLE_PRIORITY_BATCH=1`.
+
+The Mac reads this route before it sends an edit or a promote. If the service
+does not list the capability, a new edit fails with `service_too_old` and
+nothing is written. A queued edit, and each change that was queued after it,
+stays in the queue; the sync sends the earlier changes and reports the rest
+as `heldBack`.
+
+## Deploy order: the Mac first, then the service
+
+Install the new release on every Mac that syncs. Then deploy the new service.
+
+The new service sends each item with the nine optional keys, and a release
+older than this one has a strict reader that cannot install such an item: its
+write arrives on the service, but its own cache stays old and the command
+fails. The new Mac release works with the old service for every earlier
+operation; only `edit` and `promote` wait (`service_too_old`) until the
+service is new.
+
+## Error status
+
+- 400: a refusal that the same request can never pass (a validation code such
+  as `invalid_title`, `owner_required`, `task_closed`), or a request without a
+  valid revision.
+- 404 `task_missing`, 409 `stale_revision`, 423 `tasks_busy`.
+- 500: a full or unwritable store, a fault (`failed`) and every code that is
+  not in the list above.
+
+The Mac moves a queued change to its rejected file only for the codes in
+`TASK_PERMANENT_REFUSAL_CODES` (`src/jarvis/tasks/store.ts`) with a 4xx
+status. For every other answer the change stays in the queue.
+
+## Item fields and older readers
+
+Schema `version` stays 1. An item has 18 required keys. This version adds nine
+optional keys: `dueAuthority`, `snoozedUntil`, `chasedAt`, `chaseCount`,
+`manualPriority`, `pinExpiresAt`, `importance`, `editedAt` and `captureKind`.
+
+- A read fills an absent optional key with its default. A read does not write
+  the file.
+- Each write stores all nine keys on every item.
+- A key that this version does not know is kept when its value is a string, a
+  number, a boolean or null, the key and value are smaller than 256 bytes, and
+  the item has at most 16 such keys.
+
+A release older than this one has a strict reader. It refuses an item that has
+one of the nine keys, from the file or from the service. The service adds the
+nine keys to every item that it sends, also before the first write to the
+file. See "Deploy order" above.
+
+## Roll back to the strict reader
+
+Use this procedure only if the service must go back to a release that has the
+strict reader. It removes the nine optional keys from every item. The values
+in those keys are lost, so keep the original file.
+
+1. Stop the service.
+2. Make a copy of `tasks.json`.
+3. Run this command in the data directory:
+
+   ```sh
+   jq -c '.items |= map(del(.dueAuthority, .snoozedUntil, .chasedAt, .chaseCount, .manualPriority, .pinExpiresAt, .importance, .editedAt, .captureKind))' tasks.json > tasks.downgraded.json
+   ```
+
+4. Replace `tasks.json` with `tasks.downgraded.json`. Keep mode 0600 and the
+   owner of the service (uid/gid 1003).
+5. Start the old release.
+
+The command does not remove keys that a later version added. If an item has
+such a key, remove that key in the same way.

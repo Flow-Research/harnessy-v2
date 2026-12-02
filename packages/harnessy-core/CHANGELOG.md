@@ -50,6 +50,46 @@
   `PULL_REQUEST_TEMPLATE.md`, filling the sections it can answer and keeping
   the rest for the reviewer, so the PR template check passes
   ([#154](https://github.com/Flow-Research/harnessy-v2/issues/154)).
+- The task store reader accepts an item without the nine optional fields and
+  keeps small primitive keys that it does not know. A read does not rewrite
+  the file. The tasks service sends the nine fields on every item, so a
+  release older than this one cannot install what the new service sends: its
+  write arrives, but its cache stays old and the command fails. Install this
+  version on each Mac that syncs first, then deploy the tasks service. The
+  new Mac release works with the old service for every earlier operation.
+- `GET /health` of the tasks service returns
+  `{ ok, api: 2, build, capabilities }`. `build` comes from `TASKS_BUILD`.
+  The sync client reads it before it sends an edit or a promote. A new edit
+  fails with `service_too_old` when the service does not offer the capability.
+  A queued edit, and each change queued after it, stays in the queue while
+  the sync sends the earlier changes and reports `heldBack`.
+- A task write with no sync set up reports `mode: "local"` (it was `remote`).
+  An absent token file gives `missing_token` with no local write, as an empty
+  one does (it was applied locally and queued).
+- When the service answers a queued promote, or a brief ingest with minted
+  ids, with an item that it already holds under another id, the sync sends
+  the later queued changes for that item with the id of the service.
+- The tasks service answers 500, not 400, for a fault that is not a refusal
+  and for a code that it does not know.
+- A request to the tasks service times out after 10 seconds. A timeout counts
+  as "not reachable", so the change is applied locally and queued.
+- Brief ingest keeps a title that the user edited. For 14 days after a drop
+  it does not create again, and does not reopen, the dropped item, and it
+  reports the number as `tombstoned`. A title, link or priority change on a
+  dropped item keeps its `updatedAt`. An ingest that changes nothing does not
+  write the store. A due date
+  that ingest takes from a source is stored as `dueAuthority: "candidate"`; a
+  date given to `add`, `followup add` or `edit` is stored as `human`.
+- `tasks sync`, each task write and the Fathom poll line give the path of a
+  new safety copy (`safetyCopy`). For 7 days `tasks list` and `followup list`
+  add `safetyCopyWarning`. A task write also gives `rejectedQuarantined`.
+- A sync removes one queue entry for each replayed change. An equal change
+  later in the queue stays.
+- An empty proxy error (a 5xx with no error code, or a failure with an empty
+  body) counts as "not reachable".
+- The tasks service accepts a `chased` day up to tomorrow (Africa/Lagos). A
+  brief ingest that names an id of another item gets a new id for its item
+  and is not refused.
 
 ### Added
 
@@ -172,6 +212,28 @@
   reports `accepted` (exit 0), or `rejected` or `needs_revision` (exit 2),
   records the decision so a re-run neither asks again nor notifies again, and
   reports `submitted` as before while the review is open.
+- `harnessy jarvis tasks edit`, `snooze`, `chased`, `pin` and `unpin` change
+  one stored task. They write to the hosted store first and queue the change
+  when it is not reachable. The tasks service adds `POST /v1/tasks/edit` and
+  `POST /v1/tasks/promote`.
+- Task items have nine optional fields: `dueAuthority`, `snoozedUntil`,
+  `chasedAt`, `chaseCount`, `manualPriority`, `pinExpiresAt`, `importance`,
+  `editedAt` and `captureKind`. The store schema stays at version 1.
+- A task sync moves a queued change that the service refuses for good to
+  `tasks-sync-rejected.json` and continues with the rest of the queue. Only a
+  listed refusal code moves a change; every other failure keeps the queue.
+  Write commands and the Fathom poll report the number. `tasks list` and
+  `followup list` always warn while the file has entries.
+  `tasks rejected list` shows the entries and `tasks rejected clear --confirm`
+  moves the file to `tasks-sync-rejected.<UTC time>.json`.
+- Before a task sync replaces a cache that has changes that were never queued,
+  it copies the cache to `tasks.json.pre-sync-<UTC time>` and keeps the five
+  newest copies. This also applies when the queue holds other changes.
+- `tasks-service/README.md` has a `jq` command that removes the nine optional
+  fields, for a rollback to a release with the strict reader.
+- `tasks queue list` shows the changes that wait for the tasks service.
+  `tasks queue reject-first --confirm` moves the first one to the rejected
+  file with code `moved_by_user`, for a change that blocks the queue.
 
 ### Fixed
 

@@ -7,19 +7,22 @@
  * lets one `syncTasks` pass replay the queue. A failed sync leaves the queue
  * for the next pass or for `harnessy jarvis tasks sync`.
  */
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import process from "node:process";
 
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 
-import { ingestPublishedBrief } from "./ingest.ts";
+import { ingestBriefFile, ingestPublishedBrief } from "./ingest.ts";
 import { applyMeetingFollowupBatch, type MeetingFollowupNote, meetingFollowupBatch } from "./meeting-followups.ts";
-import { TaskRefused, TasksState } from "./store.ts";
+import { defaultTasksFile, TaskRefused, TasksState } from "./store.ts";
 import {
+	applyQueuedLocally,
 	defaultQueuePath,
 	enqueueMutation,
 	readQueue,
 	syncTasks,
+	type TasksHeldBack,
 	type TasksSyncConfig,
 	type TasksTransport,
 } from "./sync.ts";
@@ -54,7 +57,7 @@ export const captureMeetingFollowups = (
 	for (const note of notes) {
 		const batch = meetingFollowupBatch(note);
 		if (batch.items.length === 0) continue;
-		const applied = Result.try(() => {
+		const capture = () => {
 			const result = applyMeetingFollowupBatch(state, batch);
 			// Queue only what this pass created; the VPS dedupes by id and fingerprint as well.
 			if (options.syncConfig !== undefined && result.created > 0) {
@@ -70,7 +73,11 @@ export const captureMeetingFollowups = (
 				queued += 1;
 			}
 			return result;
-		});
+		};
+		// With sync on, the change and its queue entry are one tracked step, so the next sync makes no safety copy.
+		const applied = Result.try(() =>
+			options.syncConfig === undefined ? capture() : applyQueuedLocally(state, capture),
+		);
 		if (Result.isFailure(applied)) {
 			failed += 1;
 			continue;
@@ -99,32 +106,51 @@ export const capturePublishedBrief = (
 	date: string,
 	options: { readonly syncConfig?: TasksSyncConfig; readonly tasksFile?: string; readonly clock?: () => Date } = {},
 ): BriefCaptureResult | null => {
-	const result = ingestPublishedBrief(homeRoot, briefPath, date, options.clock, options.tasksFile);
-	if (result === null) return null;
-	const followups = result.items.filter((item) => item.kind === "followup").length;
-	if (options.syncConfig === undefined)
+	if (options.syncConfig === undefined) {
+		const result = ingestPublishedBrief(homeRoot, briefPath, date, options.clock, options.tasksFile);
+		if (result === null) return null;
+		const followups = result.items.filter((item) => item.kind === "followup").length;
 		return { created: result.created, matched: result.matched, followups, queued: false };
-	const state = new TasksState(result.tasksFile);
-	enqueueMutation(
-		defaultQueuePath(result.tasksFile),
-		{
-			op: "ingest",
-			markdown: result.markdown,
-			date,
-			path: result.path,
-			displayRef: `brief ${date}`,
-			allocations: result.items
-				.filter((item) => item.fingerprint !== null)
-				.map((item) => ({ id: item.id, fingerprint: item.fingerprint as string })),
-		},
-		state,
-	);
-	return { created: result.created, matched: result.matched, followups, queued: true };
+	}
+	if (!existsSync(briefPath)) return null;
+	const file = options.tasksFile ?? (process.env.HARNESSY_TASKS_FILE?.trim() || defaultTasksFile(homeRoot));
+	const state = new TasksState(file, options.clock);
+	// The ingest and its queue entry are one tracked step, so the next sync makes no safety copy.
+	return applyQueuedLocally(state, () => {
+		const result = ingestBriefFile(state, briefPath, { date });
+		const path = realpathSync(briefPath);
+		enqueueMutation(
+			defaultQueuePath(file),
+			{
+				op: "ingest",
+				markdown: readFileSync(path, "utf8"),
+				date,
+				path,
+				displayRef: `brief ${date}`,
+				allocations: result.items
+					.filter((item) => item.fingerprint !== null)
+					.map((item) => ({ id: item.id, fingerprint: item.fingerprint as string })),
+			},
+			state,
+		);
+		const followups = result.items.filter((item) => item.kind === "followup").length;
+		return { created: result.created, matched: result.matched, followups, queued: true };
+	});
 };
 
 export type TasksFlushResult =
 	| { readonly state: "skipped"; readonly remaining: number }
-	| { readonly state: "synced"; readonly replayed: number; readonly remaining: number }
+	| {
+			readonly state: "synced";
+			readonly replayed: number;
+			readonly remaining: number;
+			/** Queued changes that the service refused for good. They are in the rejected file. */
+			readonly rejected: number;
+			/** Present when queued changes wait for a newer service. */
+			readonly heldBack?: TasksHeldBack;
+			/** Present when the cache held changes that were never queued: the path of the copy made before the sync replaced it. */
+			readonly safetyCopy?: string;
+	  }
 	| { readonly state: "failed"; readonly code: string; readonly remaining: number };
 
 /** Replay the offline queue once when it holds work. Errors are reported, never thrown. */
@@ -147,7 +173,14 @@ export const flushTasksQueue = async (
 		}).pipe(Effect.result),
 	);
 	if (Result.isSuccess(synced))
-		return { state: "synced", replayed: synced.success.replayed, remaining: synced.success.remaining };
+		return {
+			state: "synced",
+			replayed: synced.success.replayed,
+			remaining: synced.success.remaining,
+			rejected: synced.success.rejected,
+			...(synced.success.heldBack === undefined ? {} : { heldBack: synced.success.heldBack }),
+			...(synced.success.safetyCopy === undefined ? {} : { safetyCopy: synced.success.safetyCopy }),
+		};
 	const code = synced.failure instanceof TaskRefused ? synced.failure.code : "sync_unreachable";
 	return { state: "failed", code, remaining: readQueue(queuePath).items.length };
 };

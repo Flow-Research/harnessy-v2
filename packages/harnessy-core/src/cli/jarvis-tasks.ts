@@ -29,15 +29,30 @@ import {
 	followupsForView,
 	ingestBriefFile,
 	lagosCalendarDate,
+	parseTaskEdit,
 	type ResolveEntry,
 	resolveSyncConfig,
+	snoozeDay,
 	syncTasks,
+	type TaskEdit,
 	type TaskOutcome,
 	TaskRefused,
 	TasksState,
+	taskDayAfter,
 	validateCloseoutNote,
 } from "../jarvis/tasks/index.ts";
-import { defaultQueuePath, lastSuccessfulSync, readQueue, type TasksSyncConfig } from "../jarvis/tasks/sync.ts";
+import {
+	archiveRejected,
+	defaultQueuePath,
+	defaultRejectedPath,
+	describeMutation,
+	lastSuccessfulSync,
+	readQueue,
+	readRejected,
+	recentSafetyCopies,
+	rejectFirstQueued,
+	type TasksSyncConfig,
+} from "../jarvis/tasks/sync.ts";
 import { targetOption } from "./shared.ts";
 
 import { taskPriorityCommand } from "./task-priority.ts";
@@ -104,7 +119,9 @@ const print = (value: unknown) => Console.log(JSON.stringify(value, null, 2));
 
 const fail = (error: unknown): Effect.Effect<never> => {
 	const code = error instanceof TaskRefused ? error.code : error instanceof Error ? error.message : "failed";
-	return print({ ok: false, error: code }).pipe(
+	// A refusal that explains itself (for example `service_too_old`) also prints its message.
+	const message = error instanceof TaskRefused && error.message !== code ? { message: error.message } : {};
+	return print({ ok: false, error: code, ...message }).pipe(
 		Effect.flatMap(() => Effect.die(error instanceof Error ? error : new Error(code))),
 	);
 };
@@ -163,6 +180,48 @@ const syncBeforeList = async (file: string, config: TasksSyncConfig | undefined)
 	return { syncWarning: { kind, ...(hasPending ? { pending } : {}), lastSuccessfulSyncAt } };
 };
 
+/** What a write must not hide: refused queued changes, and changes that wait for a newer service. */
+const syncNotes = (applied: {
+	readonly rejected: number;
+	readonly heldBack?: unknown;
+	readonly rejectedQuarantined?: string;
+	readonly safetyCopy?: string;
+}) => ({
+	...(applied.rejected > 0 ? { rejected: applied.rejected } : {}),
+	...(applied.heldBack === undefined ? {} : { heldBack: applied.heldBack }),
+	...(applied.rejectedQuarantined === undefined ? {} : { rejectedQuarantined: applied.rejectedQuarantined }),
+	...(applied.safetyCopy === undefined ? {} : { safetyCopy: applied.safetyCopy }),
+});
+
+/**
+ * A safety copy holds a local change that was never sent to the service. A list
+ * says so for 7 days after the copy was made, whatever the `showSyncFailure` setting.
+ */
+const safetyCopyWarning = (file: string) => {
+	const copies = recentSafetyCopies(file);
+	const newest = copies[0];
+	if (newest === undefined) return {};
+	const message = `A local task change that was never sent to the task service was set aside before a sync replaced the local file. ${copies.length === 1 ? "The copy is" : `There are ${copies.length} copies; the newest is`}: ${newest}`;
+	console.warn(`Warning: ${message}`);
+	return { safetyCopyWarning: { count: copies.length, newest, message } };
+};
+
+/**
+ * Changes that the task service refused are never silent: a list always says
+ * so. This warning does not depend on the `showSyncFailure` setting.
+ */
+const rejectedWarning = (file: string) => {
+	const path = defaultRejectedPath(file);
+	const count = Result.getOrUndefined(Result.try(() => readRejected(path).items.length));
+	if (count === 0) return {};
+	const message =
+		count === undefined
+			? `The file of refused task changes cannot be read: ${path}.`
+			: `${count} task change${count === 1 ? " was" : "s were"} refused by the task service and not saved there. Run: harnessy jarvis tasks rejected list`;
+	console.warn(`Warning: ${message}`);
+	return { rejectedWarning: { count: count ?? null, file: path, message } };
+};
+
 const shared = {
 	homeRoot: homeRootOption,
 	stateDir: stateDirOption,
@@ -187,7 +246,7 @@ export const jarvisTasksListCommand = Command.make(
 			const items = new TasksState(file)
 				.read()
 				.items.filter((item) => includeDone || (item.status !== "done" && item.status !== "dropped"));
-			return { items, ...warning };
+			return { items, ...warning, ...rejectedWarning(file), ...safetyCopyWarning(file) };
 		}),
 );
 
@@ -226,25 +285,30 @@ export const jarvisTasksIngestCommand = Command.make(
 				const result = applied.result as {
 					created: number;
 					matched: number;
+					tombstoned: number;
 					sidecarPath: string;
 					sidecar: { items: unknown };
 				};
 				return {
 					created: result.created,
 					matched: result.matched,
+					tombstoned: result.tombstoned,
 					sidecarPath: result.sidecarPath,
 					items: result.sidecar.items,
 					mode: applied.mode,
 					revision: applied.revision,
+					...syncNotes(applied),
 				};
 			}
 			// Remote ingest does not write a local sidecar; a later local ingest can.
 			return {
 				created: (applied.result as { created?: number }).created ?? 0,
 				matched: (applied.result as { matched?: number }).matched ?? 0,
+				tombstoned: (applied.result as { tombstoned?: number }).tombstoned ?? 0,
 				items: (applied.result as { items?: unknown }).items ?? [],
 				mode: applied.mode,
 				revision: applied.revision,
+				...syncNotes(applied),
 			};
 		}),
 );
@@ -288,7 +352,7 @@ export const jarvisTasksAddCommand = Command.make(
 				applied.mode === "queued"
 					? applied.result
 					: new TasksState(file).read().items.find((row) => row.id === fields.id);
-			return { item, mode: applied.mode, revision: applied.revision };
+			return { item, mode: applied.mode, revision: applied.revision, ...syncNotes(applied) };
 		}),
 );
 
@@ -333,8 +397,188 @@ export const jarvisTasksOutcomeCommand = Command.make(
 			});
 			const item =
 				applied.mode === "queued" ? applied.result : new TasksState(file).read().items.find((row) => row.id === id);
-			return { item, mode: applied.mode, revision: applied.revision };
+			return { item, mode: applied.mode, revision: applied.revision, ...syncNotes(applied) };
 		}),
+);
+
+const idOption = Options.String("id").pipe(Options.withDescription("Store UUID of the task or follow-up."));
+
+/** Send one edit to the hosted store first. When the store is not reachable, apply it to the cache and queue it. */
+const editTask = async (file: string, config: TasksSyncConfig | undefined, id: string, set: TaskEdit) => {
+	const applied = await applyMutation({
+		tasksFile: file,
+		config,
+		mutation: { op: "edit", id, set },
+		applyLocal: (state) => state.edit(id, set),
+	});
+	const item =
+		applied.mode === "queued" ? applied.result : new TasksState(file).read().items.find((row) => row.id === id);
+	return { item, mode: applied.mode, revision: applied.revision, ...syncNotes(applied) };
+};
+
+export const jarvisTasksEditCommand = Command.make(
+	"edit",
+	{
+		...shared,
+		id: idOption,
+		title: Options.String("title").pipe(Options.optional, Options.withDescription("New title.")),
+		owner: Options.String("owner").pipe(
+			Options.optional,
+			Options.withDescription('New owner name. An empty value ("") removes the owner.'),
+		),
+		due: Options.String("due").pipe(Options.optional, Options.withDescription("New due date (YYYY-MM-DD).")),
+		clearDue: Options.Boolean("clear-due").pipe(
+			Options.withDefault(false),
+			Options.withDescription("Remove the due date."),
+		),
+		authority: Options.String("authority").pipe(
+			Options.optional,
+			Options.withDescription(
+				"Who set the due date: human (confirmed, the default with --due) or candidate (captured, not confirmed).",
+			),
+		),
+		project: Options.String("project").pipe(
+			Options.optional,
+			Options.withDescription('New project name. An empty value ("") removes it.'),
+		),
+		link: Options.String("link").pipe(
+			Options.optional,
+			Options.withDescription('New http(s) link. An empty value ("") removes it.'),
+		),
+		waitingOn: Options.String("waiting-on").pipe(
+			Options.optional,
+			Options.withDescription('What or whom the item waits on. An empty value ("") removes it.'),
+		),
+		status: Options.String("status").pipe(
+			Options.optional,
+			Options.withDescription("New open status: todo, doing or waiting. Use outcome to close an item."),
+		),
+		importance: Options.String("importance").pipe(
+			Options.optional,
+			Options.withDescription("Importance: I1, I2, I3, I4, or none to remove it."),
+		),
+	},
+	({
+		homeRoot,
+		stateDir,
+		tasksFile,
+		id,
+		title,
+		owner,
+		due,
+		clearDue,
+		authority,
+		project,
+		link,
+		waitingOn,
+		status,
+		importance,
+		endpoint,
+		tokenFile,
+		syncConfig,
+	}) =>
+		runAsync(async () => {
+			if (clearDue && Option.isSome(due)) throw new TaskRefused("invalid_due");
+			const level = Option.getOrUndefined(importance)?.trim();
+			// The store validates each value. Here the flags only become the edit.
+			const set = {
+				...(Option.isSome(title) ? { title: title.value } : {}),
+				...(Option.isSome(owner) ? { owner: owner.value } : {}),
+				...(Option.isSome(due) ? { due: due.value } : clearDue ? { due: null } : {}),
+				...(Option.isSome(authority) ? { dueAuthority: authority.value.trim().toLowerCase() } : {}),
+				...(Option.isSome(project) ? { project: project.value } : {}),
+				...(Option.isSome(link) ? { link: link.value } : {}),
+				...(Option.isSome(waitingOn) ? { waitingOn: waitingOn.value } : {}),
+				...(Option.isSome(status) ? { status: status.value.trim().toLowerCase() } : {}),
+				...(level === undefined ? {} : { importance: level.toLowerCase() === "none" ? null : level.toUpperCase() }),
+			};
+			if (Object.keys(set).length === 0) throw new TaskRefused("nothing_to_edit");
+			return editTask(
+				resolveFile(homeRoot, stateDir, tasksFile),
+				configFrom(endpoint, tokenFile, syncConfig),
+				id,
+				parseTaskEdit(set),
+			);
+		}),
+);
+
+export const jarvisTasksSnoozeCommand = Command.make(
+	"snooze",
+	{
+		...shared,
+		id: idOption,
+		until: Options.String("until").pipe(
+			Options.optional,
+			Options.withDescription(
+				"Day the snooze ends: YYYY-MM-DD, tomorrow, or monday (the next Monday). Days are in Africa/Lagos.",
+			),
+		),
+		clear: Options.Boolean("clear").pipe(Options.withDefault(false), Options.withDescription("Remove the snooze.")),
+	},
+	({ homeRoot, stateDir, tasksFile, id, until, clear, endpoint, tokenFile, syncConfig }) =>
+		runAsync(async () => {
+			if (clear === Option.isSome(until)) throw new TaskRefused("invalid_snooze");
+			const snoozedUntil = Option.isSome(until) ? snoozeDay(until.value, lagosCalendarDate(new Date())) : null;
+			return editTask(resolveFile(homeRoot, stateDir, tasksFile), configFrom(endpoint, tokenFile, syncConfig), id, {
+				snoozedUntil,
+			});
+		}),
+);
+
+export const jarvisTasksChasedCommand = Command.make(
+	"chased",
+	{
+		...shared,
+		id: idOption,
+		snoozeDays: Options.Int("snooze-days").pipe(
+			Options.withDefault(2),
+			Options.withDescription("Snooze the item for this many days after the chase (0 to 365). 0 does not snooze."),
+		),
+	},
+	({ homeRoot, stateDir, tasksFile, id, snoozeDays, endpoint, tokenFile, syncConfig }) =>
+		runAsync(async () => {
+			if (!Number.isInteger(snoozeDays) || snoozeDays < 0 || snoozeDays > 365)
+				throw new TaskRefused("invalid_snooze");
+			const today = lagosCalendarDate(new Date());
+			return editTask(resolveFile(homeRoot, stateDir, tasksFile), configFrom(endpoint, tokenFile, syncConfig), id, {
+				chased: today,
+				...(snoozeDays === 0 ? {} : { snoozedUntil: taskDayAfter(today, snoozeDays) }),
+			});
+		}),
+);
+
+export const jarvisTasksPinCommand = Command.make(
+	"pin",
+	{
+		...shared,
+		id: idOption,
+		priority: Options.Int("priority").pipe(
+			Options.withDescription("Pinned rank; lower numbers come first (0–10000)."),
+		),
+		days: Options.Int("days").pipe(
+			Options.withDefault(7),
+			Options.withDescription("How many days the pin lasts (1 to 365)."),
+		),
+	},
+	({ homeRoot, stateDir, tasksFile, id, priority, days, endpoint, tokenFile, syncConfig }) =>
+		runAsync(async () => {
+			if (!Number.isInteger(days) || days < 1 || days > 365) throw new TaskRefused("invalid_pin");
+			return editTask(resolveFile(homeRoot, stateDir, tasksFile), configFrom(endpoint, tokenFile, syncConfig), id, {
+				manualPriority: priority,
+				pinExpiresAt: new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString(),
+			});
+		}),
+);
+
+export const jarvisTasksUnpinCommand = Command.make(
+	"unpin",
+	{ ...shared, id: idOption },
+	({ homeRoot, stateDir, tasksFile, id, endpoint, tokenFile, syncConfig }) =>
+		runAsync(async () =>
+			editTask(resolveFile(homeRoot, stateDir, tasksFile), configFrom(endpoint, tokenFile, syncConfig), id, {
+				manualPriority: null,
+			}),
+		),
 );
 
 const readCloseoutInput = (
@@ -486,6 +730,7 @@ export const jarvisTasksCloseoutCommand = Command.make(
 				updated: result.updated,
 				unchanged: result.unchanged,
 				created: result.created,
+				...syncNotes(applied),
 				...(notePath === undefined ? {} : { notePath }),
 				...(noteError === undefined ? {} : { noteError }),
 			};
@@ -555,7 +800,7 @@ export const jarvisFollowupAddCommand = Command.make(
 				applied.mode === "queued"
 					? applied.result
 					: new TasksState(file).read().items.find((row) => row.id === fields.id);
-			return { item, mode: applied.mode, revision: applied.revision };
+			return { item, mode: applied.mode, revision: applied.revision, ...syncNotes(applied) };
 		}),
 );
 
@@ -585,7 +830,16 @@ export const jarvisFollowupListCommand = Command.make(
 			const overdue = items.filter(
 				(item) => item.status !== "done" && item.status !== "dropped" && item.due !== null && item.due < day,
 			).length;
-			return { view: chosen, today: day, count: items.length, overdue, items, ...warning };
+			return {
+				view: chosen,
+				today: day,
+				count: items.length,
+				overdue,
+				items,
+				...warning,
+				...rejectedWarning(file),
+				...safetyCopyWarning(file),
+			};
 		}),
 );
 
@@ -610,7 +864,7 @@ export const jarvisFollowupResolveCommand = Command.make(
 			});
 			const item =
 				applied.mode === "queued" ? applied.result : new TasksState(file).read().items.find((row) => row.id === id);
-			return { item, mode: applied.mode, revision: applied.revision };
+			return { item, mode: applied.mode, revision: applied.revision, ...syncNotes(applied) };
 		}),
 );
 
@@ -635,18 +889,118 @@ export const jarvisTasksSyncCommand = Command.make(
 		}),
 );
 
+export const jarvisTasksRejectedListCommand = Command.make(
+	"list",
+	{ homeRoot: homeRootOption, stateDir: stateDirOption, tasksFile: tasksFileOption },
+	({ homeRoot, stateDir, tasksFile }) =>
+		runAsync(async () => {
+			const file = defaultRejectedPath(resolveFile(homeRoot, stateDir, tasksFile));
+			const items = readRejected(file).items.map((entry) => ({
+				op: entry.mutation.op,
+				description: describeMutation(entry.mutation),
+				code: entry.code,
+				message: entry.message,
+				at: entry.at,
+			}));
+			return { count: items.length, file, items };
+		}),
+);
+
+export const jarvisTasksRejectedClearCommand = Command.make(
+	"clear",
+	{
+		homeRoot: homeRootOption,
+		stateDir: stateDirOption,
+		tasksFile: tasksFileOption,
+		confirm: Options.Boolean("confirm").pipe(
+			Options.withDefault(false),
+			Options.withDescription("Required. The file is moved to tasks-sync-rejected.<UTC time>.json, not deleted."),
+		),
+	},
+	({ homeRoot, stateDir, tasksFile, confirm }) =>
+		runAsync(async () => {
+			if (!confirm) throw new TaskRefused("confirm_required");
+			return archiveRejected(resolveFile(homeRoot, stateDir, tasksFile));
+		}),
+);
+
+export const jarvisTasksRejectedCommand = Command.make("rejected").pipe(
+	Command.withDescription(
+		"List the changes that the task service refused, or move the list aside after you have read it. An entry with task_closed for an item that is already closed can be a harmless repeat of a change that the service has.",
+	),
+	Command.withSubcommands([jarvisTasksRejectedListCommand, jarvisTasksRejectedClearCommand] as const),
+);
+
+export const jarvisTasksQueueListCommand = Command.make(
+	"list",
+	{ homeRoot: homeRootOption, stateDir: stateDirOption, tasksFile: tasksFileOption },
+	({ homeRoot, stateDir, tasksFile }) =>
+		runAsync(async () => {
+			const file = defaultQueuePath(resolveFile(homeRoot, stateDir, tasksFile));
+			// The queue file does not record when a change was queued, so `queuedAt` is null.
+			const items = readQueue(file).items.map((mutation, index) => ({
+				position: index + 1,
+				op: mutation.op,
+				description: describeMutation(mutation),
+				queuedAt: null,
+			}));
+			return { count: items.length, file, items };
+		}),
+);
+
+export const jarvisTasksQueueRejectFirstCommand = Command.make(
+	"reject-first",
+	{
+		homeRoot: homeRootOption,
+		stateDir: stateDirOption,
+		tasksFile: tasksFileOption,
+		confirm: Options.Boolean("confirm").pipe(
+			Options.withDefault(false),
+			Options.withDescription(
+				"Required. The first queued change moves to the rejected file with code moved_by_user. It is not deleted.",
+			),
+		),
+	},
+	({ homeRoot, stateDir, tasksFile, confirm }) =>
+		runAsync(async () => {
+			if (!confirm) throw new TaskRefused("confirm_required");
+			const moved = rejectFirstQueued(resolveFile(homeRoot, stateDir, tasksFile));
+			return {
+				moved: moved.moved,
+				remaining: moved.remaining,
+				...(moved.entry === undefined
+					? {}
+					: { op: moved.entry.mutation.op, description: describeMutation(moved.entry.mutation) }),
+			};
+		}),
+);
+
+export const jarvisTasksQueueCommand = Command.make("queue").pipe(
+	Command.withDescription(
+		"List the changes that wait for the task service, or move the first one to the rejected file when it blocks the queue.",
+	),
+	Command.withSubcommands([jarvisTasksQueueListCommand, jarvisTasksQueueRejectFirstCommand] as const),
+);
+
 export const jarvisTasksCommand = Command.make("tasks").pipe(
 	Command.withDescription(
-		"List, ingest, add and close out local portal tasks (JSON in/out), and sync them with a hosted primary. Never writes source Markdown.",
+		"List, ingest, add, edit, snooze, pin and close out local portal tasks (JSON in/out), and sync them with a hosted primary. Never writes source Markdown.",
 	),
 	Command.withSubcommands([
 		jarvisTasksListCommand,
 		jarvisTasksIngestCommand,
 		jarvisTasksAddCommand,
+		jarvisTasksEditCommand,
+		jarvisTasksSnoozeCommand,
+		jarvisTasksChasedCommand,
+		jarvisTasksPinCommand,
+		jarvisTasksUnpinCommand,
 		jarvisTasksOutcomeCommand,
 		jarvisTasksCloseoutCommand,
 		jarvisFollowupCommand,
 		jarvisTasksSyncCommand,
+		jarvisTasksRejectedCommand,
+		jarvisTasksQueueCommand,
 		taskPriorityCommand,
 	] as const),
 );

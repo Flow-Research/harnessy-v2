@@ -34,6 +34,16 @@ If that time is unavailable, `lastSuccessfulSyncAt` is `null` and the line says 
 harnessy jarvis tasks list [--include-done] [--tasks-file FILE]
 harnessy jarvis tasks ingest --brief PATH [--date YYYY-MM-DD]
 harnessy jarvis tasks add --title TEXT [--owner NAME] [--due YYYY-MM-DD] [--project NAME] [--priority N] [--index N]
+harnessy jarvis tasks edit --id UUID [--title TEXT] [--owner NAME] [--due YYYY-MM-DD | --clear-due] [--authority human|candidate] [--project NAME] [--link URL] [--waiting-on TEXT] [--status todo|doing|waiting] [--importance I1|I2|I3|I4|none]
+harnessy jarvis tasks snooze --id UUID --until YYYY-MM-DD|tomorrow|monday
+harnessy jarvis tasks snooze --id UUID --clear
+harnessy jarvis tasks chased --id UUID [--snooze-days N]
+harnessy jarvis tasks pin --id UUID --priority N [--days N]
+harnessy jarvis tasks unpin --id UUID
+harnessy jarvis tasks rejected list
+harnessy jarvis tasks rejected clear --confirm
+harnessy jarvis tasks queue list
+harnessy jarvis tasks queue reject-first --confirm
 harnessy jarvis tasks outcome --id UUID --outcome done|carried|dropped|delegated [--owner NAME] [--date YYYY-MM-DD]
 harnessy jarvis tasks closeout --input FILE|- [--write-note] [--note TEXT] [--target DIR]
 harnessy jarvis tasks followup add --title TEXT [--owner NAME] [--waiting-on TEXT] [--due YYYY-MM-DD] [--priority N] [--link URL] [--project NAME]
@@ -48,6 +58,167 @@ harnessy jarvis tasks followup resolve --id UUID [--note TEXT]
 seen, and writes a sidecar `DD-daily-brief.tasks.json` next to the brief so a
 later scrape can keep the same IDs. The morning `harnessy jarvis life daily`
 run does this automatically after a brief is published.
+
+## Edit, snooze, chase and pin
+
+These commands change one stored item. Each command sends the change to the
+hosted store first. If the hosted store is not reachable, the command applies
+the change to the local cache and puts it in the sync queue. The output is
+`{ "ok": true, "item": {...}, "mode": "remote" | "queued" | "local", "revision": N }`.
+`mode` is `local` when no sync is set up: the change is in the local file only.
+If the token file is absent or empty, the command fails with `missing_token`
+and writes nothing.
+
+`edit` changes the fields that you give.
+
+- `--due` sets the due date and records that you set it (`dueAuthority` is
+  `human`). Use `--authority candidate` for a date that is not confirmed.
+- `--clear-due` removes the due date and its authority.
+- `--status` accepts `todo`, `doing` and `waiting`. Use `outcome` or
+  `followup resolve` to close an item.
+- `--importance none` removes the importance.
+- An empty value (`--owner ""`) removes the owner, project, link or waiting-on text.
+- A new title sets `editedAt`. After that, brief ingest keeps your title.
+- An edit that changes nothing does not change the revision.
+- A done or dropped item accepts `--title` and `--link` only. Other flags give
+  `task_closed`.
+- The limits are the limits of `add`: title 300 characters, owner 64,
+  waiting-on 120, link `http://` or `https://`.
+
+`snooze` sets `snoozedUntil`. `tomorrow` and `monday` use the calendar of
+Africa/Lagos. `monday` is the next Monday after today. `--clear` removes the snooze.
+
+`chased` records that you chased the item today. It sets `chasedAt` to today
+and adds 1 to `chaseCount`. Only a later day counts: a second `chased` on the
+same day, or a replay of an earlier day, changes nothing. A day later than
+tomorrow (Africa/Lagos) is refused with `invalid_chased`. The command sends
+today; the one day of tolerance is for two clocks that differ at midnight. It also snoozes the item for 2 days. Use `--snooze-days N` for a
+different number of days, or `--snooze-days 0` for no snooze.
+
+`pin` sets `manualPriority` (0 to 10000, lower numbers first) and
+`pinExpiresAt`. The pin lasts 7 days, or `--days N` days. `unpin` removes both.
+A pin does not change the stored `priority`. A `pinExpiresAt` in the past is
+refused with `invalid_pin`.
+
+An edit cannot remove the owner of a delegated item (`owner_required`).
+
+Refusals include `nothing_to_edit`, `invalid_edit`, `invalid_title`,
+`invalid_owner`, `invalid_due`, `invalid_due_authority`, `invalid_status`,
+`invalid_importance`, `invalid_snooze`, `invalid_priority`, `invalid_pin`,
+`invalid_chased`, `owner_required`, `task_closed`, `task_missing` and
+`service_too_old`.
+
+There is no command that deletes an item. Use the `dropped` outcome. For 14
+days after the drop, ingest does not create the same item again and does not
+reopen it. `ingest` gives the number of such items in `tombstoned`. The 14
+days start at the drop: a later title, link or priority change on the dropped
+item keeps its `updatedAt` and does not extend them.
+
+## Item fields added for reminders
+
+Each item has these fields in addition to the earlier fields. The file stays
+at schema version 1. An item written by an earlier version reads with the
+default values, and a read does not change the file.
+
+| Field            | Meaning                                                              | Default |
+| ---------------- | -------------------------------------------------------------------- | ------- |
+| `dueAuthority`   | Who set `due`: `human` (confirmed) or `candidate` (taken from text). | `null`  |
+| `snoozedUntil`   | Reminders are silent until this day.                                 | `null`  |
+| `chasedAt`       | The last day you chased the item.                                    | `null`  |
+| `chaseCount`     | The number of days on which you chased it.                           | `0`     |
+| `manualPriority` | The pinned rank.                                                     | `null`  |
+| `pinExpiresAt`   | The time at which the pin ends.                                      | `null`  |
+| `importance`     | `I1` to `I4`.                                                        | `null`  |
+| `editedAt`       | The time of your last title edit.                                    | `null`  |
+| `captureKind`    | `action`, `summary` or `transcript` for a meeting item.              | `null`  |
+
+`add` and `followup add` store a `--due` date with `dueAuthority: "human"`.
+A due date that ingest takes from a brief is stored as `candidate`.
+
+The reader keeps an item key that it does not know when the value is a string,
+a number, a boolean or null, the key and value are smaller than 256 bytes, and
+the item has at most 16 such keys. A larger or nested value makes the store
+unreadable, as before.
+
+## Sync, old services and local copies
+
+`harnessy jarvis tasks sync` prints
+`{ "ok": true, "revision", "replayed", "remaining", "pulled", "rejected" }`.
+It adds `heldBack` and `rejectedQuarantined` in the cases below.
+
+Install order: install a new release on the Mac first, then deploy the task
+service. The new Mac release works with the old service for every earlier
+operation. An old Mac release cannot install the items that the new service
+sends, so its commands fail after the write has arrived on the service.
+
+- **Timeout.** A request to the hosted store has 10 seconds. A slower answer
+  counts as "not reachable": the change is applied to the cache and queued.
+- **Old service.** Before the client sends an edit, it reads `GET /v1/health`.
+  The answer is `{ "ok": true, "api": 2, "build": "...", "capabilities": ["edit", "promote"] }`
+  (plus `"priority-batch"` when that route is on). If the service does not list
+  the capability, a new `edit` fails with `service_too_old` and a `message`
+  that names the capability. Nothing is written. An edit that is already in
+  the queue does not block other work: a sync sends the changes before it,
+  keeps the edit and every change after it in the queue (the order is kept),
+  and reports `"heldBack": { "count": N, "missing": ["edit"] }`. A new change
+  of another kind is then applied to the cache and queued behind them, and
+  its output also has `heldBack`. Deploy a newer task service, then run the
+  sync again.
+- **Rejected changes.** If the hosted store refuses one queued change with a
+  code that means "this change can never succeed" (a validation code such as
+  `invalid_title`, or `task_missing`, `task_closed`, `owner_required`,
+  `duplicate_id`), the sync moves that change to `tasks-sync-rejected.json`
+  next to `tasks.json` and continues with the other changes. Each entry has
+  the change, the error `code`, a `message` and the time (`at`). The file has
+  mode `0600`. Every other failure keeps the queue for the next sync: a
+  network failure, a proxy error page, a 401, a busy or full store, a server
+  error and a code that this version does not know.
+  - Each write command and `sync` give the number in `rejected`.
+  - `tasks list` and `followup list` always add `rejectedWarning` and print
+    one line to stderr while the file has entries. The `showSyncFailure`
+    setting does not turn this off.
+  - `harnessy jarvis tasks rejected list` prints each entry: `op`, a short
+    `description`, `code`, `message` and `at`.
+  - `harnessy jarvis tasks rejected clear --confirm` moves the file to
+    `tasks-sync-rejected.<UTC time>.json`. It deletes nothing.
+  - If a change in the file later succeeds, the sync removes its entry.
+  - An entry with `task_closed` for an item that is already closed can be a
+    harmless repeat of a change that the service already has.
+  - `harnessy jarvis tasks queue list` prints the waiting changes in order:
+    `position`, `op`, a short `description` and `queuedAt` (always `null`: the
+    queue does not record the time).
+  - If the service refuses the first waiting change again and again with a
+    failure that is not on the list (for example `tasks_full`), it blocks the
+    queue. `harnessy jarvis tasks queue reject-first --confirm` moves that one
+    change to the rejected file with code `moved_by_user`. It deletes nothing.
+  - If the file is damaged, the sync moves it to
+    `tasks-sync-rejected.damaged-<UTC time>.json`, starts a new file and
+    gives the path in `rejectedQuarantined`.
+- **Items that the service already has.** A change that was queued offline can
+  create an item that the service already holds under another id. The service
+  then returns its own item. The sync sends each later queued change for that
+  item with the id of the service, and a change that stays in the queue is
+  rewritten with that id. After the sync the cache has only the item of the
+  service.
+- **Safety copies.** A sync replaces the cache with the hosted copy. If the
+  cache has changes that were never queued, also when the queue holds other
+  changes, the sync first copies the cache to
+  `tasks.json.pre-sync-<UTC time>` (mode `0600`), for example
+  `tasks.json.pre-sync-20261201T101502123Z`. The five newest copies are kept.
+  If the copy cannot be written, the sync stops with `pre_sync_copy_failed`
+  and does not replace the cache. The file `tasks.json.last-install.json`
+  records the cache as the last sync or the last queued change left it; do
+  not edit it. A sync of queued changes only makes no copy.
+  - `sync` and each write command give the path of a new copy in `safetyCopy`.
+  - For 7 days after a copy, `tasks list` and `followup list` add
+    `safetyCopyWarning` (`count`, `newest`, `message`) and print one line to
+    stderr. The `showSyncFailure` setting does not turn this off.
+- **Priority changes in the portal while changes wait.** The portal refuses a
+  priority or order change with `sync_pending_edits_first` while the sync
+  queue has any entry, also an entry that waits for a newer service. The
+  priority request must name the exact revision and order of the service, and
+  the cache is ahead of the service while changes wait. Deploy the newer
+  service and sync, or move the waiting change with `queue reject-first`.
 
 ## Follow-ups
 

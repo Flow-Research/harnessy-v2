@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -228,7 +228,12 @@ describe("follow-up sync", () => {
 		});
 		expect(readQueue(defaultQueuePath(tasksFile)).items.map((item) => item.op)).toEqual(["ingestMeeting", "ingest"]);
 
-		expect(await flushTasksQueue({ tasksFile, syncConfig })).toEqual({ state: "synced", replayed: 2, remaining: 0 });
+		expect(await flushTasksQueue({ tasksFile, syncConfig })).toEqual({
+			state: "synced",
+			replayed: 2,
+			remaining: 0,
+			rejected: 0,
+		});
 		const remote = new TasksState(remoteFile).read().items;
 		const local = new TasksState(tasksFile).read().items;
 		expect(remote.map((item) => item.id).sort()).toEqual(local.map((item) => item.id).sort());
@@ -240,6 +245,17 @@ describe("follow-up sync", () => {
 		expect(captureMeetingFollowups([note(root)], { tasksFile, syncConfig })).toMatchObject({ created: 0, queued: 0 });
 		expect(await flushTasksQueue({ tasksFile, syncConfig })).toEqual({ state: "skipped", remaining: 0 });
 		expect(new TasksState(remoteFile).read().items).toHaveLength(remote.length);
+
+		// Capture queues what it writes, so these syncs make no safety copy. A direct write to the cache
+		// before the next capture does get one, although the queue is not empty.
+		const copies = () => readdirSync(root).filter((name) => name.includes(".pre-sync-"));
+		expect(copies()).toEqual([]);
+		new TasksState(tasksFile).add({ title: "Typed in the portal, never queued" });
+		const later = { ...note(root), fingerprint: "fathom:456:2026-11-28T09:00:00Z" };
+		expect(captureMeetingFollowups([later], { tasksFile, syncConfig })).toMatchObject({ created: 2, queued: 1 });
+		expect(await flushTasksQueue({ tasksFile, syncConfig })).toMatchObject({ state: "synced", replayed: 1 });
+		expect(copies()).toHaveLength(1);
+		expect(readFileSync(join(root, copies()[0]!), "utf8")).toContain("Typed in the portal, never queued");
 	});
 
 	it("keeps the queue when the primary is unreachable", async () => {
