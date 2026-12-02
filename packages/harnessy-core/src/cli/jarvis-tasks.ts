@@ -723,8 +723,11 @@ export const jarvisTasksIngestCommand = Command.make(
 				config: configFrom(endpoint, tokenFile, syncConfig),
 				mutation,
 				applyLocal: (state) => ingestBriefFile(state, briefPath, { date: day }),
+				// The queue gets the brief text that the local ingest read, so the allocations match it.
 				mutationForQueue: (result) => ({
 					...mutation,
+					markdown: (result as { markdown?: string }).markdown ?? mutation.markdown,
+					path: (result as { path?: string }).path ?? mutation.path,
 					allocations: (
 						(result as { items?: ReadonlyArray<{ id: string; fingerprint: string | null }> }).items ?? []
 					)

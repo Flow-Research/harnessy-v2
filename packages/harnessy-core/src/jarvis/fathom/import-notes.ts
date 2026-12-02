@@ -250,6 +250,14 @@ export const routeFathomPayload = (rules: MeetingRouteRules, payload: Record<str
 const fingerprintOf = (payload: Record<string, unknown>): string =>
 	oneLine(`fathom:${payload.recording_id}:${String(payload.created_at ?? "")}`, 300);
 
+/** A heading of level 2 in a summary, as the Next Steps reader knows a heading. */
+const SUMMARY_LEVEL_TWO = /^[ \t]{0,3}##(?=[ \t]|$)/mu;
+/** The marks of a summary heading of level 2 to 5. Bounded counts only, so one pass over each line. */
+const SUMMARY_HEADING = /^([ \t]{0,3})(#{2,5})(?=[ \t]|$)/gmu;
+/** Written where a summary was cut. A quote line is never read as a commitment. */
+const SUMMARY_CUT_NOTICE =
+	"\n\n> The import cut the summary here. The summary from Fathom is larger than a note can hold.";
+
 const markdownFor = (
 	envelope: FathomImportEnvelope,
 	date: string,
@@ -263,12 +271,31 @@ const markdownFor = (
 	const title = titleOf(payload);
 	const summary = summaryOf(payload);
 	const participants = participantsOf(payload).join(", ");
+	// A level 2 heading of the summary must go below `## Executive Summary`. Every heading of level 2 to 5
+	// goes one level down with it, so a subsection (`### This week` below `## Next Steps`) stays a subsection
+	// and a sibling heading stays a sibling. Level 6 is the lowest level and stays.
 	const executiveSummary =
-		summary.length > 0 ? summary.replace(/^## /gmu, "### ") : `Imported Fathom meeting: ${title}.`;
+		summary.length === 0
+			? `Imported Fathom meeting: ${title}.`
+			: SUMMARY_LEVEL_TWO.test(summary)
+				? summary.replace(SUMMARY_HEADING, "$1#$2")
+				: summary;
 	const projectLine = project ? `- Project: ${project}\n` : "";
 	// Two lines for `capture-note`: the recording link (or "none") and the recorder, as the poll used them.
 	const captureLines = `- Recording: ${fathomLink(shareUrlOf(payload)) ?? "none"}\n${recorder === null ? "" : `- Recorded By: ${recorder}\n`}`;
-	return `# ${title}\n\n## Metadata\n\n- Date: ${date}\n- Source Type: fathom\n- Source Ref: ${oneLine(`fathom:${payload.recording_id}`, 200)}\n${projectLine}- Participants: ${participants || "Unknown"}\n- Tags: ${["fathom", ...tags].join(", ")}\n- Fingerprint: ${fingerprintOf(payload)}\n${captureLines}\n## Executive Summary\n\n${executiveSummary}\n\n${actionItemsMarkdown(actionItems)}<!-- Imported by Harnessy V2 from ${source}. -->\n`;
+	const note = (body: string): string =>
+		`# ${title}\n\n## Metadata\n\n- Date: ${date}\n- Source Type: fathom\n- Source Ref: ${oneLine(`fathom:${payload.recording_id}`, 200)}\n${projectLine}- Participants: ${participants || "Unknown"}\n- Tags: ${["fathom", ...tags].join(", ")}\n- Fingerprint: ${fingerprintOf(payload)}\n${captureLines}\n## Executive Summary\n\n${body}\n\n${actionItemsMarkdown(actionItems)}<!-- Imported by Harnessy V2 from ${source}. -->\n`;
+	const whole = note(executiveSummary);
+	const excess = Buffer.byteLength(whole, "utf8") - FATHOM_NOTE_MAX_BYTES;
+	if (excess <= 0) return whole;
+	// `parseFathomNote` refuses a larger file, so the summary is cut: at a character, and at the end of a line
+	// when there is one. The Action Items section and the metadata stay whole.
+	const bytes = Buffer.from(executiveSummary, "utf8");
+	let keep = Math.max(0, bytes.length - excess - Buffer.byteLength(SUMMARY_CUT_NOTICE, "utf8"));
+	while (keep > 0 && (bytes[keep]! & 0xc0) === 0x80) keep -= 1;
+	const kept = bytes.subarray(0, keep).toString("utf8");
+	const lineEnd = kept.lastIndexOf("\n");
+	return note(`${(lineEnd > 0 ? kept.slice(0, lineEnd) : kept).trimEnd()}${SUMMARY_CUT_NOTICE}`);
 };
 
 const shareUrlOf = (payload: Record<string, unknown>): string | null =>
@@ -392,6 +419,11 @@ export const importRecentFathomNotes = (options: FathomNoteImportOptions): Fatho
 			actionItems,
 			recorded.recorder,
 		);
+		// The parts other than the summary are too large: capture could never read this note, so it is not written.
+		if (Buffer.byteLength(content, "utf8") > FATHOM_NOTE_MAX_BYTES) {
+			skipped += 1;
+			continue;
+		}
 		if (options.dryRun === true) planned.add(destination);
 		else {
 			mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -450,7 +482,7 @@ export interface ParsedFathomNote {
 	readonly nextSteps: ReadonlyArray<NextStep>;
 }
 
-/** A note file larger than this is not a note that the import wrote. */
+/** A note file larger than this is not a note that the import wrote: the import cuts a summary to stay below it. */
 export const FATHOM_NOTE_MAX_BYTES = 2 * 1024 * 1024;
 /** A summary link to the recording: the share address, then the query or the end of the link. */
 const SUMMARY_SHARE_LINK = /\]\((https:\/\/fathom\.video\/share\/[A-Za-z0-9_-]{1,200})[?)]/u;

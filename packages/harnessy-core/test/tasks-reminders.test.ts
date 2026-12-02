@@ -1,4 +1,14 @@
-import { existsSync, linkSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	linkSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -647,6 +657,30 @@ describe("sendDigest with two processes", () => {
 		]);
 	});
 
+	it("stops after the wait when a stale lock cannot be moved, and does not block the process", async () => {
+		const h = setup();
+		const content = `dead-process ${Date.now() - 3 * 60 * 1000}\n`;
+		writeFileSync(lockOf(h.stateFile), content);
+		// The name for the stale lock is a directory that is not empty, so the rename fails each time.
+		const aside = `${lockOf(h.stateFile)}.stale.dead-process`;
+		mkdirSync(aside);
+		writeFileSync(join(aside, "kept"), "");
+		let ticks = 0;
+		const timer = setInterval(() => {
+			ticks += 1;
+		}, 20);
+		const started = Date.now();
+		const result = await h.run("morning", lagos("08:00"), { options: { lockWaitMs: 300 } });
+		clearInterval(timer);
+		expect(statuses(result)).toEqual(["desktop:failed:state_unwritable", "push:failed:state_unwritable"]);
+		expect(Date.now() - started).toBeGreaterThanOrEqual(300);
+		// Other work of the process ran during the wait.
+		expect(ticks).toBeGreaterThanOrEqual(3);
+		expect(h.sent).toEqual([]);
+		expect(readFileSync(lockOf(h.stateFile), "utf8")).toBe(content);
+		expect(existsSync(h.stateFile)).toBe(false);
+	});
+
 	it("does not hold the lock during the send, and removes only its own lock", async () => {
 		const h = setup();
 		const during: boolean[] = [];
@@ -933,6 +967,76 @@ describe("a send in progress", () => {
 		delete h.fail.desktop;
 		const later = await h.run("morning", lagos("08:05"), { channels: ["desktop"] });
 		expect(statuses(later)).toEqual(["desktop:unconfirmed:interrupted"]);
+		expect(h.sent).toEqual([]);
+	});
+
+	it("records a refused send on a second try when the state file could not be read or written for a moment", async () => {
+		const h = setup();
+		const lock = `${h.stateFile}.lock`;
+		let locked: boolean | undefined;
+		const refused = await h.run("morning", lagos("08:00"), {
+			channels: ["desktop"],
+			senders: {
+				desktop: async () => {
+					// For a moment a directory is in the place of the state file. The lock can be taken, the state cannot be used.
+					const text = readFileSync(h.stateFile, "utf8");
+					rmSync(h.stateFile);
+					mkdirSync(h.stateFile);
+					writeFileSync(join(h.stateFile, "kept"), "");
+					setTimeout(() => {
+						locked = existsSync(lock);
+						rmSync(h.stateFile, { recursive: true });
+						writeFileSync(h.stateFile, text);
+					}, 30);
+					return none("no_display");
+				},
+			},
+		});
+		// The first try to record failed with the lock held, and let the lock go.
+		expect(locked).toBe(false);
+		expect(refused.channels).toEqual([
+			{ channel: "desktop", status: "failed", code: "no_display", attempts: 1, final: false },
+		]);
+		// The refusal is on record and the mark is gone, so the next run sends the reminder.
+		expect(h.entries()["2026-12-01:morning:desktop"]).toEqual({
+			snapshotId: refused.snapshotId,
+			attempts: 1,
+			lastAttemptAt: "2026-12-01T07:00:00.000Z",
+			lastError: "no_display",
+		});
+		expect(statuses(await h.run("morning", lagos("08:02"), { channels: ["desktop"] }))).toEqual(["desktop:sent"]);
+		expect(h.sent.map((message) => message.channel)).toEqual(["desktop"]);
+	});
+
+	it("stops after 3 tries to record a refused send, and keeps the mark", async () => {
+		const h = setup();
+		let text = "";
+		const started = Date.now();
+		const refused = await h.run("morning", lagos("08:00"), {
+			channels: ["desktop"],
+			senders: {
+				desktop: async () => {
+					text = readFileSync(h.stateFile, "utf8");
+					rmSync(h.stateFile);
+					mkdirSync(h.stateFile);
+					writeFileSync(join(h.stateFile, "kept"), "");
+					return none("no_display");
+				},
+			},
+		});
+		// Three tries, with a wait of 100 ms before the second and the third.
+		const elapsed = Date.now() - started;
+		expect(elapsed).toBeGreaterThanOrEqual(190);
+		expect(elapsed).toBeLessThan(2000);
+		expect(refused.channels).toEqual([{ channel: "desktop", status: "failed", code: "state_busy" }]);
+		expect(existsSync(`${h.stateFile}.lock`)).toBe(false);
+		rmSync(h.stateFile, { recursive: true });
+		writeFileSync(h.stateFile, text);
+		// The mark was not cleared: the state does not show the refusal, so the key is never sent again.
+		expect(h.entries()["2026-12-01:morning:desktop"]).toMatchObject({ inFlight: "2026-12-01T07:00:00.000Z" });
+		expect(statuses(await h.run("morning", lagos("08:05"), { channels: ["desktop"] }))).toEqual([
+			"desktop:unconfirmed:interrupted",
+		]);
 		expect(h.sent).toEqual([]);
 	});
 

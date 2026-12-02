@@ -7,7 +7,7 @@
  * lets one `syncTasks` pass replay the queue. A failed sync leaves the queue
  * for the next pass or for `harnessy jarvis tasks sync`.
  */
-import { existsSync, readFileSync, realpathSync, renameSync } from "node:fs";
+import { existsSync, readFileSync, renameSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import process from "node:process";
 
@@ -252,7 +252,8 @@ const sameEntry = (a: { readonly path: string; readonly fingerprint: string }, b
 
 /**
  * Change the pending list in one locked step. A damaged file is moved aside,
- * never overwritten, and the path of the moved file is returned. The stuck
+ * never overwritten, and the path of the moved file is returned. A file that
+ * is there and cannot be read throws, and nothing is written. The stuck
  * list keeps its newest `MEETING_STUCK_MAX` entries and counts the others.
  */
 const updateMeetingPending = (
@@ -262,7 +263,10 @@ const updateMeetingPending = (
 ): { readonly damaged?: string } =>
 	state.runExclusive(() => {
 		const path = meetingPendingPath(tasksFile);
-		const raw = Result.getOrUndefined(Result.try(() => readFileSync(path, "utf8")));
+		const read = Result.try(() => readFileSync(path, "utf8"));
+		// Only an absent file is an empty list. A list that cannot be read is never replaced.
+		if (Result.isFailure(read) && (read.failure as NodeJS.ErrnoException).code !== "ENOENT") throw read.failure;
+		const raw = Result.getOrUndefined(read);
 		const current =
 			raw === undefined
 				? EMPTY_PENDING
@@ -315,6 +319,8 @@ export interface MeetingCaptureResult {
 	 * One entry for each note that `failed` counts, with the reason:
 	 * `pending_unwritable` and `pending_full` (the note could not be listed for
 	 * a later capture of its Next Steps; its action items are stored),
+	 * `pending_entry_invalid` (the reader of the list would drop the path or the
+	 * fingerprint of the note, so the note is not listed),
 	 * `fingerprint_not_standard` (the note cannot be read again from its file,
 	 * so it is not listed), or the refusal code of the store.
 	 */
@@ -375,10 +381,21 @@ export const captureMeetingFollowups = (
 		// The service cannot store the newer fields: keep the older shape now and capture the rest later.
 		const defer = options.serviceCapable === false && options.nextSteps !== false && full.batch.items.length > 0;
 		const plan = defer ? meetingFollowupPlan(note, { ...options, nextSteps: false }) : full;
+		// The same check as the reader of the list makes.
+		const entry = pendingEntry({
+			path: note.path,
+			fingerprint: note.fingerprint,
+			firstSeenAt: now,
+			attempts: 0,
+			lastFailedDay: null,
+		});
 		if (defer && !isFathomNoteFingerprint(note.fingerprint)) {
 			// The note reader refuses this fingerprint, so a later pass could never capture the note from its file.
 			failures.push({ path: note.path, code: "fingerprint_not_standard" });
-		} else if (defer) {
+		} else if (defer && entry === undefined) {
+			// The reader of the list would drop this entry, so it is not written and not counted as deferred.
+			failures.push({ path: note.path, code: "pending_entry_invalid" });
+		} else if (defer && entry !== undefined) {
 			const listed = Result.try(() =>
 				updateMeetingPending(state, options.tasksFile, (list) => {
 					if (list.items.some((entry) => sameEntry(entry, note))) return list;
@@ -386,16 +403,7 @@ export const captureMeetingFollowups = (
 					if (list.items.length >= MEETING_PENDING_MAX) throw new TaskRefused("pending_full");
 					return {
 						...list,
-						items: [
-							...list.items,
-							{
-								path: note.path,
-								fingerprint: note.fingerprint,
-								firstSeenAt: now,
-								attempts: 0,
-								lastFailedDay: null,
-							},
-						],
+						items: [...list.items, entry],
 						stuck: list.stuck.filter((entry) => !sameEntry(entry, note)),
 					};
 				}),
@@ -491,6 +499,12 @@ export interface MeetingPendingResult {
 	readonly newlyStuck: ReadonlyArray<string>;
 	/** Stuck entries that left the file because of its limit, in total. */
 	readonly stuckDropped: number;
+	/**
+	 * Present when the list could not be updated for the notes that this pass
+	 * could not read: the refusal code of the store, or `pending_unwritable`.
+	 * Their entries are unchanged, and the next pass tries them again.
+	 */
+	readonly updateFailed?: string;
 	readonly result: MeetingCaptureResult;
 }
 
@@ -526,26 +540,31 @@ export const captureMeetingPending = (
 		results.push(result);
 		if (result.failed === 0) captured += 1;
 	}
-	const newlyStuck: string[] = [];
-	if (missed.length > 0)
-		updateMeetingPending(state, options.tasksFile, (list) => {
-			const items: MeetingPendingEntry[] = [];
-			const stuck: MeetingStuckEntry[] = [...list.stuck];
-			for (const entry of list.items) {
-				if (!missed.some((other) => sameEntry(other, entry))) {
-					items.push(entry);
-					continue;
+	// A list that cannot be updated must not stop the pass: the host still captures the new notes and sends the queue.
+	const updated = Result.try((): ReadonlyArray<string> => {
+		const moved: string[] = [];
+		if (missed.length > 0)
+			updateMeetingPending(state, options.tasksFile, (list) => {
+				const items: MeetingPendingEntry[] = [];
+				const stuck: MeetingStuckEntry[] = [...list.stuck];
+				for (const entry of list.items) {
+					if (!missed.some((other) => sameEntry(other, entry))) {
+						items.push(entry);
+						continue;
+					}
+					const counted: MeetingPendingEntry =
+						entry.lastFailedDay === day ? entry : { ...entry, attempts: entry.attempts + 1, lastFailedDay: day };
+					const old = clock.getTime() - Date.parse(entry.firstSeenAt) >= MEETING_PENDING_STUCK_MS;
+					if (counted.attempts >= MEETING_PENDING_ATTEMPTS_MAX || old) {
+						stuck.push({ ...counted, stuckAt: clock.toISOString() });
+						moved.push(entry.path);
+					} else items.push(counted);
 				}
-				const counted: MeetingPendingEntry =
-					entry.lastFailedDay === day ? entry : { ...entry, attempts: entry.attempts + 1, lastFailedDay: day };
-				const old = clock.getTime() - Date.parse(entry.firstSeenAt) >= MEETING_PENDING_STUCK_MS;
-				if (counted.attempts >= MEETING_PENDING_ATTEMPTS_MAX || old) {
-					stuck.push({ ...counted, stuckAt: clock.toISOString() });
-					newlyStuck.push(entry.path);
-				} else items.push(counted);
-			}
-			return { ...list, items, stuck };
-		});
+				return { ...list, items, stuck };
+			});
+		return moved;
+	});
+	const newlyStuck = Result.isSuccess(updated) ? updated.success : [];
 	const after = readMeetingPendingList(options.tasksFile);
 	const sum = (pick: (result: MeetingCaptureResult) => number): number =>
 		results.reduce((total, result) => total + pick(result), 0);
@@ -555,6 +574,9 @@ export const captureMeetingPending = (
 		stuck: after.stuck.length,
 		newlyStuck,
 		stuckDropped: after.stuckDropped,
+		...(Result.isSuccess(updated)
+			? {}
+			: { updateFailed: updated.failure instanceof TaskRefused ? updated.failure.code : "pending_unwritable" }),
 		result: {
 			notes: results.length,
 			created: sum((result) => result.created),
@@ -682,15 +704,15 @@ export const capturePublishedBrief = (
 	const state = new TasksState(file, options.clock);
 	// The ingest and its queue entry are one tracked step, so the next sync makes no safety copy.
 	return applyQueuedLocally(state, () => {
+		// The queue entry holds the text that this ingest read. A second read could give a newer brief.
 		const result = ingestBriefFile(state, briefPath, { date });
-		const path = realpathSync(briefPath);
 		enqueueMutation(
 			defaultQueuePath(file),
 			{
 				op: "ingest",
-				markdown: readFileSync(path, "utf8"),
+				markdown: result.markdown,
 				date,
-				path,
+				path: result.path,
 				displayRef: `brief ${date}`,
 				allocations: result.items
 					.filter((item) => item.fingerprint !== null)

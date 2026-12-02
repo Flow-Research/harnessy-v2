@@ -39,6 +39,8 @@ export const REMINDER_LOCK_STALE_MS = 2 * 60 * 1000;
 /** A lock with a time this far in the future is from a clock that moved back. It is stale too. */
 export const REMINDER_LOCK_FUTURE_MS = 60 * 1000;
 export const REMINDER_LOCK_RETRY_MS = 100;
+/** The outcome of a send that certainly delivered nothing is recorded with at most this many tries. */
+export const REMINDER_RECORD_TRIES = 3;
 /** A send that started this long ago and has no outcome is taken to be lost: it may have been delivered. */
 export const REMINDER_IN_FLIGHT_STALE_MS = 2 * 60 * 1000;
 
@@ -477,7 +479,8 @@ const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
  * Hold `<stateFile>.lock` while `body` runs. `body` only reads and writes the
  * state file: a send never happens under the lock. A call waits for the lock,
  * with a new try each 100 ms, for at most `waitMs`. The result is then
- * `state_busy`, or `state_unwritable` when the lock file cannot be made.
+ * `state_busy`, or `state_unwritable` when the lock file cannot be made or a
+ * stale lock cannot be moved.
  *
  * The lock is made only with an exclusive create. The file holds a token of
  * this call and the time, and it is removed only when it still holds that
@@ -485,9 +488,10 @@ const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
  * a minute in the future (the clock moved back), is from a process that died.
  * A call removes such a lock in this way: it reads the lock again, and if it
  * still holds the same stale token, it renames the file to a name made from
- * that token and deletes it. If the rename fails, another process took the
- * stale lock, and this call tries the exclusive create again like any other
- * waiter. A lock is never put back.
+ * that token and deletes it. Only after a rename that succeeds does it try
+ * the exclusive create again at once. If the rename fails, another process
+ * took the stale lock or the directory cannot be written, and this call waits
+ * and tries again like any other waiter. A lock is never put back.
  */
 const withStateLock = async <A>(
 	stateFile: string,
@@ -507,6 +511,7 @@ const withStateLock = async <A>(
 	const deadline = Date.now() + waitMs;
 	for (;;) {
 		if (take()) break;
+		let stuck = false;
 		const seen = read();
 		if (seen === undefined) {
 			// No lock file is there and none can be made: the directory cannot be written.
@@ -524,12 +529,17 @@ const withStateLock = async <A>(
 			if (now - made > REMINDER_LOCK_STALE_MS || made - now > REMINDER_LOCK_FUTURE_MS) {
 				// The name comes from the stale token, so two processes that saw the same stale lock use one name.
 				const aside = `${lock}.stale.${owner.replace(/[^A-Za-z0-9-]/gu, "").slice(0, 64) || "unknown"}`;
-				if (read() === seen && Result.isSuccess(Result.try(() => renameSync(lock, aside))))
-					Result.try(() => unlinkSync(aside));
-				continue;
+				if (read() === seen) {
+					if (Result.isSuccess(Result.try(() => renameSync(lock, aside)))) {
+						Result.try(() => unlinkSync(aside));
+						continue;
+					}
+					// The same stale lock is still there: it cannot be moved. Without the wait below this loop would not end.
+					stuck = read() === seen;
+				}
 			}
 		}
-		if (Date.now() >= deadline) return { held: false, code: "state_busy" };
+		if (Date.now() >= deadline) return { held: false, code: stuck ? "state_unwritable" : "state_busy" };
 		await sleep(REMINDER_LOCK_RETRY_MS);
 	}
 	try {
@@ -775,12 +785,20 @@ export const sendDigest = async (input: SendDigestInput): Promise<SendDigestResu
 			});
 		let recorded = await record();
 		// A mark that stays would later count as "may have been delivered". For a send that certainly
-		// delivered nothing that would lose the reminder, so the record step gets a second wait.
+		// delivered nothing that would lose the reminder, so the record step is tried again when the lock
+		// stayed held or the state could not be read or written. The mark is never cleared in another way.
 		const refused = toSend.some((channel) => {
 			const outcome = outcomes.get(channel)!;
 			return !outcome.ok && outcome.delivery === "none";
 		});
-		if (!recorded.held && refused) recorded = await record();
+		for (let tries = 1; refused && tries < REMINDER_RECORD_TRIES; tries += 1) {
+			if (recorded.held) {
+				if (recorded.value !== undefined) break;
+				// A lock that stayed held was waited for already. A state fault gets a short wait here.
+				await sleep(REMINDER_LOCK_RETRY_MS);
+			}
+			recorded = await record();
+		}
 		const finals = recorded.held ? recorded.value : undefined;
 		for (const channel of toSend) {
 			const outcome = outcomes.get(channel)!;

@@ -1178,6 +1178,10 @@ export const jarvisMeetingFathomPollCommand = Command.make(
 						`pending notes: captured ${result.pending.captured} (follow-ups created ${result.pending.result.created}${failedText(result.pending.result)}), still pending ${result.pending.remaining}`,
 					);
 				// A stuck note is named one time, in the pass that moves it to the stuck list.
+				if (result.pending?.updateFailed !== undefined)
+					yield* Console.log(
+						`the pending list could not be updated (${result.pending.updateFailed}); its notes stay for the next poll`,
+					);
 				for (const path of result.pending?.newlyStuck ?? [])
 					yield* Console.log(
 						`pending note is stuck (its file is gone or holds another note; run capture-note --apply on the note to capture it): ${path}`,

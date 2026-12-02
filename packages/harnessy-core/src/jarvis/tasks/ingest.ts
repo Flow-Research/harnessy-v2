@@ -76,6 +76,9 @@ export interface IngestBriefResult {
 	readonly tombstoned: number;
 	readonly sidecar: TaskSidecar;
 	readonly sidecarPath: string;
+	/** The real path of the brief and the text that this ingest read. A queue entry for the same ingest uses these. */
+	readonly path: string;
+	readonly markdown: string;
 }
 
 /** Read a brief, ingest its action items, and write the sidecar next to it. */
@@ -87,7 +90,8 @@ export const ingestBriefFile = (
 	const path = realpathSync(briefPath);
 	const buffer = readFileSync(path);
 	if (buffer.byteLength > MAX_BRIEF_BYTES) throw new Error("brief_too_large");
-	const extracted = extractBriefTasks(buffer.toString("utf8"));
+	const markdown = buffer.toString("utf8");
+	const extracted = extractBriefTasks(markdown);
 	const displayRef = options.displayRef ?? `brief ${options.date}`;
 	const candidates = candidatesFromExtracted("brief", extracted, displayRef);
 	const sidecarPath = briefTasksSidecarPath(path);
@@ -103,6 +107,8 @@ export const ingestBriefFile = (
 		tombstoned: result.tombstoned,
 		sidecar: result.sidecar!,
 		sidecarPath,
+		path,
+		markdown,
 	};
 };
 
@@ -113,13 +119,11 @@ export const ingestPublishedBrief = (
 	date: string,
 	clock?: () => Date,
 	tasksFile?: string,
-): (IngestBriefResult & { readonly tasksFile: string; readonly path: string; readonly markdown: string }) | null => {
+): (IngestBriefResult & { readonly tasksFile: string }) | null => {
 	if (!existsSync(briefPath)) return null;
 	const file = tasksFile ?? (process.env.HARNESSY_TASKS_FILE?.trim() || defaultTasksFile(homeRoot));
 	const state = new TasksState(file, clock);
-	const result = ingestBriefFile(state, briefPath, { date });
-	const path = realpathSync(briefPath);
-	return { ...result, tasksFile: file, path, markdown: readFileSync(path, "utf8") };
+	return { ...ingestBriefFile(state, briefPath, { date }), tasksFile: file };
 };
 
 /** Find or ingest one derived task so an action can use a stable UUID. */

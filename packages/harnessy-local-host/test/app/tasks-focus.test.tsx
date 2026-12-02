@@ -649,6 +649,56 @@ it("sends the waiting change when the page is hidden or closed, in a way that ou
 	});
 });
 
+it("holds the next write until a change that was sent on a hidden page has its answer", async () => {
+	const writes: Array<() => void> = [];
+	let refused = false;
+	const fake = portal(richStore(), {
+		gate: () => new Promise<void>((resolve) => writes.push(resolve)),
+		refuse: (body) => (refused && body.action === "complete" ? "Refused." : undefined),
+	});
+	await render(fake.client);
+	Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+	onTestFinished(() => {
+		delete (document as { visibilityState?: unknown }).visibilityState;
+	});
+	const hide = () =>
+		act(async () => {
+			document.dispatchEvent(new Event("visibilitychange"));
+		});
+	// The Done is on its way and has no answer yet. The next write waits for it.
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	await hide();
+	expect(fake.sent).toEqual([{ body: { action: "complete", id: taskId(1) }, keepalive: true }]);
+	await click(inRow(T.unconfirmed, "Fri 4 Dec unconfirmed"));
+	await act(async () => {
+		await new Promise((resolve) => setTimeout(resolve, 50));
+	});
+	expect(fake.calls).toEqual([{ action: "complete", id: taskId(1) }]);
+	// The Done is accepted: the next write goes.
+	await act(async () => writes.shift()!());
+	await waitFor(() => expect(fake.calls).toHaveLength(2));
+	expect(fake.calls[1]).toEqual({ action: "edit", id: taskId(13), set: { due: "2026-12-04", dueAuthority: "human" } });
+	await act(async () => writes.shift()!());
+	await waitFor(() => expect(fake.item(13).dueAuthority).toBe("human"));
+	// A Done that is refused: the write behind it is not sent, and the page says so.
+	refused = true;
+	await waitFor(() => expect(inRow(T.today, `Mark ${T.today} done`)).toBeTruthy());
+	await click(inRow(T.today, `Mark ${T.today} done`));
+	await hide();
+	expect(fake.calls).toHaveLength(3);
+	await click(named("Add task"));
+	await type(container.querySelector<HTMLInputElement>(".task-add input")!, "A new task");
+	await click(named("Save"));
+	await act(async () => writes.shift()!());
+	await waitFor(() =>
+		expect(container.querySelector('.focus [role="alert"]')?.textContent).toBe(
+			"Refused. Your other change was not sent.",
+		),
+	);
+	expect(fake.calls).toHaveLength(3);
+	expect(rowOf(T.today)).toBeDefined();
+});
+
 it("sends the waiting change when the Focus tab or the Tasks screen is left", async () => {
 	const fake = portal(richStore());
 	await render(fake.client);

@@ -68,7 +68,8 @@ export interface PendingCommit {
  * - `start` holds a commit. A commit that is already held is sent first.
  * - `undo` forgets the held commit. Nothing is sent.
  * - `flush` sends the held commit now. The page calls it before each other write, before a sync
- *   and when the Focus tab is left. It resolves to false when the commit was refused.
+ *   and when the Focus tab is left. It resolves after the held commit and each commit that is
+ *   already on its way have an answer, and to false when one of them was refused.
  * - When the page is hidden or closed, or the Tasks screen goes away, the held commit is sent with
  *   `leave`, which must not need the page to stay open.
  *
@@ -109,16 +110,23 @@ export const usePendingCommit = (
 			const at = ids.indexOf(id);
 			return at === -1 ? ids : [...ids.slice(0, at), ...ids.slice(at + 1)];
 		});
-	const deliver = (commit: PendingCommit, run: (body: Body) => Promise<boolean>): Promise<boolean> =>
-		run(commit.body)
+	/** Each commit that is sent and has no answer yet. `flush` waits for all of them. */
+	const flying = useRef(new Set<Promise<boolean>>());
+	const deliver = (commit: PendingCommit, run: (body: Body) => Promise<boolean>): Promise<boolean> => {
+		const sent: Promise<boolean> = run(commit.body)
 			.catch(() => false)
 			.then((saved) => {
+				flying.current.delete(sent);
 				settled(commit.id);
 				return saved;
 			});
+		flying.current.add(sent);
+		return sent;
+	};
 	const flush = (): Promise<boolean> => {
 		const commit = take();
-		return commit === null ? Promise.resolve(true) : deliver(commit, sender.current);
+		if (commit !== null) void deliver(commit, sender.current);
+		return Promise.all(flying.current).then((saved) => !saved.includes(false));
 	};
 	const flusher = useRef(flush);
 	flusher.current = flush;

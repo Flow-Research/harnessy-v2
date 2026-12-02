@@ -1,7 +1,8 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import * as Result from "effect/Result";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { extractNextSteps } from "../src/jarvis/fathom/next-steps.ts";
@@ -184,6 +185,36 @@ describe("brief follow-ups", () => {
 		writeFileSync(path, text);
 		return path;
 	};
+
+	it("queues the brief text that the local ingest read, also when the brief is replaced during the capture", () => {
+		const root = tempRoot();
+		const tasksFile = join(root, "tasks.json");
+		const tokenFile = join(root, "token");
+		writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
+		const brief = writeBrief(root, "27");
+		const newer = BRIEF.replace("Sam Eze — send the signed terms.", "Kemi Ade — send the new terms.");
+		// The store reads the clock after the ingest has read the brief: the publisher replaces the file then.
+		const clock = () => {
+			writeFileSync(brief, newer);
+			return new Date("2026-11-27T08:00:00.000Z");
+		};
+		expect(
+			capturePublishedBrief(root, brief, "2026-11-27", {
+				tasksFile,
+				syncConfig: { endpoint: "http://127.0.0.1:1", tokenFile },
+				clock,
+			}),
+		).toMatchObject({ created: 3, queued: true });
+		const local = new TasksState(tasksFile).read().items;
+		expect(local.map((item) => item.title)).toContain("send the signed terms.");
+		const queued = readQueue(defaultQueuePath(tasksFile)).items;
+		expect(queued).toHaveLength(1);
+		// One snapshot: the queued text is the text that gave the local items and the allocations.
+		expect(queued[0]).toMatchObject({ op: "ingest", markdown: BRIEF });
+		expect(
+			(queued[0] as { allocations: ReadonlyArray<{ id: string }> }).allocations.map((entry) => entry.id),
+		).toEqual(local.map((item) => item.id));
+	});
 
 	it("makes Delegated or Waiting items follow-ups and keeps Decisions as tasks", () => {
 		const root = tempRoot();
@@ -1338,5 +1369,80 @@ describe("Next Steps follow-ups before the task service is upgraded", () => {
 			failed: 0,
 		});
 		expect(readMeetingPending(off)).toEqual([]);
+	});
+
+	it("never replaces a pending list that is there and cannot be read", async () => {
+		// The administrator reads every file, so the case cannot be made.
+		if (process.getuid?.() === 0) return;
+		const { root, tasksFile } = await setup();
+		const store = { tasksFile, ownerNames: ME, serviceCapable: false } as const;
+		expect(captureMeetingFollowups([both(root)], store)).toMatchObject({ deferred: 1, failed: 0 });
+		const listPath = meetingPendingPath(tasksFile);
+		const before = readFileSync(listPath, "utf8");
+		const later = { ...both(root), path: join(root, "later.md"), fingerprint: "fathom:502:2026-11-28T09:40:00Z" };
+		chmodSync(listPath, 0o000);
+		const result = Result.try(() => captureMeetingFollowups([later], store));
+		chmodSync(listPath, 0o600);
+		// The new note is not listed, its action items are stored, and the earlier entry is still in the list.
+		expect(Result.getOrThrow(result)).toMatchObject({
+			created: 2,
+			deferred: 0,
+			failed: 1,
+			failures: [{ path: later.path, code: "pending_unwritable" }],
+		});
+		expect(readFileSync(listPath, "utf8")).toBe(before);
+		expect(readMeetingPending(tasksFile).map((entry) => entry.path)).toEqual([both(root).path]);
+	});
+
+	it("does not count a note as deferred when the reader of the list would drop its entry", async () => {
+		const { root, tasksFile } = await setup();
+		const store = { tasksFile, ownerNames: ME, serviceCapable: false } as const;
+		const path = (length: number) => join(root, "n".repeat(length - root.length - 4)).concat(".md");
+		const long = { ...both(root), path: path(513) };
+		expect(long.path).toHaveLength(513);
+		// The store takes a source path of 512 characters at most, so it refuses the action items too.
+		expect(captureMeetingFollowups([long], store)).toMatchObject({
+			created: 0,
+			deferred: 0,
+			failed: 1,
+			failures: [
+				{ path: long.path, code: "pending_entry_invalid" },
+				{ path: long.path, code: "invalid_source" },
+			],
+		});
+		expect(readMeetingPendingList(tasksFile)).toMatchObject({ items: [], stuck: [] });
+		// The longest path that the reader takes is listed, and it reads back.
+		const limit = { ...both(root), path: path(512), fingerprint: "fathom:502:2026-11-28T09:40:00Z" };
+		expect(captureMeetingFollowups([limit], store)).toMatchObject({ deferred: 1, failed: 0 });
+		expect(readMeetingPending(tasksFile).map((entry) => entry.path)).toEqual([limit.path]);
+	});
+
+	it("reports a pending list that cannot be updated, and does not stop the pass", async () => {
+		if (process.getuid?.() === 0) return;
+		const { root } = await setup();
+		const cache = join(root, "cache");
+		mkdirSync(cache);
+		const tasksFile = join(cache, "tasks.json");
+		captureMeetingFollowups([both(root)], {
+			tasksFile,
+			ownerNames: ME,
+			serviceCapable: false,
+			clock: at("2026-12-01"),
+		});
+		const before = readFileSync(meetingPendingPath(tasksFile), "utf8");
+		// The note file is gone and the list is seven days old, so the pass wants to move the entry to the stuck list.
+		chmodSync(cache, 0o500);
+		const pass = Result.try(() =>
+			captureMeetingPending({ tasksFile, ownerNames: ME, clock: at("2026-12-09") }, () => null),
+		);
+		chmodSync(cache, 0o700);
+		const result = Result.getOrThrow(pass);
+		expect(result).toMatchObject({ captured: 0, remaining: 1, stuck: 0, newlyStuck: [] });
+		expect(typeof result.updateFailed).toBe("string");
+		// The entry is unchanged, so the next pass tries it again; a pass with no failure has no such field.
+		expect(readFileSync(meetingPendingPath(tasksFile), "utf8")).toBe(before);
+		const next = captureMeetingPending({ tasksFile, ownerNames: ME, clock: at("2026-12-09") }, () => null);
+		expect(next).toMatchObject({ remaining: 0, stuck: 1, newlyStuck: [both(root).path] });
+		expect(next).not.toHaveProperty("updateFailed");
 	});
 });
