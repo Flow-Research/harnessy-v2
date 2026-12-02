@@ -640,7 +640,12 @@ export const makeJarvisTasksDigestCommand = (deps: TasksCliDeps) =>
 				const faults =
 					slot === "morning" ? await morningFaults(read.file, read.config, deps) : { notices: [], checks: [] };
 				const notices = [...read.notices, ...faults.notices];
-				const checks = [...read.checks, ...faults.checks];
+				// The morning line counts the refused changes, so the general words for them are left out.
+				const countsRefused = faults.checks.some((check) => check.includes("refused change"));
+				const checks = [
+					...read.checks.filter((check) => !(countsRefused && check === "local changes refused")),
+					...faults.checks,
+				];
 				if (!flags.send) {
 					const digest = renderDigest(focus, slot, format, { notices, checks });
 					return format === "text"

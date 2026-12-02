@@ -523,14 +523,14 @@ describe("service health", () => {
 			ok: true,
 			api: 2,
 			build: "dev",
-			capabilities: ["edit", "promote", "reminders", "reminders-status"],
+			capabilities: ["edit", "promote", "meeting-next-steps", "reminders", "reminders-status"],
 			reminders: { enabled: true },
 		});
 		expect(await health(off)).toEqual({
 			ok: true,
 			api: 2,
 			build: "dev",
-			capabilities: ["edit", "promote", "reminders-status"],
+			capabilities: ["edit", "promote", "meeting-next-steps", "reminders-status"],
 			reminders: { enabled: false },
 		});
 	});
