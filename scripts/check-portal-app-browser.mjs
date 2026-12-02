@@ -34,10 +34,10 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { startTasksHttpServer } from "../packages/harnessy-core/dist/jarvis/tasks/index.js";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const portalCli = join(repoRoot, "packages/harnessy-local-host/dist/portal-cli.js");
-const coreTasks = join(repoRoot, "packages/harnessy-core/dist/jarvis/tasks/index.js");
 const SCREENS = ["inbox", "today", "tasks", "jobs", "reviews", "learning", "connections", "links"];
 const TIMEOUT_MS = 20_000;
 
@@ -47,8 +47,6 @@ if (process.env.CI !== "true" && process.env.HARNESSY_BROWSER_SMOKE !== "1") {
 }
 if (!existsSync(portalCli) || !existsSync(join(repoRoot, "packages/harnessy-local-host/dist/portal-app/asset-manifest.json")))
 	throw new Error("Build the workspace first: the smoke serves the built app.");
-if (!existsSync(coreTasks)) throw new Error("Build the workspace first: the smoke starts the built task service.");
-const { startTasksHttpServer } = await import(coreTasks);
 
 const findChrome = () => {
 	const configured = process.env.CHROME_PATH?.trim();
