@@ -1553,6 +1553,8 @@ export const jarvisTasksQueueRejectFirstCommand = Command.make(
 				...(moved.entry === undefined
 					? {}
 					: { op: moved.entry.mutation.op, description: describeMutation(moved.entry.mutation) }),
+				...(moved.rejectedQuarantined === undefined ? {} : { rejectedQuarantined: moved.rejectedQuarantined }),
+				...(moved.malformedArchived === undefined ? {} : { malformedArchived: moved.malformedArchived }),
 			};
 		}),
 );

@@ -756,10 +756,20 @@ export const rejectFirstQueued = (
 	readonly entry?: RejectedMutation;
 	/** Present when a damaged rejected file was moved to this path and a new file was started. */
 	readonly rejectedQuarantined?: string;
+	/** Present when the head was not a mutation: the path of the file that now holds it. */
+	readonly malformedArchived?: string;
 } =>
 	new TasksState(tasksFile).runExclusive(() => {
 		const [first, ...rest] = readQueue(queuePath).items;
 		if (first === undefined) return { moved: 0, remaining: 0 };
+		// A head that is not a mutation cannot go into the rejected file. It is kept in a file of its own.
+		if (!isRecord(first) || typeof (first as { op?: unknown }).op !== "string") {
+			const malformed = `${queuePath}.malformed-${new Date().toISOString().replace(/[-:.]/g, "")}`;
+			atomicWrite(malformed, { version: 1, items: [first] });
+			dropInstallRecord(tasksFile);
+			writeQueue(queuePath, { version: 1, items: rest });
+			return { moved: 1, remaining: rest.length, malformedArchived: malformed };
+		}
 		const rejectedPath = defaultRejectedPath(tasksFile);
 		const entry: RejectedMutation = {
 			mutation: first,

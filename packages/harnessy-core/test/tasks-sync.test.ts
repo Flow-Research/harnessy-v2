@@ -1693,6 +1693,20 @@ describe("review round 3", () => {
 		expect(readRejected(rejectedPath).items).toMatchObject([{ mutation: blocked }, { mutation: next }]);
 	});
 
+	it("moves a queue head that is not a mutation to a file of its own, so the next change can go", async () => {
+		const { localFile } = await start();
+		const queuePath = defaultQueuePath(localFile);
+		const next: QueuedMutation = { op: "add", fields: { title: "Next" } };
+		writeFileSync(queuePath, JSON.stringify({ version: 1, items: [null, next] }));
+		const moved = rejectFirstQueued(localFile);
+		expect(moved).toMatchObject({ moved: 1, remaining: 1 });
+		expect(moved.entry).toBeUndefined();
+		expect(basename(moved.malformedArchived!)).toMatch(/\.malformed-\d{8}T\d{9}Z$/u);
+		expect(JSON.parse(readFileSync(moved.malformedArchived!, "utf8"))).toEqual({ version: 1, items: [null] });
+		expect(readRejected(defaultRejectedPath(localFile)).items).toEqual([]);
+		expect(readQueue(queuePath).items).toEqual([next]);
+	});
+
 	it("gives no alias to an id that an earlier mutation of the same replay claimed", async () => {
 		const { server, remoteFile, localFile, tokenFile } = await start();
 		const config = { endpoint: server.url, tokenFile };
