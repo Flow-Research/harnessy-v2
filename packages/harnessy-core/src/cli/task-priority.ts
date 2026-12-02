@@ -45,9 +45,8 @@ export const taskPriorityCommand = Command.make(
 			const at = instant === undefined ? new Date() : new Date(z.iso.datetime({ offset: true }).parse(instant));
 			const store = readPriorityStore(file);
 			const explicit = Option.getOrUndefined(flags.ownerNames);
-			// A sync config that cannot be read must not stop a local preview.
-			const config =
-				explicit === undefined ? Result.getOrUndefined(Result.try(() => resolveSyncConfig({}))) : undefined;
+			// A sync config that cannot be read must not stop a local preview. An option that gives no name falls through to it.
+			const config = Result.getOrUndefined(Result.try(() => resolveSyncConfig({})));
 			const owners = resolveOwnerNames({ explicit, config }).names;
 			const snapshot = await rankSnapshot(store, evidence, at, undefined, undefined, owners);
 			const view = z.enum(["all", "mine", "waiting", "candidates"]).parse(Option.getOrElse(flags.view, () => "all"));
