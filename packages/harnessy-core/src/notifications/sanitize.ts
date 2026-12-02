@@ -73,6 +73,13 @@ export interface SanitizeOptions {
 	readonly home?: string;
 	/** Exact values that must never appear, such as a configured access token. */
 	readonly secrets?: ReadonlyArray<string>;
+	/**
+	 * `task-content` is for text that the user wrote in the task store. It
+	 * leaves out the two generic rules, `key: value` and "any absolute path",
+	 * because they make an ordinary title unreadable ("Reset password: staging"
+	 * or "Review /docs page"). Every other rule still applies. The default is `all`.
+	 */
+	readonly rules?: "all" | "task-content";
 }
 
 /**
@@ -87,12 +94,14 @@ export const redact = (text: string, options: SanitizeOptions = {}): string => {
 	let out = withoutSecrets(text, [...(options.secrets ?? []), ...registered])
 		.replace(INVISIBLE, "")
 		.replace(CONTROL, " ")
-		.replace(URL_USERINFO, "$1")
-		.replace(SECRET_ASSIGNMENT, "$1$2$3$4<redacted>")
+		.replace(URL_USERINFO, "$1");
+	if (options.rules !== "task-content") out = out.replace(SECRET_ASSIGNMENT, "$1$2$3$4<redacted>");
+	out = out
 		.replace(KNOWN_TOKEN, "<redacted>")
 		.replace(OPAQUE, (run) => (UUID.test(run) || !/\d/u.test(run) || !/[A-Za-z]/u.test(run) ? run : "<redacted>"));
 	for (const home of homeSpellings(options.home ?? ""))
 		out = out.replace(new RegExp(`${escapeRegExp(home)}(?=$|[\\\\/\\s"'\`)>\\]])`, "giu"), "~");
+	if (options.rules === "task-content") return out;
 	// After `~` replacement, so `~/x` stays readable and other absolute paths are hidden.
 	return out.replace(ABSOLUTE_PATH, (_match, before: string, path: string) =>
 		// `//host` is the rest of a URL such as `https://host`, which the boundary already excludes.
@@ -114,3 +123,52 @@ export const cleanText = (text: string, limit: number, options: SanitizeOptions 
 
 /** HTTP header values must be visible ASCII; anything else becomes `?`. */
 export const headerText = (text: string): string => text.replace(/[^\u0020-\u007e]/gu, "?");
+
+/**
+ * Bounds for a notification whose text comes from the task store: the title
+ * in UTF-16 code units, the body in lines and in bytes of UTF-8.
+ */
+export const TASK_CONTENT_LIMITS = { title: 80, bodyLines: 12, bodyBytes: 900 } as const;
+
+/**
+ * Clean a body that has more than one line. Each line passes through
+ * `redact` with the rule set of `options`. The differences from `cleanText`
+ * are these: a line break stays a line break, empty lines are dropped, and
+ * the bound is `maxLines` lines and `maxBytes` bytes of UTF-8. Whole lines are
+ * dropped from the end to keep the bound. Only a first line that is itself
+ * too long is cut.
+ */
+export const cleanLines = (text: string, maxLines: number, maxBytes: number, options: SanitizeOptions = {}): string => {
+	// Secrets first, on the whole text, so a secret that spans lines still matches.
+	const safe = withoutSecrets(text, [...(options.secrets ?? []), ...registered]);
+	const lines = safe
+		.split(/\r\n|[\n\r\p{Zl}\p{Zp}]/u)
+		.map((line) => redact(line, options).replace(/\s+/gu, " ").trim())
+		.filter((line) => line !== "")
+		.slice(0, maxLines);
+	// A notifier could read a leading dash as an option.
+	if (lines[0] !== undefined) lines[0] = lines[0].replace(/^-+\s*/u, "");
+	const kept: string[] = [];
+	let bytes = 0;
+	for (const line of lines) {
+		const size = Buffer.byteLength(line, "utf8") + (kept.length === 0 ? 0 : 1);
+		if (bytes + size > maxBytes) break;
+		kept.push(line);
+		bytes += size;
+	}
+	if (kept.length > 0 || lines[0] === undefined) return kept.join("\n");
+	let cut = "";
+	for (const char of Array.from(lines[0])) {
+		if (Buffer.byteLength(cut + char, "utf8") > maxBytes - 3) break;
+		cut += char;
+	}
+	return `${cut.trimEnd()}...`;
+};
+
+/**
+ * One HTTP header value that can carry any text. Visible ASCII is sent as it
+ * is. Other text is sent as an RFC 2047 encoded word (UTF-8, base64), which
+ * is visible ASCII and which ntfy decodes.
+ */
+export const encodedHeaderText = (text: string): string =>
+	/^[ -~]*$/u.test(text) ? text : `=?UTF-8?B?${Buffer.from(text, "utf8").toString("base64")}?=`;

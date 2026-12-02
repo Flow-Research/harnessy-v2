@@ -30,6 +30,7 @@ import {
 	startPortalServer,
 } from "./server.ts";
 import { createPortalSources } from "./sources.ts";
+import { TasksSyncStatus } from "./tasks-sync-status.ts";
 import {
 	newPortalSecret,
 	PortalStateError,
@@ -236,6 +237,8 @@ export const runPortalCommand = async (
 			const installToken = readOrCreatePortalInstallToken(root);
 			const workspaceRoot = absolute(values["workspace-root"]);
 			const tasks = new TasksState(join(root, "tasks.json"));
+			const tasksSync = () => homeTasksSyncConfig(absolute(values["home-root"]) ?? io.homeDir, io.env);
+			const tasksSyncStatus = new TasksSyncStatus();
 			const sources = createPortalSources({
 				homeRoot: absolute(values["home-root"]) ?? io.homeDir,
 				...(workspaceRoot === undefined ? {} : { workspaceRoot }),
@@ -245,9 +248,12 @@ export const runPortalCommand = async (
 				clock: () => new Date(),
 				ownerJobsPath: join(root, OWNER_JOBS_FILE),
 				tasks,
+				tasksSync,
+				tasksSyncStatus,
 			});
 			const options: PortalServerOptions = {
-				prioritySync: () => homeTasksSyncConfig(absolute(values["home-root"]) ?? io.homeDir, io.env),
+				tasksSync,
+				tasksSyncStatus,
 				inboxState: new InboxState(join(root, "inbox-archive.json")),
 				links: new LinksState(join(root, "links.json"), undefined, io.homeDir),
 				tasks,

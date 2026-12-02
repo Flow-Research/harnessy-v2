@@ -6,3 +6,6 @@ export const priorityPolicy = {
 	scopeResetDays: 7,
 	reopenedLastOnTie: true,
 } as const;
+
+/** The identity of the scoring rules. A snapshot ID binds it. */
+export const PRIORITY_POLICY_VERSION = "eisenhower-v3/r4";

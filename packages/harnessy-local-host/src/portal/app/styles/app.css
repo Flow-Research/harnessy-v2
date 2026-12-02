@@ -551,6 +551,13 @@ h6 {
 	border-inline-start: 2px solid var(--danger);
 }
 
+/* A notice that asks for a setting or a later action. The words carry the meaning; the rule only marks it. */
+.banner-attention {
+	border: 1px solid var(--hairline);
+	border-inline-start: 2px solid var(--attention);
+	color: var(--text);
+}
+
 /* Status */
 .status {
 	display: inline-flex;

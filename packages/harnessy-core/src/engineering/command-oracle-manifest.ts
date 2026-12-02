@@ -37,7 +37,7 @@ const reviewed: {
 	readonly generator: Readonly<Record<string, string>>;
 	readonly files: Readonly<Record<string, { readonly ts: string; readonly js: string }>>;
 } = /* REVIEWED_ORACLE_START */ {
-	revision: "harnessy.engineering.command-oracle.v1.r7",
+	revision: "harnessy.engineering.command-oracle.v1.r8",
 	node: "22.22.2",
 	sqlite: "3.51.2",
 	generator: {
@@ -81,20 +81,20 @@ const reviewed: {
 			js: "596282475b37b8e766ace14a777c4748fcc318ffe7ad5c380900f66024b68904",
 		},
 		"notifications/desktop": {
-			ts: "8d924e8452c9723127288cd14efa936acd06b31de2f94cad57116092320ba386",
-			js: "440bf8e76481dc6bfdd9e64c7605730aae88ab576072d1946113c4cf4a0ee95d",
+			ts: "bdbc5a40e6e6393ef911e00bb79b7249d4f5a80b91f592390d0d6e3810c2a3e7",
+			js: "089fb36e40fb32a3b9c01a12db9b9b6a711e382a9dbdc323ff29f89bef3cf6d1",
 		},
 		"notifications/notifier": {
-			ts: "33b656c80cb4e802c7f4f43de064309c82d2fd3b02864821ad31e5381c5b6211",
-			js: "326d2f5fcfbb381016bbb1474ba5e3d1c470e058d5ce5e645ef5226094e78db9",
+			ts: "604a76483c09352f14c98afef3d1a625b295ed08b678c5c60d9629a72a59b920",
+			js: "402ce71f4daeeac34780af11f72b978014b1c246545467a0e71de3eb3a7e3ff8",
 		},
 		"notifications/remote": {
-			ts: "278845f8b7181adf2025235d5c524d88502c1df5046d8e69a6496cd388b09138",
-			js: "5ba458670719ce2aba4a5192e93b52d84a57bf26b37595fb3e9f0948e94a9f37",
+			ts: "9157df42e6063ee32186fc8db471d2643ca5b3ce1941d6147447a47f96a2edf5",
+			js: "b9a8c376599e930601addbb3ff9d342819a167bd6c1bf367d1850d29f8ec5afa",
 		},
 		"notifications/sanitize": {
-			ts: "584fbe9c611fb8b8cab81b797396367cd2ea1a518974a369aa51b7c2fa027f19",
-			js: "30c9e4099a29c6e51db71f43e2c6a094d5b50f4109ba253748fd387888d51a8c",
+			ts: "c957a300f25c035fb9f635eacec3e4d0f491fbd960963d685ec379f13365a02f",
+			js: "b859c66092ce952b8e62ca14e38f9acf96551a317c1bc4ee80a4393b9b1fbd8b",
 		},
 		"work/deps": {
 			ts: "b29dac87f7495f79a71c5960c0b6f7087d4568d9cc8dde3d82f09872949ec4dd",

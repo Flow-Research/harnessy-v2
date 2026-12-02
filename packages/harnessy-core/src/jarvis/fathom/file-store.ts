@@ -71,10 +71,19 @@ export class FathomFileStore implements FathomIngestStore {
 	readonly #inboxRoot: string;
 	readonly #statePath: string;
 	readonly #loaded = new Map<string, string>();
+	readonly #dryRun: boolean;
+	readonly #planned = new Map<string, { readonly source: string; readonly envelope: FathomImportEnvelope }>();
 
-	constructor(options: { readonly inboxRoot: string; readonly stateRoot: string }) {
+	/** With `dryRun`, the store reads the saved state and writes nothing: no envelope, no folder, no checkpoint. */
+	constructor(options: { readonly inboxRoot: string; readonly stateRoot: string; readonly dryRun?: boolean }) {
 		this.#inboxRoot = options.inboxRoot;
 		this.#statePath = join(options.stateRoot, STATE_FILE);
+		this.#dryRun = options.dryRun === true;
+	}
+
+	/** The envelopes that a dry run would have written, with the inbox path each would get. */
+	plannedEnvelopes(): ReadonlyArray<{ readonly source: string; readonly envelope: FathomImportEnvelope }> {
+		return [...this.#planned.values()];
 	}
 
 	async loadCheckpoint(account: string): Promise<FathomIngestCheckpoint> {
@@ -93,8 +102,16 @@ export class FathomFileStore implements FathomIngestStore {
 	): Promise<"imported" | "duplicate"> {
 		if (!/^[A-Za-z0-9_-]+$/.test(account)) throw new Error("invalid Fathom account path");
 		const directory = join(this.#inboxRoot, account, "pending");
-		mkdirSync(directory, { recursive: true, mode: 0o700 });
 		const destination = join(directory, `${recordingKey(recordingId)}.json`);
+		if (this.#dryRun) {
+			if (existsSync(destination) || this.#planned.has(destination)) return "duplicate";
+			this.#planned.set(destination, {
+				source: join(account, "pending", `${recordingKey(recordingId)}.json`),
+				envelope,
+			});
+			return "imported";
+		}
+		mkdirSync(directory, { recursive: true, mode: 0o700 });
 		if (existsSync(destination)) return "duplicate";
 		const temporary = `${destination}.${randomUUID()}.tmp`;
 		const fd = openSync(temporary, "wx", 0o600);
@@ -118,6 +135,7 @@ export class FathomFileStore implements FathomIngestStore {
 
 	async saveCheckpoint(account: string, checkpoint: FathomIngestCheckpoint): Promise<void> {
 		validateCheckpoint(checkpoint);
+		if (this.#dryRun) return;
 		const stateRoot = join(this.#statePath, "..");
 		mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
 		// Never clear a competing or crash-left lock automatically.

@@ -74,6 +74,20 @@ export class DataStore {
 		return next;
 	}
 
+	/**
+	 * Fetch `path` after a write. A fetch that is already running started before the write was
+	 * stored, so its answer can be old: this waits for it and then fetches again. The promise
+	 * resolves when the data that includes the write is in place. It resolves to false when that
+	 * fetch failed: the data that is shown is then still the data from before the write.
+	 */
+	refreshAfterWrite(path: string): Promise<boolean> {
+		const running = this.#inFlight.get(path);
+		// A fetch that runs after `running` ended started after the write, so it can be joined.
+		return (running === undefined ? this.refresh(path) : running.then(() => this.refresh(path))).then(
+			() => this.get(path).status === "ok",
+		);
+	}
+
 	/** Fetch every path that something reads again, keeping what is shown until the answers arrive. */
 	refreshAll(): Promise<void> {
 		return Promise.all([...this.#listeners.keys()].map((path) => this.refresh(path))).then(() => undefined);
@@ -101,8 +115,12 @@ export const useDataStore = (): DataStore => {
 	return store;
 };
 
-/** Read one API path. `null` reads nothing. */
-export const useResource = <T,>(path: string | null): Resource<T> & { readonly refresh: () => void } => {
+/**
+ * Read one API path. `null` reads nothing. `refresh` is for the read after a write: it never uses
+ * the answer of a read that started before the write, and it resolves when the new data is shown.
+ * It resolves to false when the read failed and the old data is still shown.
+ */
+export const useResource = <T,>(path: string | null): Resource<T> & { readonly refresh: () => Promise<boolean> } => {
 	const store = useDataStore();
 	const subscribe = useCallback(
 		(listener: () => void) => (path === null ? () => undefined : store.subscribe(path, listener)),
@@ -115,8 +133,9 @@ export const useResource = <T,>(path: string | null): Resource<T> & { readonly r
 		const timer = setInterval(() => void store.refresh(path), REFRESH_MS);
 		return () => clearInterval(timer);
 	}, [store, path]);
-	const refresh = useCallback(() => {
-		if (path !== null) void store.refresh(path);
-	}, [store, path]);
+	const refresh = useCallback(
+		() => (path === null ? Promise.resolve(true) : store.refreshAfterWrite(path)),
+		[store, path],
+	);
 	return { ...(value as Resource<T>), refresh };
 };

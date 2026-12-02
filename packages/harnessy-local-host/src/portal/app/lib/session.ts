@@ -254,15 +254,19 @@ export class SessionClient {
 		return this.#request("/v1/links/action", "POST", JSON.stringify(body));
 	}
 
-	async taskAction(body: Record<string, unknown>): Promise<ApiResult> {
-		return this.#request("/v1/tasks/action", "POST", JSON.stringify(body));
+	/**
+	 * `keepalive` lets the browser finish the request after the page is hidden or closed. Use it
+	 * only for a change that must not be lost when the user leaves.
+	 */
+	async taskAction(body: Record<string, unknown>, options: { readonly keepalive?: boolean } = {}): Promise<ApiResult> {
+		return this.#request("/v1/tasks/action", "POST", JSON.stringify(body), options.keepalive === true);
 	}
 
 	async terminalAction(body: Record<string, unknown>): Promise<ApiResult> {
 		return this.#request("/v1/terminal/action", "POST", JSON.stringify(body));
 	}
 
-	async #request(path: string, method: "GET" | "POST", body = "{}"): Promise<ApiResult> {
+	async #request(path: string, method: "GET" | "POST", body = "{}", keepalive = false): Promise<ApiResult> {
 		const session = this.session();
 		if (session === undefined) return { kind: "signed_out" };
 		try {
@@ -273,6 +277,7 @@ export class SessionClient {
 					...(method === "POST" ? { "Content-Type": "application/json" } : {}),
 				},
 				...(method === "POST" ? { body } : {}),
+				...(keepalive ? { keepalive: true } : {}),
 				credentials: this.#env.remote ? "same-origin" : "omit",
 				cache: "no-store",
 				redirect: "error",
@@ -317,10 +322,31 @@ export class SessionClient {
 						duplicate_id: "Each task can appear only once in a close-out.",
 						unreadable: "The task store could not be read. The Markdown sources were not changed.",
 						unwritable: "The task store could not be saved. The Markdown sources were not changed.",
+						invalid_edit: "Change at least one field before saving.",
+						invalid_pin: "A pin needs a priority and an end time in the future.",
+						invalid_chased: "A chase cannot be recorded for a day after today.",
+						invalid_due_authority: "A due date is needed before it can be confirmed.",
+						task_closed: "A done or dropped item accepts a new title or link only.",
+						service_too_old:
+							"The task service is too old for this change. Nothing was changed. Deploy a newer task service, then sync.",
+						sync_unauthorized: "The task service refused the sync token. Nothing was changed.",
+						sync_unreachable: "The task service did not answer. Queued changes are kept; try again later.",
+						sync_unconfigured: "Task sync is not set up on this computer.",
+						sync_conflict: "The hosted tasks changed during the save. Sync, then try again.",
+						sync_failed: "The task service reported an error. Nothing was changed; try again.",
+						missing_token: "The sync token file is missing or empty. Nothing was changed.",
+						invalid_sync_config: "The task sync settings are not valid. Nothing was changed.",
+						invalid_queue: "The file of queued changes cannot be read. Nothing was changed.",
+						invalid_rejected: "The file of refused changes cannot be read. Nothing was changed.",
+						pre_sync_copy_failed:
+							"The safety copy of the local list could not be written. The change may already be saved. Refresh before you try again.",
+						invalid_id: "The entry has no valid id. Refresh and enter it again.",
 					};
 					return {
 						kind: "error",
-						message: messages[failure.error ?? ""] ?? "Could not update the task. Your entry is kept; try again.",
+						message:
+							messages[failure.error ?? ""] ??
+							"Could not update the task. The change may already be saved. Refresh before you try again.",
 					};
 				}
 				if (path === "/v1/links/action") {

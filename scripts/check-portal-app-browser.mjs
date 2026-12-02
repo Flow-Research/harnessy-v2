@@ -15,6 +15,18 @@
  * items for one Fathom account. At 1280 px it fails unless inbox rows are 40 px,
  * and 32 px after the density toggle.
  *
+ * The Tasks journey uses a task service that this script starts on a loopback
+ * port with a store in the temporary directory. With real pointer and keyboard
+ * input it adds a task, marks it done, runs a sync and reloads the page; it
+ * fails unless the task is still done on the page, in the portal's cache and in
+ * the service's store. The Focus journey then opens the Tasks page on its
+ * default Focus tab, sets a due date of today on a task with the pointer, sees
+ * the row move to "Due today", drops it and takes that back with Undo (the
+ * service still has it open 7 seconds later), marks it done with the `x` key
+ * (the service has it done 7 seconds later), syncs, reloads, and checks the
+ * page, the cache and the service again. It also checks the Focus tab at
+ * 390 px.
+ *
  * It refuses to run outside CI unless HARNESSY_BROWSER_SMOKE=1 is set, so it
  * never opens a browser on a developer machine by accident. The browser runs
  * headless with a throwaway profile; the portal runs with a temporary HOME and
@@ -28,6 +40,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { startTasksHttpServer } from "../packages/harnessy-core/dist/jarvis/tasks/index.js";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const portalCli = join(repoRoot, "packages/harnessy-local-host/dist/portal-cli.js");
@@ -69,6 +82,7 @@ const profile = join(root, "chrome-profile");
 const children = [];
 const failures = [];
 let reviewFixture;
+let taskService;
 
 const childEnv = {
 	HOME: home,
@@ -126,8 +140,14 @@ try {
 		weeklyDirectories.set(period, directory);
 	}
 
+	// The portal syncs its task cache with this local service. Its store and its token are in the temporary directory.
+	const taskStore = join(root, "task-service", "tasks.json");
+	const taskToken = join(root, "task-service", "token");
+	await mkdir(join(root, "task-service"), { recursive: true, mode: 0o700 });
+	await writeFile(taskToken, "browser-smoke-task-token\n", { mode: 0o600 });
+	taskService = await startTasksHttpServer({ file: taskStore, token: "browser-smoke-task-token" });
 	const server = spawn(process.execPath, [portalCli, "serve", "--port", "0", "--state-dir", stateDir, "--home-root", home], {
-		env: childEnv,
+		env: { ...childEnv, HARNESSY_TASKS_ENDPOINT: taskService.url, HARNESSY_TASKS_TOKEN_FILE: taskToken },
 		stdio: ["ignore", "pipe", "pipe"],
 	});
 	children.push(server);
@@ -369,6 +389,138 @@ try {
 			if (rail !== "none") failures.push("phone width: the rail is still shown");
 		}
 	}
+	// The Tasks journey: add, mark done, sync, reload. Before portal writes went through sync, the
+	// sync replaced the cache with the service's copy and the task came back open, or was gone.
+	{
+		await page("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
+		await page("Emulation.setTouchEmulationEnabled", { enabled: false });
+		const journeyTitle = "Browser journey task";
+		const readItems = async (file) => JSON.parse(await readFile(file, "utf8").catch(() => '{"items":[]}')).items;
+		const stored = async (file) => (await readItems(file)).find((item) => item.title === journeyTitle);
+		/** A real pointer click at the centre of the element that `find` returns. */
+		const pointerClick = async (label, find) => {
+			const point = await until(label, () =>
+				evaluate(`(() => {const el=${find};if(!el||el.disabled)return null;el.scrollIntoView({block:'center'});const r=el.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`),
+			);
+			await page("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", clickCount: 1 });
+			await page("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", clickCount: 1 });
+		};
+		const buttonNamed = (text) => `[...document.querySelectorAll('.screen button')].find(el => el.textContent.trim() === ${JSON.stringify(text)})`;
+		const chipText = () => evaluate("document.querySelector('.task-sync')?.textContent ?? ''");
+		await evaluate("location.hash = '#/tasks/mine'");
+		await until("the Tasks page", () => evaluate("document.body.innerText.includes('Settle the plan')"));
+		await until("the sync chip", async () => (await chipText()).includes("Not synced yet"));
+		await pointerClick("Add task", buttonNamed("Add task"));
+		await pointerClick("the title field", "document.querySelector('.task-add input')");
+		await page("Input.insertText", { text: journeyTitle });
+		await pointerClick("Save", buttonNamed("Save"));
+		await until("the added task", () => evaluate(`[...document.querySelectorAll('.task-title-button')].some(el => el.textContent === ${JSON.stringify(journeyTitle)})`));
+		const added = await stored(taskStore);
+		if (added?.status !== "todo") failures.push(`tasks journey: the service did not store the added task: ${JSON.stringify(added)}`);
+		await pointerClick("the done checkbox", `document.querySelector('button[aria-label=${JSON.stringify(`Mark ${journeyTitle} done`)}]')`);
+		await until("the task leaves Mine", () => evaluate(`![...document.querySelectorAll('.task-title-button')].some(el => el.textContent === ${JSON.stringify(journeyTitle)})`));
+		if ((await stored(taskStore))?.status !== "done") failures.push("tasks journey: the service did not record the task as done");
+		await pointerClick("Sync now", buttonNamed("Sync now"));
+		await until("a finished sync", async () => /Synced \d+ (s|min) ago/u.test(await chipText()));
+		await page("Page.reload");
+		await until("the app after reload", () => evaluate("document.querySelector('.app') !== null"));
+		await evaluate("location.hash = '#/tasks/done'");
+		const doneRow = `[...document.querySelectorAll('.screen tbody tr')].find(row => row.querySelector('.task-title-button')?.textContent === ${JSON.stringify(journeyTitle)})`;
+		await until("the done task after sync and reload", () => evaluate(`!!(${doneRow})`));
+		const shownStatus = await evaluate(`(${doneRow}).querySelector('.status').textContent.trim()`);
+		if (shownStatus !== "done") failures.push(`tasks journey: after sync and reload the task shows ${shownStatus}`);
+		await evaluate("location.hash = '#/tasks/mine'");
+		await until("Mine after reload", () => evaluate("document.body.innerText.includes('Settle the plan')"));
+		if (await evaluate(`[...document.querySelectorAll('.task-title-button')].some(el => el.textContent === ${JSON.stringify(journeyTitle)})`))
+			failures.push("tasks journey: the done task is open again after sync and reload");
+		const [cached, hosted] = [await stored(join(stateDir, "tasks.json")), await stored(taskStore)];
+		if (cached?.status !== "done" || hosted?.status !== "done" || cached.id !== hosted.id)
+			failures.push(`tasks journey: stores differ after sync: cache ${JSON.stringify(cached?.status)}, service ${JSON.stringify(hosted?.status)}`);
+		if ((await readItems(taskStore)).length !== 1) failures.push("tasks journey: the service holds more than the one added task");
+		await check("tasks journey at 1280px");
+
+		// The Focus journey: the Tasks page opens on the Focus tab. Set a due date of today with the
+		// pointer, see the row move to "Due today", mark it done with the keyboard, sync and reload.
+		const focusTitle = "Focus journey task";
+		const storedFocus = async (file) => (await readItems(file)).find((item) => item.title === focusTitle);
+		const focusRow = `[...document.querySelectorAll('[data-focus-row]')].find(row => row.querySelector('.focus-title')?.textContent === ${JSON.stringify(focusTitle)})`;
+		const focusGroup = () => evaluate(`(${focusRow})?.closest('.focus-group')?.querySelector('h2')?.textContent ?? null`);
+		await evaluate("location.hash = '#/tasks'");
+		await until("the Focus tab by default", () => evaluate("document.querySelector('.tabs a[aria-current=\"page\"]')?.textContent === 'Focus' && document.querySelector('.focus') !== null"));
+		if (await evaluate("document.querySelectorAll('.task-head .stat').length") !== 4) failures.push("focus journey: the header does not show the four counts");
+		await pointerClick("Add task", buttonNamed("Add task"));
+		await pointerClick("the title field", "document.querySelector('.task-add input')");
+		await page("Input.insertText", { text: focusTitle });
+		await pointerClick("Save", buttonNamed("Save"));
+		await until("the added task under Next up", async () => (await focusGroup())?.startsWith("Next up"));
+		// At phone width the rows are cards, nothing overflows and the done control is 44 px.
+		await page("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+		await page("Emulation.setTouchEmulationEnabled", { enabled: true });
+		await until("focus cards at 390px", () => evaluate(`!!(${focusRow})?.classList.contains('stack-card')`));
+		await wait(300);
+		await check("focus tab at 390px");
+		await checkPhone("focus tab at 390px");
+		const smallFocus = await evaluate("[...document.querySelectorAll('.focus-check, .focus-title, .focus-group-toggle, .focus button.focus-chip, .task-head .button')].filter(el => { const r=el.getBoundingClientRect(); return r.width > 0 && (r.width < 44 || r.height < 44); }).map(el => el.outerHTML.slice(0,120))");
+		if (smallFocus.length) failures.push(`focus controls below 44px at 390px: ${JSON.stringify(smallFocus)}`);
+		if (await evaluate("getComputedStyle(document.querySelector('.task-head')).position") !== "sticky") failures.push("focus tab at 390px: the header row does not stay in view");
+		await page("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
+		await page("Emulation.setTouchEmulationEnabled", { enabled: false });
+		await until("focus rows at 1280px", () => evaluate(`!!(${focusRow}) && !(${focusRow}).classList.contains('stack-card')`));
+		await pointerClick("the Date menu of the row", `(${focusRow})?.querySelector('[data-focus-opener^="date:"]')`);
+		await pointerClick("Today in the date menu", "[...document.querySelectorAll('.focus-menu button')].find(el => el.textContent.trim() === 'Today')");
+		await until("the row under Due today", async () => (await focusGroup())?.startsWith("Due today"));
+		const today = `${part("year")}-${part("month")}-${part("day")}`;
+		const dated = await storedFocus(taskStore);
+		if (dated?.due !== today || dated?.dueAuthority !== "human") failures.push(`focus journey: the service did not store today as a confirmed date: ${JSON.stringify([dated?.due, dated?.dueAuthority])}`);
+		if (!await evaluate(`(${focusRow}).classList.contains('focus-cursor')`)) failures.push("focus journey: the row that was changed does not have the cursor");
+		// Drop, then Undo: the row leaves at once and comes back, and nothing is sent to the service.
+		const undoButton = "[...document.querySelectorAll('.focus-notice button')].find(el => el.textContent === 'Undo')";
+		await pointerClick("the More menu of the row", `(${focusRow})?.querySelector('[data-focus-opener^="more:"]')`);
+		const menuLayer = await evaluate("(() => {const menu=document.querySelector('.focus-menu');const r=menu.getBoundingClientRect();const top=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return menu.contains(top) && Number(getComputedStyle(menu).zIndex) > Number(getComputedStyle(document.documentElement).getPropertyValue('--z-fab'));})()");
+		if (!menuLayer) failures.push("focus journey: the row menu is not above the Actions button");
+		await pointerClick("Drop in the More menu", "[...document.querySelectorAll('.focus-menu button')].find(el => el.textContent.trim() === 'Drop')");
+		await until("the dropped row leaves the Focus tab", () => evaluate(`!(${focusRow})`));
+		await pointerClick("Undo", undoButton);
+		await until("the row is back after Undo", () => evaluate(`!!(${focusRow})`));
+		await wait(7_000);
+		const afterUndo = await storedFocus(taskStore);
+		if (afterUndo?.status !== "todo" || afterUndo?.outcome !== null) failures.push(`focus journey: Undo of a drop left a trace on the service: ${JSON.stringify([afterUndo?.status, afterUndo?.outcome])}`);
+		if (!await evaluate(`!!(${focusRow})`)) failures.push("focus journey: the row is gone 7 seconds after Undo");
+		// The row that came back has no cursor, so `x` does nothing until the user puts the cursor on a row.
+		const pressX = async () => {
+			await page("Input.dispatchKeyEvent", { type: "keyDown", key: "x", code: "KeyX", text: "x", windowsVirtualKeyCode: 88 });
+			await page("Input.dispatchKeyEvent", { type: "keyUp", key: "x", code: "KeyX", windowsVirtualKeyCode: 88 });
+		};
+		await pressX();
+		await wait(300);
+		if (!await evaluate(`!!(${focusRow})`)) failures.push("focus journey: x acted on a row with no cursor");
+		await pointerClick("the row, to put the cursor on it", `(${focusRow})?.querySelector('.focus-reason')`);
+		await until("the cursor on the row", () => evaluate(`(${focusRow}).classList.contains('focus-cursor')`));
+		// A real key press: `x` marks the row under the cursor done. The write is sent after 6 seconds.
+		await pressX();
+		await until("the row leaves the Focus tab", () => evaluate(`!(${focusRow})`));
+		if (!await evaluate(`!!(${undoButton})`)) failures.push("focus journey: no Undo control after done");
+		if ((await storedFocus(taskStore))?.status !== "todo") failures.push("focus journey: done was sent before the Undo time ended");
+		await wait(7_000);
+		if ((await storedFocus(taskStore))?.status !== "done") failures.push("focus journey: the service did not record the task as done 7 seconds after x");
+		if (await evaluate(`!!(${focusRow})`)) failures.push("focus journey: the done row came back");
+		await pointerClick("Sync now", buttonNamed("Sync now"));
+		await until("a finished sync", async () => /Synced \d+ (s|min) ago/u.test(await chipText()));
+		await page("Page.reload");
+		await until("the app after reload", () => evaluate("document.querySelector('.app') !== null"));
+		await evaluate("location.hash = '#/tasks'");
+		await until("the Focus tab after reload", () => evaluate("document.querySelector('.focus') !== null"));
+		if (await evaluate(`!!(${focusRow})`)) failures.push("focus journey: the done task is open again after sync and reload");
+		await evaluate("location.hash = '#/tasks/done'");
+		const focusDoneRow = `[...document.querySelectorAll('.screen tbody tr')].find(row => row.querySelector('.task-title-button')?.textContent === ${JSON.stringify(focusTitle)})`;
+		await until("the done task on the page after sync and reload", () => evaluate(`!!(${focusDoneRow})`));
+		const focusShown = await evaluate(`(${focusDoneRow}).querySelector('.status').textContent.trim()`);
+		if (focusShown !== "done") failures.push(`focus journey: after sync and reload the task shows ${focusShown}`);
+		const [focusCached, focusHosted] = [await storedFocus(join(stateDir, "tasks.json")), await storedFocus(taskStore)];
+		if (focusCached?.status !== "done" || focusHosted?.status !== "done" || focusCached.id !== focusHosted.id || focusCached.due !== today)
+			failures.push(`focus journey: stores differ after sync: cache ${JSON.stringify([focusCached?.status, focusCached?.due])}, service ${JSON.stringify([focusHosted?.status, focusHosted?.due])}`);
+		await check("focus journey at 1280px");
+	}
 	// Exercise the real Links API and disk store through the rendered explorer.
 	// All mutations stay in this script's disposable state directory.
 	for (const width of [1280, 390]) {
@@ -582,6 +734,7 @@ try {
 } finally {
 	reviewFixture?.closeAllConnections();
 	reviewFixture?.close();
+	await taskService?.close().catch(() => undefined);
 	for (const child of children) child.kill("SIGKILL");
 	await wait(200);
 	await rm(root, { recursive: true, force: true });
@@ -592,5 +745,5 @@ if (failures.length > 0) {
 	process.exit(1);
 }
 process.stdout.write(
-	"Harnessy app browser smoke passed: no CSP violation, console error or failed request, no <style> element, no overflow at 390 px, same-tab meeting review and browser history passed.\n",
+	"Harnessy app browser smoke passed: no CSP violation, console error or failed request, no <style> element, no overflow at 390 px, same-tab meeting review and browser history passed, a task added and marked done stayed done after sync and reload, and a task dated and marked done on the Focus tab stayed done after sync and reload.\n",
 );

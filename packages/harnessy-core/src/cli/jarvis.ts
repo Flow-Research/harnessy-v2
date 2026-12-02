@@ -32,7 +32,7 @@ import {
 import { JarvisConfigReader } from "../jarvis/config.ts";
 import { JarvisCredentialResolver } from "../jarvis/credentials.ts";
 import { JarvisDiagnostic } from "../jarvis/diagnostic.ts";
-import { meetingRouteRulesForInbox, runConfiguredFathomPoll } from "../jarvis/fathom/host.ts";
+import { meetingRouteRulesForInbox, RECORDER_ASSUMED_NOTICE, runConfiguredFathomPoll } from "../jarvis/fathom/host.ts";
 import { installFathomSchedule, planFathomSchedule } from "../jarvis/fathom/schedule.ts";
 import { inspectFathomStatus, listFathomInbox, planFathomImport } from "../jarvis/fathom/status.ts";
 import { resolveLifeOrchestratorSettings } from "../jarvis/life-orchestrator/config.ts";
@@ -49,7 +49,14 @@ import {
 } from "../jarvis/life-orchestrator/service.ts";
 import { JarvisParityReporter } from "../jarvis/parity-report.ts";
 import { JarvisPathResolver } from "../jarvis/paths.ts";
-import { defaultTasksFile, homeTasksSyncConfig } from "../jarvis/tasks/index.ts";
+import {
+	defaultTasksFile,
+	homeTasksSyncConfig,
+	type MeetingCaptureResult,
+	meetingOwnerNamesNotice,
+	renderMeetingNotePlan,
+	tasksSyncConfigPath,
+} from "../jarvis/tasks/index.ts";
 import { jarvisCalendarCommand } from "./calendar.ts";
 import { communityDraftCommand, communityReviewServeCommand } from "./community-draft.ts";
 import { jarvisTasksCommand } from "./jarvis-tasks.ts";
@@ -1045,12 +1052,21 @@ export const jarvisMeetingFathomImportPlanCommand = Command.make(
  * `~/.harnessy/portal/tasks.json`, queued for the VPS when sync is configured.
  * An unreadable sync configuration keeps follow-ups local rather than failing the poll.
  */
+/** "failed 2 (pending_full 1, tasks_full 1)": the reasons, with no note path and no title. */
+const failedText = (result: MeetingCaptureResult): string => {
+	if (result.failed === 0) return "";
+	const codes = new Map<string, number>();
+	for (const failure of result.failures) codes.set(failure.code, (codes.get(failure.code) ?? 0) + 1);
+	return `, failed ${result.failed} (${[...codes].map(([code, count]) => `${code} ${count}`).join(", ")})`;
+};
+
 const pollFollowupStore = () => {
 	const home = homedir();
 	const syncConfig = Result.try(() => homeTasksSyncConfig(home));
 	return {
 		tasksFile: process.env.HARNESSY_TASKS_FILE?.trim() || defaultTasksFile(home),
 		syncConfig: Result.isSuccess(syncConfig) ? syncConfig.success : undefined,
+		syncConfigFile: tasksSyncConfigPath(home),
 	};
 };
 
@@ -1061,10 +1077,26 @@ export const jarvisMeetingFathomPollCommand = Command.make(
 		sourceRoot: fathomSourceRootOption,
 		limit: communityLimitOption,
 		accounts: fathomAccountOption,
+		dryRun: Options.Boolean("dry-run").pipe(
+			Options.withDefault(false),
+			Options.withDescription(
+				"Fetch and extract, and write nothing: no inbox file, no note, no task and no queue entry. Print the follow-ups that a real pass would create.",
+			),
+		),
+		ownerNames: Options.String("owner-names").pipe(
+			Options.optional,
+			Options.withDescription(
+				'Comma-separated names that mean "me" in an owner field. Default: fathom.owner_names, then ownerNames in the tasks sync configuration, then HARNESSY_TASKS_OWNER_NAMES. The recorder of each meeting is added. The login name is used only when there is no other name.',
+			),
+		),
 		json: jsonOption,
 	},
-	({ target, sourceRoot, limit, accounts, json }) =>
+	({ target, sourceRoot, limit, accounts, dryRun, ownerNames, json }) =>
 		Effect.gen(function* () {
+			const names = (Option.getOrUndefined(ownerNames) ?? "")
+				.split(",")
+				.map((name) => name.trim())
+				.filter((name) => name.length > 0);
 			// Start a recent window with idempotent overlap. Ingest resumes any
 			// unfinished window with its saved filter before starting this new one.
 			const createdAfter = new Date(Date.now() - 72 * 60 * 60 * 1000).toISOString();
@@ -1086,7 +1118,8 @@ export const jarvisMeetingFathomPollCommand = Command.make(
 						limit,
 						createdAfter,
 						sourceRoot: config.meetingPublication.sourcePath,
-						followups: pollFollowupStore(),
+						followups: { ...pollFollowupStore(), ...(names.length === 0 ? {} : { ownerNames: names }) },
+						dryRun,
 						readApiKey: (resolvedConfig, resolvedPaths, account) =>
 							Effect.runPromise(
 								credentials
@@ -1098,7 +1131,27 @@ export const jarvisMeetingFathomPollCommand = Command.make(
 			});
 			const ok = result.results.every((receipt) => receipt.failure === null);
 			if (json) {
-				yield* Console.log(JSON.stringify({ command: "jarvis meeting fathom poll", ok, ...result }, null, 2));
+				yield* Console.log(
+					JSON.stringify({ command: "jarvis meeting fathom poll", ok, dryRun, ...result }, null, 2),
+				);
+			} else if (dryRun) {
+				// A dry run prints item titles. Run it by hand; the scheduled job never passes --dry-run.
+				yield* Console.log(`Fathom V2 poll (dry run, nothing written): ${result.accounts.join(", ")}`);
+				for (const receipt of result.results) {
+					yield* Console.log(
+						`${receipt.account}: fetched ${receipt.fetched}, new ${receipt.imported}, duplicates ${receipt.duplicates}${receipt.failure === null ? "" : `, failed (${receipt.failure.code})`}`,
+					);
+				}
+				yield* Console.log(`notes: would import ${result.importedNotes?.imported ?? 0}`);
+				const notice = meetingOwnerNamesNotice((result.plan ?? []).map((note) => note.ownerNamesSource));
+				if (notice !== null) yield* Console.log(notice);
+				if (result.recorderAssumed) yield* Console.log(RECORDER_ASSUMED_NOTICE);
+				for (const note of result.plan ?? [])
+					for (const line of renderMeetingNotePlan(note)) yield* Console.log(line);
+				if (result.pendingNotes > 0)
+					yield* Console.log(
+						`pending notes: ${result.pendingNotes} ${result.serviceCapable ? "would be captured first" : "wait for the task service"}`,
+					);
 			} else {
 				// One short line per fact: the LaunchAgent log keeps this output, never payloads.
 				yield* Console.log(`Fathom V2 poll: ${result.accounts.join(", ")}`);
@@ -1118,11 +1171,55 @@ export const jarvisMeetingFathomPollCommand = Command.make(
 				}
 				if (result.followups !== null)
 					yield* Console.log(
-						`follow-ups: created ${result.followups.created}, existing ${result.followups.existing}, queued ${result.followups.queued}${result.followups.failed === 0 ? "" : `, failed ${result.followups.failed}`}`,
+						`follow-ups: created ${result.followups.created}, existing ${result.followups.existing}, queued ${result.followups.queued}${failedText(result.followups)}${result.followups.duplicates === 0 ? "" : `, same as an action item ${result.followups.duplicates}`}${result.followups.suggestions.length === 0 ? "" : `, marked complete in Fathom and still open ${result.followups.suggestions.length} (nothing was closed)`}`,
 					);
+				if (result.pending !== null)
+					yield* Console.log(
+						`pending notes: captured ${result.pending.captured} (follow-ups created ${result.pending.result.created}${failedText(result.pending.result)}), still pending ${result.pending.remaining}`,
+					);
+				// A stuck note is named one time, in the pass that moves it to the stuck list.
+				if (result.pending?.updateFailed !== undefined)
+					yield* Console.log(
+						`the pending list could not be updated (${result.pending.updateFailed}); its notes stay for the next poll`,
+					);
+				for (const path of result.pending?.newlyStuck ?? [])
+					yield* Console.log(
+						`pending note is stuck (its file is gone or holds another note; run capture-note --apply on the note to capture it): ${path}`,
+					);
+				if (result.stuckNotes > 0 || result.stuckDropped > 0)
+					yield* Console.log(
+						`stuck notes: ${result.stuckNotes} kept in the pending list file${result.stuckDropped === 0 ? "" : `, ${result.stuckDropped} older entries dropped from the file`}`,
+					);
+				for (const moved of [result.followups?.pendingDamaged, result.pending?.result.pendingDamaged])
+					if (moved !== undefined)
+						yield* Console.log(
+							`the pending list was damaged; it was moved to ${moved} and a new list was started`,
+						);
+				if (result.recorderAssumed) yield* Console.log(RECORDER_ASSUMED_NOTICE);
+				if (!result.serviceCapable)
+					yield* Console.log(
+						`Next Steps wait for the task service (it does not offer meeting-next-steps): ${result.pendingNotes} ${result.pendingNotes === 1 ? "note" : "notes"} pending, action items captured as before`,
+					);
+				const notice = meetingOwnerNamesNotice([
+					...(result.followups?.ownerNamesSources ?? []),
+					...(result.pending?.result.ownerNamesSources ?? []),
+				]);
+				if (notice !== null) yield* Console.log(notice);
 				if (result.tasksSync !== null && result.tasksSync.state !== "skipped")
 					yield* Console.log(
-						`tasks sync: ${result.tasksSync.state}${result.tasksSync.state === "failed" ? ` (${result.tasksSync.code})` : ""}, queue ${result.tasksSync.remaining}`,
+						`tasks sync: ${result.tasksSync.state}${result.tasksSync.state === "failed" ? ` (${result.tasksSync.code})` : ""}, queue ${result.tasksSync.remaining}${
+							result.tasksSync.state === "synced" && result.tasksSync.rejected > 0
+								? `, rejected ${result.tasksSync.rejected} (see: harnessy jarvis tasks rejected list)`
+								: ""
+						}${
+							result.tasksSync.state === "synced" && result.tasksSync.heldBack !== undefined
+								? `, held back ${result.tasksSync.heldBack.count} (the task service lacks: ${result.tasksSync.heldBack.missing.join(", ")})`
+								: ""
+						}${
+							result.tasksSync.state === "synced" && result.tasksSync.safetyCopy !== undefined
+								? `, unsent local changes set aside in ${result.tasksSync.safetyCopy}`
+								: ""
+						}`,
 					);
 			}
 			if (!ok) yield* Effect.fail(new Error("Fathom poll failed for one or more accounts"));

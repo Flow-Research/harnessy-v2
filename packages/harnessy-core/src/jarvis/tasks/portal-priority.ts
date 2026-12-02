@@ -1,6 +1,7 @@
 import { applyPriorityBatch } from "./priority-apply.ts";
 import { TaskRefused, type TasksState } from "./store.ts";
 import {
+	applyQueuedLocally,
 	defaultQueuePath,
 	fetchTransport,
 	readQueue,
@@ -58,7 +59,8 @@ export async function savePortalPriority(
 			if (JSON.stringify(latest) === JSON.stringify(next)) return;
 			throw new TaskRefused("priority_saved_remotely_sync_required");
 		}
-		if (next !== current) state.installSnapshot(next);
+		// The service confirmed this content, so the cache has no unqueued change after the install.
+		if (next !== current) applyQueuedLocally(state, () => state.installSnapshot(next));
 	});
 	return "id" in edit ? next.items.find((t) => t.id.toLowerCase() === targetId) : undefined;
 }

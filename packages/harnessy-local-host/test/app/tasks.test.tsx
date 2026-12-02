@@ -194,7 +194,9 @@ it("checks off, adds and records outcomes through the session client, then refre
 	await act(async () => {
 		container.querySelector<HTMLFormElement>(".task-add")!.requestSubmit();
 	});
-	await waitFor(() => expect(calls).toContainEqual({ action: "add", title: "Write the note", priority: 0 }));
+	await waitFor(() =>
+		expect(calls).toContainEqual({ action: "add", id: expect.any(String), title: "Write the note", priority: 0 }),
+	);
 	await waitFor(() => expect(container.textContent).toContain("Write the note"));
 });
 

@@ -1,4 +1,6 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NodeServices } from "@effect/platform-node";
 import { Command } from "effect/cli";
@@ -231,6 +233,10 @@ describe("priority shadow", () => {
 		const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected network call"));
 		const output = vi.spyOn(console, "log").mockImplementation(() => {});
 		const before = readFileSync(`${dir}tasks.json`);
+		// The command reads owner names from the sync config. Point it at a file that does not exist.
+		vi.stubEnv("HARNESSY_TASKS_SYNC_CONFIG", `${dir}no-tasks-sync.json`);
+		vi.stubEnv("HARNESSY_TASKS_ENDPOINT", "");
+		vi.stubEnv("HARNESSY_TASKS_TOKEN_FILE", "");
 		try {
 			await Effect.runPromise(
 				Command.runWith(jarvisTasksCommand, { version: "test" })([
@@ -249,7 +255,64 @@ describe("priority shadow", () => {
 			expect(network).not.toHaveBeenCalled();
 			expect(readFileSync(`${dir}tasks.json`)).toEqual(before);
 		} finally {
+			vi.unstubAllEnvs();
 			network.mockRestore();
+			output.mockRestore();
+		}
+	});
+	it("reads owner names from the sync config when --owner-names gives no name", async () => {
+		const root = mkdtempSync(join(tmpdir(), "harnessy-task-priority-owners-"));
+		const file = join(root, "tasks.json");
+		const config = join(root, "tasks-sync.json");
+		writeFileSync(
+			config,
+			JSON.stringify({ endpoint: "http://127.0.0.1:1", tokenFile: join(root, "none"), ownerNames: ["Julian Duru"] }),
+		);
+		const output = vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.stubEnv("HARNESSY_TASKS_SYNC_CONFIG", join(root, "no-tasks-sync.json"));
+		vi.stubEnv("HARNESSY_TASKS_ENDPOINT", "");
+		vi.stubEnv("HARNESSY_TASKS_TOKEN_FILE", "");
+		vi.stubEnv("HARNESSY_TASKS_OWNER_NAMES", "");
+		vi.stubEnv("FLOW_USER", "");
+		vi.stubEnv("USER", "root");
+		const tasks = (args: ReadonlyArray<string>) =>
+			Effect.runPromise(
+				Command.runWith(jarvisTasksCommand, { version: "test" })(args).pipe(Effect.provide(NodeServices.layer)),
+			);
+		try {
+			await tasks(["add", "--tasks-file", file, "--title", "Mine", "--owner", "Julian Duru"]);
+			vi.stubEnv("HARNESSY_TASKS_SYNC_CONFIG", config);
+			for (const names of [[], ["--owner-names", ""], ["--owner-names", "  "], ["--owner-names", " , ,"]]) {
+				await tasks([
+					"priority",
+					"--tasks-file",
+					file,
+					"--at",
+					at.toISOString(),
+					"--view",
+					"mine",
+					"--json",
+					...names,
+				]);
+				const rows = JSON.parse(String(output.mock.calls.at(-1)?.[0])) as ReadonlyArray<{ mine: boolean }>;
+				expect([names, rows.map((row) => row.mine)]).toEqual([names, [true]]);
+			}
+			// A name in the option still wins over the config.
+			await tasks([
+				"priority",
+				"--tasks-file",
+				file,
+				"--at",
+				at.toISOString(),
+				"--view",
+				"mine",
+				"--json",
+				"--owner-names",
+				"Seyi",
+			]);
+			expect(JSON.parse(String(output.mock.calls.at(-1)?.[0]))).toEqual([]);
+		} finally {
+			vi.unstubAllEnvs();
 			output.mockRestore();
 		}
 	});

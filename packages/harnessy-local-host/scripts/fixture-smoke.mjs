@@ -279,6 +279,8 @@ const exactHostInventory = [
 	"dist/portal/sources.js",
 	"dist/portal/task-changes.d.ts",
 	"dist/portal/task-changes.js",
+	"dist/portal/tasks-sync-status.d.ts",
+	"dist/portal/tasks-sync-status.js",
 	"dist/portal/terminal.d.ts",
 	"dist/portal/terminal.js",
 	"dist/portal/token-store.d.ts",
