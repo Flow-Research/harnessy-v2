@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -530,9 +530,13 @@ describe("sendDigest", () => {
 		expect(JSON.parse(text)).toMatchObject({ version: 1 });
 		expect(text.endsWith("\n")).toBe(true);
 		// The file is replaced by a rename: the inode changes and the old content is never cut short.
+		// A second name keeps the old inode in use, so the file system cannot give its number to the new file.
+		const kept = join(mkdtempSync(join(tmpdir(), "harnessy-reminders-kept-")), "before.json");
+		linkSync(h.stateFile, kept);
 		const before = statSync(h.stateFile).ino;
 		await h.run("midday", lagos("13:00"));
 		expect(statSync(h.stateFile).ino).not.toBe(before);
+		expect(readFileSync(kept, "utf8")).toBe(text);
 		expect(Object.keys(h.entries())).toHaveLength(4);
 	});
 
