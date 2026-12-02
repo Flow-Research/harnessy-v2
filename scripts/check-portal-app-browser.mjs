@@ -390,7 +390,8 @@ try {
 		await check(`Links folder dialog at ${width}px`);
 		if (width === 390) await checkPhone("Links folder dialog");
 		await submitLinkDialog();
-		await until("saved folder", () => evaluate(`document.body.innerText.includes(${JSON.stringify(folder)}) && !document.querySelector('.link-dialog')`));
+		// The saved name reaches the page first in the screen-reader announcement, so wait for the refreshed tree row itself.
+		await until("saved folder", () => evaluate(`[...document.querySelectorAll('.link-folder-name')].some(el => el.textContent === ${JSON.stringify(folder)}) && !document.querySelector('.link-dialog')`));
 		await evaluate(`[...document.querySelectorAll('.link-folder-name')].find(el => el.textContent === ${JSON.stringify(folder)}).closest('button').click()`);
 		await clickLabel("New link or folder");
 		await clickLabel("Link…");
