@@ -2022,4 +2022,61 @@ describe("progress of a replay that another run or a later failure meets", () =>
 		expect(remote.read().items.find((item) => item.id === X)!.owner).toBe("Chidi");
 		expect(new TasksState(localFile).read()).toEqual(remote.read());
 	});
+
+	it("settles the confirmed entries when the pull after the replay fails", async () => {
+		const { localFile, config, remote, queuePath } = await setup("Ada");
+		let pulls = 0;
+		const posts: unknown[] = [];
+		const noPull: TasksTransport = {
+			request: async (request) => {
+				if (request.method === "POST") posts.push(request.body);
+				if (request.method === "GET" && request.path.startsWith("/v1/tasks") && ++pulls === 2)
+					throw new DOMException("The operation timed out.", "TimeoutError");
+				return fetchTransport.request(request);
+			},
+		};
+		await expect(syncTasks({ tasksFile: localFile, config, transport: noPull })).rejects.toMatchObject({
+			name: "TimeoutError",
+		});
+		expect(posts).toHaveLength(1);
+		expect(remote.read().items[0]!.owner).toBe("Ada");
+		expect(readQueue(queuePath).items).toEqual([]);
+		// Another client sets the owner. The next sync must not set it back.
+		remote.edit(X, { owner: "Seyi" });
+		expect(await syncTasks({ tasksFile: localFile, config })).toMatchObject({ replayed: 0, remaining: 0 });
+		expect(remote.read().items[0]!.owner).toBe("Seyi");
+		expect(new TasksState(localFile).read()).toEqual(remote.read());
+	});
+
+	it("settles the replayed entries when the pull after a direct mutation is refused", async () => {
+		const { localFile, config, remote, queuePath } = await setup("Ada");
+		let pulls = 0;
+		const refusedPull: TasksTransport = {
+			request: async (request) => {
+				if (request.method === "GET" && request.path.startsWith("/v1/tasks") && ++pulls === 2)
+					return { status: 401, body: { ok: false, error: "unauthorized" } };
+				return fetchTransport.request(request);
+			},
+		};
+		await expect(
+			applyMutation({
+				tasksFile: localFile,
+				config,
+				transport: refusedPull,
+				mutation: { op: "add", fields: { id: Y, title: "Y" } },
+				applyLocal: () => {
+					throw new Error("unexpected local fallback");
+				},
+			}),
+		).rejects.toMatchObject({ code: "unauthorized" });
+		// The service holds both changes, and neither is in the queue.
+		expect(remote.read().items.map((item) => [item.id, item.owner])).toEqual([
+			[X, "Ada"],
+			[Y, null],
+		]);
+		expect(readQueue(queuePath).items).toEqual([]);
+		remote.edit(X, { owner: "Seyi" });
+		expect(await syncTasks({ tasksFile: localFile, config })).toMatchObject({ replayed: 0, remaining: 0 });
+		expect(remote.read().items[0]!.owner).toBe("Seyi");
+	});
 });

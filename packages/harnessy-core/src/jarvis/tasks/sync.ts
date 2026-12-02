@@ -1255,17 +1255,25 @@ export const syncTasks = async (input: {
 		settleProgress(state, queuePath, replay);
 		throw replay.stopped.error;
 	}
+	// The service has answered the replayed entries. When the pull or the install of its snapshot fails,
+	// they still leave the queue: the next sync must not send a confirmed change a second time.
+	const settleAndThrow = (error: unknown): never => {
+		settleProgress(state, queuePath, replay);
+		throw error;
+	};
 	const revisionBeforePull = state.read().revision;
-	const latest = await getStore(transport, input.config, token);
-	const committed = commitReplay(
-		state,
-		queuePath,
-		{ version: 1, revision: latest.revision, items: latest.items },
-		revisionBeforePull,
-		replay.replayed,
-		replay.rejected,
-		replay.aliases,
-	);
+	const latest = await getStore(transport, input.config, token).catch(settleAndThrow);
+	const committed = Result.try(() =>
+		commitReplay(
+			state,
+			queuePath,
+			{ version: 1, revision: latest.revision, items: latest.items },
+			revisionBeforePull,
+			replay.replayed,
+			replay.rejected,
+			replay.aliases,
+		),
+	).pipe(Result.getOrElse(settleAndThrow));
 	const remaining = readQueue(queuePath).items.length;
 	return {
 		ok: true,
@@ -1365,19 +1373,24 @@ export const applyMutation = async (input: {
 							return undefined;
 						},
 					);
-				const latest = (await pull()) ?? (await pull());
+				// A refused pull, or a snapshot that cannot be installed, still settles the replayed entries.
+				const latest = await pull()
+					.then((store) => store ?? pull())
+					.catch(fail);
 				// Without a snapshot the replayed entries still leave the queue, so that the next sync does not
 				// send them after this mutation.
-				const committed = commitReplay(
-					state,
-					queuePath,
-					latest,
-					revisionBeforePull,
-					replay.replayed,
-					replay.rejected,
-					replay.aliases,
-					input.mutation,
-				);
+				const committed = Result.try(() =>
+					commitReplay(
+						state,
+						queuePath,
+						latest,
+						revisionBeforePull,
+						replay.replayed,
+						replay.rejected,
+						replay.aliases,
+						input.mutation,
+					),
+				).pipe(Result.getOrElse(fail));
 				return {
 					revision: applied.revision,
 					result: applied.body,

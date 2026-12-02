@@ -456,6 +456,8 @@ export const captureMeetingFollowups = (
 			const owed = listedEntry?.queueOwed ?? [];
 			/** The ids of the queue entry of this pass, from the local write until the queue write is done. */
 			let unqueued: ReadonlyArray<string> = [];
+			/** The owed ids that this pass has not queued. A pass with the older shape queues only a part. */
+			let stillOwed: ReadonlyArray<string> = owed;
 			const capture = () => {
 				const result = applyMeetingFollowupBatch(state, batch);
 				// Queue only what this pass created, and what an earlier pass created and could not queue; the
@@ -467,6 +469,7 @@ export const captureMeetingFollowups = (
 						unqueued = items.map((item) => item.id);
 						enqueueMutation(queuePath, { op: "ingestMeeting", batch: { ...batch, items } }, state);
 						unqueued = [];
+						stillOwed = owed.filter((id) => !items.some((item) => item.id === id));
 						queued += 1;
 					}
 				}
@@ -483,16 +486,19 @@ export const captureMeetingFollowups = (
 				});
 				// The local write is done and the queue write is not. The next pass creates nothing for this
 				// note, so its entry in the list keeps the ids that the queue still needs.
-				const ids = unqueued;
-				if (ids.length > 0 && listedEntry !== undefined)
+				const ids = [...new Set([...stillOwed, ...unqueued])];
+				if (unqueued.length > 0 && listedEntry !== undefined)
 					Result.try(() =>
 						updateMeetingPending(state, options.tasksFile, (list) => withQueueOwed(list, note, ids)),
 					);
 				continue;
 			}
-			// The owed ids are in the queue now. An entry that stays in the list must not queue them again.
-			if (owed.length > 0)
-				Result.try(() => updateMeetingPending(state, options.tasksFile, (list) => withQueueOwed(list, note, [])));
+			// The owed ids that are in the queue now leave the entry, so that an entry that stays in the list
+			// does not queue them again. The ids that this pass did not queue stay owed.
+			if (stillOwed.length !== owed.length) {
+				const rest = stillOwed;
+				Result.try(() => updateMeetingPending(state, options.tasksFile, (list) => withQueueOwed(list, note, rest)));
+			}
 			created += applied.success.created;
 			existing += applied.success.existing;
 		}

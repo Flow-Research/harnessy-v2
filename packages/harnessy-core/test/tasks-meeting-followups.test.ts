@@ -1245,6 +1245,41 @@ describe("Next Steps follow-ups before the task service is upgraded", () => {
 		expect(readQueue(defaultQueuePath(tasksFile)).items).toEqual([]);
 	});
 
+	it("keeps the owed ids that a deferred pass did not queue", async () => {
+		const { root, remoteFile, tasksFile, syncConfig } = await setup();
+		const state = new TasksState(tasksFile);
+		expect(
+			captureMeetingFollowups([both(root)], { tasksFile, syncConfig, ownerNames: ME, serviceCapable: false }),
+		).toMatchObject({ created: 2, queued: 1, deferred: 1 });
+		expect(await flushTasksQueue({ tasksFile, syncConfig, transport: oldService([]) })).toMatchObject({
+			state: "synced",
+		});
+		const readNote = () => both(root);
+		// The full capture stores the Next Steps items, and its queue write fails.
+		captureMeetingPending(
+			{ tasksFile, syncConfig, ownerNames: ME, queuePath: join(syncConfig.tokenFile, "queue.json") },
+			readNote,
+		);
+		const summaryIds = state
+			.read()
+			.items.filter((item) => item.captureKind === "summary")
+			.map((item) => item.id);
+		expect(readMeetingPending(tasksFile)).toMatchObject([{ queueOwed: summaryIds }]);
+		// The service gives no answer, so this pass uses the older shape. It queues no Next Steps item.
+		expect(
+			captureMeetingFollowups([both(root)], { tasksFile, syncConfig, ownerNames: ME, serviceCapable: false }),
+		).toMatchObject({ created: 0, failed: 0 });
+		expect(readMeetingPending(tasksFile)).toMatchObject([{ queueOwed: summaryIds }]);
+		// The later full capture creates nothing and still queues them.
+		expect(captureMeetingPending({ tasksFile, syncConfig, ownerNames: ME }, readNote)).toMatchObject({
+			captured: 1,
+			remaining: 0,
+			result: { created: 0, queued: 1, failed: 0 },
+		});
+		expect(await flushTasksQueue({ tasksFile, syncConfig })).toMatchObject({ state: "synced", remaining: 0 });
+		expect(new TasksState(remoteFile).read().items.filter((item) => item.captureKind === "summary")).toHaveLength(4);
+	});
+
 	it("reads a pending list from before the queue mark, and drops a mark that is not a list of ids", async () => {
 		const { root, tasksFile } = await setup();
 		const entry = {

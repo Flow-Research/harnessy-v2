@@ -64,6 +64,11 @@ export interface RunLifeDailyOptions {
 	readonly publish?: boolean;
 	readonly force?: boolean;
 	readonly maximumOutputBytes?: number;
+	/**
+	 * False to make one provider attempt only. Default true: a provider timeout gets one more attempt.
+	 * A caller that ends the run after a fixed time turns it off when a second attempt cannot fit.
+	 */
+	readonly providerRetry?: boolean;
 	readonly nativePreview?: NativeLifePreviewOptions;
 	/** Isolated host injection; the CLI never accepts a provider implementation. */
 	readonly draftProvider?: LifeDraftProvider;
@@ -649,7 +654,11 @@ export const runLifeDaily = (
 									let preview = yield* runCompatibilityCommand(runner, previewCommand);
 									// One more attempt, only for a provider timeout. Preview mode writes nothing
 									// but the reserved output file, which is emptied again before the second attempt.
-									if (preview.status === "failed" && providerTimedOut(preview.stderr)) {
+									if (
+										options.providerRetry !== false &&
+										preview.status === "failed" &&
+										providerTimedOut(preview.stderr)
+									) {
 										yield* Console.error(
 											"Daily brief: provider attempt 1 of 2 timed out; attempt 2 starts now and is the last.",
 										);

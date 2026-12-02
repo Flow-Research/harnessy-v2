@@ -102,7 +102,7 @@ const timeoutStderr = [
 
 const retryLine = "Daily brief: provider attempt 1 of 2 timed out; attempt 2 starts now and is the last.";
 
-const retrySetup = (failures: number, stderr: string) => {
+const retrySetup = (failures: number, stderr: string, providerRetry?: boolean) => {
 	const root = makeRoot();
 	const project = join(root, "project");
 	const scripts = join(root, "compatibility");
@@ -119,7 +119,10 @@ const retrySetup = (failures: number, stderr: string) => {
 	const logged = vi.spyOn(globalThis.console, "error").mockImplementation(() => undefined);
 	const run = () =>
 		Effect.runPromise(
-			runLifeDaily(settings, { now }).pipe(Effect.provide(CommandRunner.layer), Effect.provide(NodeServices.layer)),
+			runLifeDaily(settings, { now, ...(providerRetry === undefined ? {} : { providerRetry }) }).pipe(
+				Effect.provide(CommandRunner.layer),
+				Effect.provide(NodeServices.layer),
+			),
 		);
 	const attempts = (name: string) => {
 		const path = join(settings.paths.lifeDirectory, name);
@@ -171,6 +174,16 @@ describe("Life Orchestrator daily provider timeout retry", () => {
 		} finally {
 			ledger.close();
 		}
+	});
+
+	it("does not retry a timeout when the caller turns the retry off", async () => {
+		const { logged, run, attempts, leftovers } = retrySetup(1, timeoutStderr, false);
+
+		await expect(run()).rejects.toThrow(`Daily preview compatibility adapter failed: ${timeoutStderr.trim()}`);
+		expect(attempts("preview-attempts")).toBe(1);
+		expect(attempts("publish-attempts")).toBe(0);
+		expect(leftovers()).toEqual([]);
+		expect(logged).not.toHaveBeenCalled();
 	});
 
 	it.each([

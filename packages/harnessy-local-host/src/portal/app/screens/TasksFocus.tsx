@@ -77,10 +77,12 @@ const FOCUS_UNSENT = "Your other change was not sent.";
  *   already on its way have an answer, and to false when one of them was refused.
  * - When the page is hidden or closed, or the Tasks screen goes away, the held commit is sent with
  *   `leave`, which must not need the page to stay open.
- * - One rule of order for the Undo time, a hidden page and `flush`: a commit is sent only after each
- *   commit that is already on its way was accepted. When one of them is refused, the commit is not
- *   sent: its row comes back and its `unsent` is called. On a hidden page the commit follows the
- *   answer of the earlier one, so it goes with `leave` as soon as that one is accepted.
+ * - One rule of order for the Undo time and `flush`, while the page is alive: a commit is sent only
+ *   after each commit that is already on its way was accepted. When one of them is refused, the commit
+ *   is not sent: its row comes back and its `unsent` is called.
+ * - A commit that goes with `leave` does not wait for an earlier one: a page that closes runs no later
+ *   step, so a commit that waits there is lost. When the user comes back, the rule of order applies
+ *   again to each later commit.
  *
  * `send` and `leave` must resolve only after the list was read again. `hidden` is the held row and
  * each row whose write is on its way: a row is in it from the moment its commit is held until the
@@ -121,12 +123,17 @@ export const usePendingCommit = (
 		});
 	/** Each commit that is sent and has no answer yet. `flush` waits for all of them. */
 	const flying = useRef(new Set<Promise<boolean>>());
-	const deliver = (commit: PendingCommit, run: (body: Body) => Promise<boolean>): Promise<boolean> => {
+	const deliver = (
+		commit: PendingCommit,
+		run: (body: Body) => Promise<boolean>,
+		/** True when the page is hidden or goes away: the write starts now, also behind an earlier commit. */
+		leaving = false,
+	): Promise<boolean> => {
 		const earlier = [...flying.current];
 		const go = () => run(commit.body).catch(() => false);
-		// With nothing on its way the write starts now: a page that closes runs no later step.
+		// With nothing on its way the write starts now, with no later step.
 		const answer =
-			earlier.length === 0
+			leaving || earlier.length === 0
 				? go()
 				: Promise.all(earlier).then((saved) => {
 						if (!saved.includes(false)) return go();
@@ -155,7 +162,7 @@ export const usePendingCommit = (
 			if (commit === null) return;
 			const run = leaver.current;
 			if (run === undefined) settled(commit.id);
-			else void deliver(commit, run);
+			else void deliver(commit, run, true);
 		};
 		const hidden = () => {
 			if (document.visibilityState === "hidden") left();
