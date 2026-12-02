@@ -239,6 +239,21 @@ describe("dependency resolution security contract", () => {
 		);
 	});
 
+	it("accepts a root override that Bun hoists and rejects a hoisted copy that differs", () => {
+		const files = dependencyContractFiles();
+		const manifest = JSON.parse(files.get("executor/package.json"));
+		manifest.overrides.ws = "8.21.3";
+		files.set("executor/package.json", JSON.stringify(manifest));
+		const hoisted = files.get("executor/bun.lock").replace('    "miniflare/ws": ["ws@8.21.0", "", {}],\n', "");
+		files.set("executor/bun.lock", hoisted);
+		assert.deepEqual(checkDependencyResolutionContract(files), []);
+		files.set("executor/bun.lock", hoisted.replace('["ws@8.21.3"', '["ws@8.21.4"'));
+		assert.deepEqual(
+			new Set(checkDependencyResolutionContract(files).map((finding) => finding.rule)),
+			new Set(["incoherent-cloudflare-owner-lock"]),
+		);
+	});
+
 	it("rejects an incoherent Cloudflare owner lock", () => {
 		const files = dependencyContractFiles();
 		files.set("executor/bun.lock", files.get("executor/bun.lock").replace("sharp@0.35.4", "sharp@0.35.2"));

@@ -310,7 +310,11 @@ export const checkDependencyResolutionContract = (files) => {
 				executorManifest?.overrides?.miniflare?.[packageName] ??
 				executorManifest?.overrides?.[packageName] ??
 				bunDependencyVersion(miniflareLine, packageName);
-			const nestedLine = bunEntryLine(executorLock, packageName === "sharp" ? packageName : `miniflare/${packageName}`);
+			// Bun writes no nested entry when Miniflare's copy equals the hoisted one, so the hoisted entry is the resolution.
+			const nestedLine =
+				packageName === "sharp"
+					? bunEntryLine(executorLock, packageName)
+					: (bunEntryLine(executorLock, `miniflare/${packageName}`) ?? bunEntryLine(executorLock, packageName));
 			if (!isExactSafeVersion(dependencyVersion, vulnerableRange)) {
 				findings.push({ rule: "unsafe-executor-owner-dependency", path: executorLockPath, line: 1 });
 			}
