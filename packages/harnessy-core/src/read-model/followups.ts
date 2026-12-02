@@ -87,6 +87,10 @@ export const taskId = (kind: TaskSourceKind, path: string, text: string, occurre
 		.digest("hex");
 
 /** The lines of the section under the first heading that matches `title`, with their 1-based numbers. */
+/** A task is the user's own when it has no owner or its owner contains one of the user's names. */
+export const taskIsMine = (owner: string | null, ownerNames: ReadonlyArray<string>): boolean =>
+	owner === null || ownerNames.some((name) => name !== "" && owner.toLowerCase().includes(name.toLowerCase()));
+
 const section = (
 	text: string,
 	title: RegExp,
@@ -410,7 +414,7 @@ export const readTasks = (options: TaskReadOptions): TileResult<TaskListData> =>
 					owner,
 					due: task.due,
 					project: file.project,
-					mine: owner === null || owners.some((name) => owner.toLowerCase().includes(name)),
+					mine: taskIsMine(owner, owners),
 					raw: task.raw,
 					sourceChanged: false,
 					previousTitle: null,

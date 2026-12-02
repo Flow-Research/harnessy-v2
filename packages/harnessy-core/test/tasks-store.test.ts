@@ -805,6 +805,51 @@ describe("mergeTasks", () => {
 		expect(merged.tasks.map((item) => item.title)).toEqual(["Zulu", "Alpha"]);
 	});
 
+	it("takes mine from the stored owner when a stored task still matches a derived row", () => {
+		const { state } = stateFile("merge-owner");
+		const path = "/tmp/reminders.md";
+		const stored = state.ingest(
+			candidatesFromExtracted(
+				"reminders",
+				[{ title: "Send the notes", status: "todo", owner: null, due: null, line: 3, raw: false }],
+				"reminders.md",
+			),
+			{ kind: "reminders", path, displayRef: "reminders.md", briefDate: null },
+		).items[0]!;
+		const derived: TaskListData = {
+			tasks: [
+				task({
+					id: "c".repeat(64),
+					title: "Send the notes",
+					mine: true,
+					source: {
+						kind: "reminders",
+						path,
+						line: 3,
+						revision: "2026-11-27T05:00:00.000Z",
+						displayRef: "reminders.md",
+					},
+				}),
+			],
+			sources: [],
+			omitted: 0,
+			projectsTruncated: false,
+		};
+		const merge = () =>
+			mergeTasks({
+				derived,
+				store: state.read(),
+				today: "2026-11-27",
+				now: new Date("2026-11-27T13:00:00.000Z"),
+				ownerNames: ["Julian"],
+			}).tasks;
+		expect(merge()).toMatchObject([{ id: stored.id, inStore: true, owner: null, mine: true }]);
+		state.edit(stored.id, { owner: "Ada" });
+		expect(merge()).toMatchObject([{ id: stored.id, inStore: true, owner: "Ada", mine: false }]);
+		state.edit(stored.id, { owner: "Julian D" });
+		expect(merge()).toMatchObject([{ id: stored.id, inStore: true, owner: "Julian D", mine: true }]);
+	});
+
 	it("still lists a closed register item so reorder can name every stored id", () => {
 		const { state } = stateFile("merge-closed-register");
 		const added = state.add({ title: "Open native", priority: 1 });

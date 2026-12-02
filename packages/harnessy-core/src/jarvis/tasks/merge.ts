@@ -6,6 +6,7 @@
  * `other`.
  */
 import type { TaskData, TaskListData } from "../../read-model/app-schemas.ts";
+import { taskIsMine } from "../../read-model/followups.ts";
 import { type StoredTask, TASKS_MAX, type TasksStore, taskFingerprint } from "./store.ts";
 
 const derivedFingerprint = (task: TaskData, occurrence: number): string => {
@@ -40,13 +41,20 @@ const storedFields = (item: StoredTask) => ({
 	captureKind: item.captureKind,
 });
 
-const overlay = (derived: TaskData, stored: StoredTask, group: "primary" | "other"): TaskData => ({
+const overlay = (
+	derived: TaskData,
+	stored: StoredTask,
+	ownerNames: ReadonlyArray<string>,
+	group: "primary" | "other",
+): TaskData => ({
 	...derived,
 	...storedFields(stored),
 	id: stored.id,
 	title: stored.title,
 	status: stored.status,
 	owner: stored.owner,
+	// The stored owner replaces the derived one, so the derived flag no longer applies.
+	mine: taskIsMine(stored.owner, ownerNames),
 	due: stored.due,
 	project: stored.project ?? derived.project,
 	priority: stored.priority,
@@ -75,15 +83,14 @@ const fromStoreOnly = (
 	ownerNames: ReadonlyArray<string>,
 	group: "primary" | "other",
 ): TaskData => {
-	const owner = item.owner;
 	return {
 		id: item.id,
 		title: item.title,
 		status: item.status,
-		owner,
+		owner: item.owner,
 		due: item.due,
 		project: item.project,
-		mine: owner === null || ownerNames.some((name) => owner.toLowerCase().includes(name.toLowerCase())),
+		mine: taskIsMine(item.owner, ownerNames),
 		raw: false,
 		sourceChanged: false,
 		previousTitle: null,
@@ -157,7 +164,7 @@ export const mergeTasks = (options: MergeTasksOptions): TaskListData => {
 			continue;
 		}
 		used.add(stored.id);
-		push(overlay(derived, stored, groupOfDerived(task)));
+		push(overlay(derived, stored, options.ownerNames, groupOfDerived(task)));
 	}
 	for (const item of options.store.items) {
 		if (used.has(item.id)) continue;
