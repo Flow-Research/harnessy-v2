@@ -176,7 +176,7 @@ export const usePendingCommit = (
 	useEffect(() => {
 		const left = () => {
 			// A commit that waits for an earlier one would start in a later step, which a closed page does not run.
-			for (const rush of [...waiting.current]) rush();
+			for (const rush of waiting.current) rush();
 			const commit = take();
 			if (commit === null) return;
 			const run = leaver.current;
