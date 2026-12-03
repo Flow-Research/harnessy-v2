@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import process from "node:process";
 
 import * as Cause from "effect/Cause";
+import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
@@ -63,6 +64,11 @@ export interface RunLifeDailyOptions {
 	readonly publish?: boolean;
 	readonly force?: boolean;
 	readonly maximumOutputBytes?: number;
+	/**
+	 * False to make one provider attempt only. Default true: a provider timeout gets one more attempt.
+	 * A caller that ends the run after a fixed time turns it off when a second attempt cannot fit.
+	 */
+	readonly providerRetry?: boolean;
 	readonly nativePreview?: NativeLifePreviewOptions;
 	/** Isolated host injection; the CLI never accepts a provider implementation. */
 	readonly draftProvider?: LifeDraftProvider;
@@ -159,6 +165,16 @@ const commandFailure = (label: string, detail: string) =>
 		code: "compatibility_failed",
 		message: `${label} compatibility adapter failed${detail.trim().length === 0 ? "." : `: ${detail.trim()}`}`,
 	});
+
+/**
+ * True only when every provider failure that the shared AI runner reported
+ * (`<provider> failed: <type> - ...`) is a timeout. Other failure types
+ * (authentication, refusal, quota, CLI error) and output without such a line are not a timeout.
+ */
+const providerTimedOut = (stderr: string): boolean => {
+	const types = [...stderr.matchAll(/^(?!auto )[a-z]+ failed: ([a-z_]+) - /gmu)].map((match) => match[1]);
+	return types.length > 0 && types.every((type) => type === "timeout");
+};
 
 type CompatibilityRunner = {
 	readonly run: (command: ExternalCommand) => Effect.Effect<CommandRunResult, HarnessError>;
@@ -619,7 +635,7 @@ export const runLifeDaily = (
 										}),
 								});
 								draft = yield* Effect.gen(function* () {
-									const preview = yield* runCompatibilityCommand(runner, {
+									const previewCommand = {
 										id: `${runId}:preview`,
 										label: "Daily brief preview",
 										executable: "python3",
@@ -634,7 +650,32 @@ export const runLifeDaily = (
 										],
 										cwd: settings.paths.projectRoot,
 										env: lifeProviderEnvironment(settings),
-									});
+									};
+									let preview = yield* runCompatibilityCommand(runner, previewCommand);
+									// One more attempt, only for a provider timeout. Preview mode writes nothing
+									// but the reserved output file, which is emptied again before the second attempt.
+									if (
+										options.providerRetry !== false &&
+										preview.status === "failed" &&
+										providerTimedOut(preview.stderr)
+									) {
+										yield* Console.error(
+											"Daily brief: provider attempt 1 of 2 timed out; attempt 2 starts now and is the last.",
+										);
+										yield* Effect.try({
+											try: () => writeFileSync(generatedPath, "", { mode: 0o600 }),
+											catch: (cause) =>
+												new LifeOrchestratorError({
+													code: "artifact_invalid",
+													message: "Unable to reserve the bounded daily output file.",
+													cause,
+												}),
+										});
+										preview = yield* runCompatibilityCommand(runner, {
+											...previewCommand,
+											id: `${runId}:preview:retry`,
+										});
+									}
 									if (preview.status === "failed")
 										return yield* Effect.fail(
 											commandFailure("Daily preview", preview.stderr || preview.error || ""),

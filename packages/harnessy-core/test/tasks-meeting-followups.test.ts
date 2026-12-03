@@ -1198,6 +1198,157 @@ describe("Next Steps follow-ups before the task service is upgraded", () => {
 		expect(state.read().items).toHaveLength(7);
 	});
 
+	it("queues the follow-ups of a pending note on the next pass when the first queue write failed", async () => {
+		const { root, remoteFile, tasksFile, syncConfig } = await setup();
+		const state = new TasksState(tasksFile);
+		const transport = oldService([]);
+		expect(
+			captureMeetingFollowups([both(root)], { tasksFile, syncConfig, ownerNames: ME, serviceCapable: false }),
+		).toMatchObject({ created: 2, queued: 1, deferred: 1 });
+		expect(await flushTasksQueue({ tasksFile, syncConfig, transport })).toMatchObject({ state: "synced" });
+		const readNote = () => both(root);
+		// The queue file cannot be written: its directory is a file. The local write is done before that.
+		const broken = captureMeetingPending(
+			{ tasksFile, syncConfig, ownerNames: ME, queuePath: join(syncConfig.tokenFile, "queue.json") },
+			readNote,
+		);
+		expect(broken).toMatchObject({ captured: 0, remaining: 1, result: { queued: 0, failed: 1 } });
+		const summaryIds = state
+			.read()
+			.items.filter((item) => item.captureKind === "summary")
+			.map((item) => item.id);
+		expect(summaryIds).toHaveLength(4);
+		expect(readQueue(defaultQueuePath(tasksFile)).items).toEqual([]);
+		// The entry says which stored follow-ups have no queue entry. It holds ids, and no meeting text.
+		expect(readMeetingPending(tasksFile)).toMatchObject([{ path: both(root).path, queueOwed: summaryIds }]);
+		expect(readFileSync(meetingPendingPath(tasksFile), "utf8")).not.toMatch(/pilot|Register|signed|supplier/u);
+		// The next pass creates nothing, and it still queues the follow-ups that the failed pass stored.
+		const retried = captureMeetingPending({ tasksFile, syncConfig, ownerNames: ME }, readNote);
+		expect(retried).toMatchObject({ captured: 1, remaining: 0, result: { created: 0, queued: 1, failed: 0 } });
+		const queued = readQueue(defaultQueuePath(tasksFile)).items;
+		expect(queued).toHaveLength(1);
+		expect(queued[0]).toMatchObject({ op: "ingestMeeting" });
+		expect(
+			(queued[0] as { batch: { items: ReadonlyArray<{ id: string }> } }).batch.items.map((item) => item.id),
+		).toEqual(summaryIds);
+		expect(await flushTasksQueue({ tasksFile, syncConfig })).toMatchObject({ state: "synced", remaining: 0 });
+		expect(new TasksState(remoteFile).read().items.filter((item) => item.captureKind === "summary")).toHaveLength(4);
+		// Nothing is queued a second time.
+		expect(captureMeetingPending({ tasksFile, syncConfig, ownerNames: ME }, readNote)).toMatchObject({
+			captured: 0,
+			result: { queued: 0 },
+		});
+		expect(captureMeetingFollowups([both(root)], { tasksFile, syncConfig, ownerNames: ME })).toMatchObject({
+			created: 0,
+			queued: 0,
+		});
+		expect(readQueue(defaultQueuePath(tasksFile)).items).toEqual([]);
+	});
+
+	it("keeps the owed ids that a deferred pass did not queue", async () => {
+		const { root, remoteFile, tasksFile, syncConfig } = await setup();
+		const state = new TasksState(tasksFile);
+		expect(
+			captureMeetingFollowups([both(root)], { tasksFile, syncConfig, ownerNames: ME, serviceCapable: false }),
+		).toMatchObject({ created: 2, queued: 1, deferred: 1 });
+		expect(await flushTasksQueue({ tasksFile, syncConfig, transport: oldService([]) })).toMatchObject({
+			state: "synced",
+		});
+		const readNote = () => both(root);
+		// The full capture stores the Next Steps items, and its queue write fails.
+		captureMeetingPending(
+			{ tasksFile, syncConfig, ownerNames: ME, queuePath: join(syncConfig.tokenFile, "queue.json") },
+			readNote,
+		);
+		const summaryIds = state
+			.read()
+			.items.filter((item) => item.captureKind === "summary")
+			.map((item) => item.id);
+		expect(readMeetingPending(tasksFile)).toMatchObject([{ queueOwed: summaryIds }]);
+		// The service gives no answer, so this pass uses the older shape. It queues no Next Steps item.
+		expect(
+			captureMeetingFollowups([both(root)], { tasksFile, syncConfig, ownerNames: ME, serviceCapable: false }),
+		).toMatchObject({ created: 0, failed: 0 });
+		expect(readMeetingPending(tasksFile)).toMatchObject([{ queueOwed: summaryIds }]);
+		// The later full capture creates nothing and still queues them.
+		expect(captureMeetingPending({ tasksFile, syncConfig, ownerNames: ME }, readNote)).toMatchObject({
+			captured: 1,
+			remaining: 0,
+			result: { created: 0, queued: 1, failed: 0 },
+		});
+		expect(await flushTasksQueue({ tasksFile, syncConfig })).toMatchObject({ state: "synced", remaining: 0 });
+		expect(new TasksState(remoteFile).read().items.filter((item) => item.captureKind === "summary")).toHaveLength(4);
+	});
+
+	it("keeps the entry and its owed ids when a pass runs with no sync", async () => {
+		const { root, remoteFile, tasksFile, syncConfig } = await setup();
+		const state = new TasksState(tasksFile);
+		captureMeetingFollowups([both(root)], { tasksFile, syncConfig, ownerNames: ME, serviceCapable: false });
+		await flushTasksQueue({ tasksFile, syncConfig, transport: oldService([]) });
+		const readNote = () => both(root);
+		// The full capture stores the Next Steps items, and its queue write fails.
+		captureMeetingPending(
+			{ tasksFile, syncConfig, ownerNames: ME, queuePath: join(syncConfig.tokenFile, "queue.json") },
+			readNote,
+		);
+		const summaryIds = state
+			.read()
+			.items.filter((item) => item.captureKind === "summary")
+			.map((item) => item.id);
+		expect(readMeetingPending(tasksFile)).toMatchObject([{ queueOwed: summaryIds }]);
+		// A pass with no sync queues nothing. The entry stays, with the ids that the queue still needs.
+		expect(captureMeetingPending({ tasksFile, ownerNames: ME }, readNote)).toMatchObject({
+			captured: 0,
+			remaining: 1,
+			result: { created: 0, queued: 0, failed: 0 },
+		});
+		expect(readMeetingPending(tasksFile)).toMatchObject([{ queueOwed: summaryIds }]);
+		// The next pass with sync queues them.
+		expect(captureMeetingPending({ tasksFile, syncConfig, ownerNames: ME }, readNote)).toMatchObject({
+			captured: 1,
+			remaining: 0,
+			result: { created: 0, queued: 1, failed: 0 },
+		});
+		expect(await flushTasksQueue({ tasksFile, syncConfig })).toMatchObject({ state: "synced", remaining: 0 });
+		expect(new TasksState(remoteFile).read().items.filter((item) => item.captureKind === "summary")).toHaveLength(4);
+		// A pending note with no owed id leaves the list on a pass with no sync, as before.
+		const plain = await setup();
+		captureMeetingFollowups([both(plain.root)], {
+			tasksFile: plain.tasksFile,
+			syncConfig: plain.syncConfig,
+			ownerNames: ME,
+			serviceCapable: false,
+		});
+		expect(
+			captureMeetingPending({ tasksFile: plain.tasksFile, ownerNames: ME }, () => both(plain.root)),
+		).toMatchObject({ captured: 1, remaining: 0 });
+	});
+
+	it("reads a pending list from before the queue mark, and drops a mark that is not a list of ids", async () => {
+		const { root, tasksFile } = await setup();
+		const entry = {
+			path: both(root).path,
+			fingerprint: "fathom:501:2026-11-27T09:40:00Z",
+			firstSeenAt: "2026-12-01T08:00:00.000Z",
+			attempts: 0,
+			lastFailedDay: null,
+		};
+		const write = (extra: object) =>
+			writeFileSync(
+				meetingPendingPath(tasksFile),
+				JSON.stringify({ version: 1, items: [{ ...entry, ...extra }], stuck: [], stuckDropped: 0 }),
+			);
+		write({});
+		expect(readMeetingPending(tasksFile)).toEqual([entry]);
+		expect(Object.keys(readMeetingPending(tasksFile)[0]!)).not.toContain("queueOwed");
+		for (const queueOwed of [true, "id", [], [7, null, ""]]) {
+			write({ queueOwed });
+			expect(Object.keys(readMeetingPending(tasksFile)[0]!)).not.toContain("queueOwed");
+		}
+		write({ queueOwed: ["one", 7, "two"] });
+		expect(readMeetingPending(tasksFile)[0]!.queueOwed).toEqual(["one", "two"]);
+	});
+
 	const at =
 		(day: string, time = "08:00:00") =>
 		() =>

@@ -699,6 +699,219 @@ it("holds the next write until a change that was sent on a hidden page has its a
 	expect(rowOf(T.today)).toBeDefined();
 });
 
+it("sends a second Done at once when the page is left before the first Done has its answer", async () => {
+	const writes: Array<() => void> = [];
+	const fake = portal(richStore(), { gate: () => new Promise<void>((resolve) => writes.push(resolve)) });
+	await render(fake.client);
+	let visibility = "hidden";
+	Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+	onTestFinished(() => {
+		delete (document as { visibilityState?: unknown }).visibilityState;
+	});
+	const hide = (state: string) =>
+		act(async () => {
+			visibility = state;
+			document.dispatchEvent(new Event("visibilitychange"));
+		});
+	// The first Done is on its way with no answer. The page is not busy, so the user marks a second row.
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	await hide("hidden");
+	await hide("visible");
+	await click(inRow(T.today, `Mark ${T.today} done`));
+	expect(rowOf(T.today)).toBeUndefined();
+	// The page is left: a closed page runs no later step, so the second Done goes now, with no wait.
+	await hide("hidden");
+	expect(fake.sent).toEqual([
+		{ body: { action: "complete", id: taskId(1) }, keepalive: true },
+		{ body: { action: "complete", id: taskId(2) }, keepalive: true },
+	]);
+	await act(async () => writes.shift()!());
+	await act(async () => writes.shift()!());
+	await waitFor(() => expect(fake.item(2).status).toBe("done"));
+	expect(fake.item(1).status).toBe("done");
+	expect(fake.sent).toHaveLength(2);
+});
+
+it("sends a second Done at the end of its Undo time only after the Done that was sent on a hidden page is accepted", async () => {
+	const writes: Array<() => void> = [];
+	const fake = portal(richStore(), { gate: () => new Promise<void>((resolve) => writes.push(resolve)) });
+	await render(fake.client);
+	let visibility = "hidden";
+	Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+	onTestFinished(() => {
+		delete (document as { visibilityState?: unknown }).visibilityState;
+	});
+	const hide = (state: string) =>
+		act(async () => {
+			visibility = state;
+			document.dispatchEvent(new Event("visibilitychange"));
+		});
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	await hide("hidden");
+	// The user is back: the page is alive, so the second Done waits for the answer of the first one.
+	await hide("visible");
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	await click(inRow(T.today, `Mark ${T.today} done`));
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(FOCUS_UNDO_MS + 50);
+	});
+	vi.useRealTimers();
+	expect(fake.sent).toEqual([{ body: { action: "complete", id: taskId(1) }, keepalive: true }]);
+	expect(rowOf(T.today)).toBeUndefined();
+	// The first Done is accepted: the second one goes, in the normal way.
+	await act(async () => writes.shift()!());
+	await waitFor(() => expect(fake.sent).toHaveLength(2));
+	expect(fake.sent[1]).toEqual({ body: { action: "complete", id: taskId(2) }, keepalive: false });
+	await act(async () => writes.shift()!());
+	await waitFor(() => expect(fake.item(2).status).toBe("done"));
+	expect(fake.sent).toHaveLength(2);
+});
+
+it("does not send a second Done, and says so, when the Done before it is refused", async () => {
+	const writes: Array<() => void> = [];
+	const fake = portal(richStore(), {
+		gate: () => new Promise<void>((resolve) => writes.push(resolve)),
+		refuse: (body) => (body.id === taskId(1) ? "Refused." : undefined),
+	});
+	await render(fake.client);
+	let visibility = "hidden";
+	Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+	onTestFinished(() => {
+		delete (document as { visibilityState?: unknown }).visibilityState;
+	});
+	const hide = (state: string) =>
+		act(async () => {
+			visibility = state;
+			document.dispatchEvent(new Event("visibilitychange"));
+		});
+	const alert = () => container.querySelector('.focus [role="alert"]')?.textContent;
+	// Each way to send the second Done while the page is alive: the end of its Undo time, and another write.
+	const ways: ReadonlyArray<() => Promise<void>> = [
+		() =>
+			act(async () => {
+				await vi.advanceTimersByTimeAsync(FOCUS_UNDO_MS + 50);
+			}),
+		() => click(inRow(T.unconfirmed, "Fri 4 Dec unconfirmed")),
+	];
+	for (const sendSecond of ways) {
+		const before = fake.sent.length;
+		await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+		await hide("hidden");
+		await hide("visible");
+		expect(fake.sent).toHaveLength(before + 1);
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		await click(inRow(T.today, `Mark ${T.today} done`));
+		await sendSecond();
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(50);
+		});
+		vi.useRealTimers();
+		expect(fake.sent).toHaveLength(before + 1);
+		expect(rowOf(T.today)).toBeUndefined();
+		// The first Done is refused. The second one is not sent: its row is back, and the page says so.
+		await act(async () => writes.shift()!());
+		await waitFor(() => expect(alert()).toBe("Refused. Your other change was not sent."));
+		await waitFor(() => expect(rowOf(T.today)).toBeDefined());
+		expect(rowOf(T.overdue)).toBeDefined();
+		expect((inRow(T.today, `Mark ${T.today} done`) as HTMLButtonElement).disabled).toBe(false);
+		expect(container.querySelector(".focus-notice")).toBeNull();
+		expect(fake.sent).toHaveLength(before + 1);
+		expect(fake.item(2).status).toBe("todo");
+		expect(fake.item(13).dueAuthority).toBe("candidate");
+	}
+});
+
+it("sends a Done that waits for an earlier one at once, with keepalive, when the page is left", async () => {
+	const writes: Array<() => void> = [];
+	const fake = portal(richStore(), { gate: () => new Promise<void>((resolve) => writes.push(resolve)) });
+	await render(fake.client);
+	let visibility = "hidden";
+	Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+	onTestFinished(() => {
+		delete (document as { visibilityState?: unknown }).visibilityState;
+	});
+	const hide = (state: string) =>
+		act(async () => {
+			visibility = state;
+			document.dispatchEvent(new Event("visibilitychange"));
+		});
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	await hide("hidden");
+	await hide("visible");
+	// The Undo time of the second Done ends while the first one has no answer: the second one waits.
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	await click(inRow(T.today, `Mark ${T.today} done`));
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(FOCUS_UNDO_MS + 50);
+	});
+	vi.useRealTimers();
+	expect(fake.sent).toHaveLength(1);
+	// The page is left. The step that would send the second Done later does not run on a closed page.
+	await hide("hidden");
+	expect(fake.sent).toEqual([
+		{ body: { action: "complete", id: taskId(1) }, keepalive: true },
+		{ body: { action: "complete", id: taskId(2) }, keepalive: true },
+	]);
+	await act(async () => writes.shift()!());
+	await act(async () => writes.shift()!());
+	await waitFor(() => expect(fake.item(2).status).toBe("done"));
+	expect(fake.item(1).status).toBe("done");
+	// The answer of the first Done sends the second one no second time.
+	expect(fake.sent).toHaveLength(2);
+});
+
+it("does not send a held Done when the Done before it is refused before the Undo time ends", async () => {
+	const writes: Array<() => void> = [];
+	let refuse = true;
+	const fake = portal(richStore(), {
+		gate: () => new Promise<void>((resolve) => writes.push(resolve)),
+		refuse: (body) => (refuse && body.id === taskId(1) ? "Refused." : undefined),
+	});
+	await render(fake.client);
+	let visibility = "hidden";
+	Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+	onTestFinished(() => {
+		delete (document as { visibilityState?: unknown }).visibilityState;
+	});
+	const hide = (state: string) =>
+		act(async () => {
+			visibility = state;
+			document.dispatchEvent(new Event("visibilitychange"));
+		});
+	await click(inRow(T.overdue, `Mark ${T.overdue} done`));
+	await hide("hidden");
+	await hide("visible");
+	// The second Done is held while the first one is on its way. The first one is refused before the Undo time ends.
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	await click(inRow(T.today, `Mark ${T.today} done`));
+	await act(async () => writes.shift()!());
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(50);
+	});
+	expect(fake.sent).toHaveLength(1);
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(FOCUS_UNDO_MS + 50);
+	});
+	vi.useRealTimers();
+	await waitFor(() => expect(rowOf(T.today)).toBeDefined());
+	expect(fake.sent).toHaveLength(1);
+	expect(fake.item(2).status).toBe("todo");
+	expect(container.querySelector('.focus [role="alert"]')?.textContent).toBe(
+		"Refused. Your other change was not sent.",
+	);
+	// A Done that the user starts after the refusal is sent.
+	refuse = false;
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	await click(inRow(T.today, `Mark ${T.today} done`));
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(FOCUS_UNDO_MS + 50);
+	});
+	vi.useRealTimers();
+	expect(fake.sent).toHaveLength(2);
+	await act(async () => writes.shift()!());
+	await waitFor(() => expect(fake.item(2).status).toBe("done"));
+});
+
 it("sends the waiting change when the Focus tab or the Tasks screen is left", async () => {
 	const fake = portal(richStore());
 	await render(fake.client);

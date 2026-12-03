@@ -60,7 +60,12 @@ export interface PendingCommit {
 	readonly body: Body;
 	/** The text beside the Undo control. */
 	readonly text: string;
+	/** Called when the commit is not sent, because a commit before it was refused. */
+	readonly unsent?: () => void;
 }
+
+/** What the error says after it when a held Done or Drop was not sent. The Tasks screen adds the same words. */
+const FOCUS_UNSENT = "Your other change was not sent.";
 
 /**
  * Hold one Done or Drop for `FOCUS_UNDO_MS` before it is sent, so Undo has nothing to take back.
@@ -72,6 +77,14 @@ export interface PendingCommit {
  *   already on its way have an answer, and to false when one of them was refused.
  * - When the page is hidden or closed, or the Tasks screen goes away, the held commit is sent with
  *   `leave`, which must not need the page to stay open.
+ * - One rule of order for the Undo time and `flush`, while the page is alive: a commit is sent only
+ *   after each commit that is already on its way was accepted. When one of them is refused, the commit
+ *   is not sent: its row comes back and its `unsent` is called. The commits that were on their way when
+ *   a commit was held count until it is sent, also when their answer came before the end of its Undo time.
+ * - A commit that goes with `leave` does not wait for an earlier one: a page that closes runs no later
+ *   step, so a commit that waits there is lost. A commit that already waits for an earlier one when the
+ *   page is hidden or closed goes with `leave` at that moment, for the same reason. When the user comes
+ *   back, the rule of order applies again to each later commit.
  *
  * `send` and `leave` must resolve only after the list was read again. `hidden` is the held row and
  * each row whose write is on its way: a row is in it from the moment its commit is held until the
@@ -112,14 +125,43 @@ export const usePendingCommit = (
 		});
 	/** Each commit that is sent and has no answer yet. `flush` waits for all of them. */
 	const flying = useRef(new Set<Promise<boolean>>());
-	const deliver = (commit: PendingCommit, run: (body: Body) => Promise<boolean>): Promise<boolean> => {
-		const sent: Promise<boolean> = run(commit.body)
-			.catch(() => false)
-			.then((saved) => {
-				flying.current.delete(sent);
-				settled(commit.id);
-				return saved;
-			});
+	/** The commits that were on their way when the held commit was held. Their answers stay here after they left `flying`. */
+	const before = useRef<ReadonlyArray<Promise<boolean>>>([]);
+	/** One function for each commit that waits for an earlier one: it starts that commit now, with `leave`. */
+	const waiting = useRef(new Set<() => void>());
+	const deliver = (
+		commit: PendingCommit,
+		run: (body: Body) => Promise<boolean>,
+		/** True when the page is hidden or goes away: the write starts now, also behind an earlier commit. */
+		leaving = false,
+	): Promise<boolean> => {
+		const earlier = [...new Set([...before.current, ...flying.current])];
+		let started: Promise<boolean> | undefined;
+		const go = (by: (body: Body) => Promise<boolean>): Promise<boolean> => {
+			started ??= by(commit.body).catch(() => false);
+			return started;
+		};
+		const rush = () => {
+			if (leaver.current !== undefined) void go(leaver.current);
+		};
+		if (!leaving && earlier.length > 0) waiting.current.add(rush);
+		// With nothing on its way the write starts now, with no later step.
+		const answer =
+			leaving || earlier.length === 0
+				? go(run)
+				: Promise.all(earlier).then((saved) => {
+						waiting.current.delete(rush);
+						// The page was left in the meantime, and the write went then.
+						if (started !== undefined) return started;
+						if (!saved.includes(false)) return go(run);
+						commit.unsent?.();
+						return false;
+					});
+		const sent: Promise<boolean> = answer.then((saved) => {
+			flying.current.delete(sent);
+			settled(commit.id);
+			return saved;
+		});
 		flying.current.add(sent);
 		return sent;
 	};
@@ -133,11 +175,13 @@ export const usePendingCommit = (
 	// biome-ignore lint/correctness/useExhaustiveDependencies: `take` and `deliver` read refs only; the listeners are set one time
 	useEffect(() => {
 		const left = () => {
+			// A commit that waits for an earlier one would start in a later step, which a closed page does not run.
+			for (const rush of waiting.current) rush();
 			const commit = take();
 			if (commit === null) return;
 			const run = leaver.current;
 			if (run === undefined) settled(commit.id);
-			else void deliver(commit, run);
+			else void deliver(commit, run, true);
 		};
 		const hidden = () => {
 			if (document.visibilityState === "hidden") left();
@@ -162,6 +206,7 @@ export const usePendingCommit = (
 			setPending(commit);
 			timer.current = setTimeout(() => void flusher.current(), FOCUS_UNDO_MS);
 			if (earlier !== null) void deliver(earlier, sender.current);
+			before.current = [...flying.current];
 		},
 		undo: () => {
 			held.current = null;
@@ -826,6 +871,10 @@ export const FocusView = ({
 	const [showAll, setShowAll] = useState(false);
 	const [toggled, setToggled] = useState<Readonly<Partial<Record<FocusGroupId, boolean>>>>({});
 	const [notice, setNotice] = useState<Notice | null>(null);
+	/** A held Done or Drop was not sent, because the one before it was refused. The error says so. */
+	const [unsent, setUnsent] = useState(false);
+	const shownError =
+		error === undefined || !unsent || error.endsWith(FOCUS_UNSENT) ? error : `${error} ${FOCUS_UNSENT}`;
 	const [help, setHelp] = useState(false);
 	const pane = useRef<HTMLDivElement>(null);
 	const lastIndex = useRef(0);
@@ -884,6 +933,7 @@ export const FocusView = ({
 		setCursor(leaves ? undefined : row.id);
 		setMenu(null);
 		setNotice(null);
+		setUnsent(false);
 		if ((await act(bodies)) && after !== undefined) setNotice(after);
 	};
 	/** Take the row off the page now and hold its write until the Undo time ends. */
@@ -891,7 +941,8 @@ export const FocusView = ({
 		setCursor(undefined);
 		setMenu(null);
 		setNotice(null);
-		onCommit({ id: row.id, body, text });
+		setUnsent(false);
+		onCommit({ id: row.id, body, text, unsent: () => setUnsent(true) });
 	};
 	const closeDetail = () => {
 		const id = detail?.id;
@@ -1091,9 +1142,9 @@ export const FocusView = ({
 					) : null}
 				</div>
 			)}
-			{error !== undefined && detailEntry === undefined ? (
+			{shownError !== undefined && detailEntry === undefined ? (
 				<p className="form-error" role="alert">
-					{error}
+					{shownError}
 				</p>
 			) : null}
 			<div className={detailEntry === undefined ? "focus-layout" : "focus-layout split"}>
@@ -1220,7 +1271,7 @@ export const FocusView = ({
 								wide={wide}
 								writable={writable}
 								busy={busy}
-								error={error}
+								error={shownError}
 								on={on}
 								onClose={closeDetail}
 								editForm={editForm}

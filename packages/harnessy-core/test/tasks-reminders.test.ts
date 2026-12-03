@@ -1,3 +1,4 @@
+import type * as NodeFs from "node:fs";
 import {
 	existsSync,
 	linkSync,
@@ -7,11 +8,12 @@ import {
 	readFileSync,
 	rmSync,
 	statSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
 	buildFocus,
@@ -32,6 +34,18 @@ import {
 	sendDigest,
 } from "../src/jarvis/tasks/index.ts";
 import { storedTask, storeOf } from "./support/tasks-focus-fixture.ts";
+
+/** A test sets `afterRead` to act as another process at the moment after this process read a file. */
+const fsHook = vi.hoisted(() => ({ afterRead: undefined as ((path: string) => void) | undefined }));
+vi.mock("node:fs", async (importOriginal) => {
+	const fs = await importOriginal<typeof NodeFs>();
+	const readFileSync = (...args: Parameters<typeof fs.readFileSync>) => {
+		const result = fs.readFileSync(...args);
+		fsHook.afterRead?.(String(args[0]));
+		return result;
+	};
+	return { ...fs, readFileSync };
+});
 
 const me = ["Julian Duru"];
 /** An instant on 1 December 2026 from a Lagos wall-clock time. Lagos is UTC+01:00. */
@@ -482,6 +496,31 @@ describe("sendDigest", () => {
 		expect(statuses(await run("08:05"))).toEqual(["desktop:failed:no_display:final"]);
 	});
 
+	it("measures the retry gap from the last attempt to the clock at the claim, not to the instant of the digest", async () => {
+		const h = setup();
+		h.fail.push = none("ntfy_http_401");
+		const key = "2026-12-01:morning:push";
+		// The digest of this run is from 08:00. Another run recorded a refusal at 08:05.
+		const refusedAt = "2026-12-01T07:05:00.000Z";
+		writeFileSync(
+			h.stateFile,
+			JSON.stringify({
+				version: 1,
+				entries: {
+					[key]: { snapshotId: "abc", attempts: 1, lastAttemptAt: refusedAt, lastError: "ntfy_http_401" },
+				},
+			}),
+		);
+		const run = (now: string) => h.run("morning", lagos("08:00"), { channels: ["push"], now: () => new Date(now) });
+		// Ten seconds after that refusal the gap of one minute has not passed.
+		expect(statuses(await run("2026-12-01T07:05:10.000Z"))).toEqual(["push:skipped:retry_wait"]);
+		expect(h.calls).toEqual([]);
+		expect(h.entries()[key]).toMatchObject({ attempts: 1, lastAttemptAt: refusedAt });
+		// After the full gap the key is tried again, and the attempt has the time of its claim.
+		expect(statuses(await run("2026-12-01T07:06:00.000Z"))).toEqual(["push:failed:ntfy_http_401"]);
+		expect(h.entries()[key]).toMatchObject({ attempts: 2, lastAttemptAt: "2026-12-01T07:06:00.000Z" });
+	});
+
 	it("records a normal entry when a send succeeds after refused attempts", async () => {
 		const h = setup();
 		h.fail.push = none("ntfy_http_401");
@@ -681,6 +720,73 @@ describe("sendDigest with two processes", () => {
 		expect(existsSync(h.stateFile)).toBe(false);
 	});
 
+	it("does not move the fresh lock of a process that recovered the same stale lock", async () => {
+		const stale = `dead-process ${Date.now() - 3 * 60 * 1000}\n`;
+		// Another process saw the same stale lock. It obeys the rule: it removes the lock only when no
+		// recovery lock is there. Then it takes the lock. It acts after read number `turn` of this process.
+		const race = async (turn: number) => {
+			const h = setup();
+			const lock = lockOf(h.stateFile);
+			writeFileSync(lock, stale);
+			const fresh = `other-process ${Date.now()}\n`;
+			let reads = 0;
+			let replaced = false;
+			fsHook.afterRead = (path) => {
+				if (path !== lock) return;
+				reads += 1;
+				if (reads !== turn) return;
+				if (readdirSync(join(lock, "..")).some((name) => name.includes(".lock.recover."))) return;
+				rmSync(lock);
+				writeFileSync(lock, fresh);
+				replaced = true;
+			};
+			const result = await h.run("morning", lagos("08:00"), { options: { lockWaitMs: 300 } }).finally(() => {
+				fsHook.afterRead = undefined;
+			});
+			return { h, lock, fresh, replaced, result };
+		};
+		// The other process is first: this process reads the lock again under its recovery lock and moves nothing.
+		const late = await race(1);
+		expect(late.replaced).toBe(true);
+		expect(statuses(late.result)).toEqual(["desktop:failed:state_busy", "push:failed:state_busy"]);
+		expect(readFileSync(late.lock, "utf8")).toBe(late.fresh);
+		expect(late.h.sent).toEqual([]);
+		expect(readdirSync(join(late.lock, ".."))).toEqual(["reminders-state.json.lock"]);
+		// This process read the stale lock a second time. Only its recovery lock keeps the other process out
+		// from that moment. Without it, the rename would move the fresh lock and both would send.
+		const early = await race(2);
+		expect(early.replaced).toBe(false);
+		expect(statuses(early.result)).toEqual(["desktop:sent", "push:sent"]);
+		expect(readdirSync(join(early.lock, ".."))).toEqual(["reminders-state.json"]);
+	});
+
+	it("waits for a recovery lock of another process, and takes over one that is older than 2 minutes", async () => {
+		const stale = `dead-process ${Date.now() - 3 * 60 * 1000}\n`;
+		// Another process recovers the stale lock now.
+		const busy = setup();
+		const recovery = `${lockOf(busy.stateFile)}.recover.dead-process.another-call`;
+		writeFileSync(lockOf(busy.stateFile), stale);
+		writeFileSync(recovery, "");
+		let ticks = 0;
+		const timer = setInterval(() => {
+			ticks += 1;
+		}, 20);
+		const waited = await busy.run("morning", lagos("08:00"), { options: { lockWaitMs: 300 } });
+		clearInterval(timer);
+		expect(statuses(waited)).toEqual(["desktop:failed:state_busy", "push:failed:state_busy"]);
+		// The wait is a sleep: other work of the process ran. One callback shows it. A wait that does not
+		// yield gives none, and a slow runner cannot give fewer than one.
+		expect(ticks).toBeGreaterThanOrEqual(1);
+		expect(busy.sent).toEqual([]);
+		expect(readFileSync(lockOf(busy.stateFile), "utf8")).toBe(stale);
+		expect(existsSync(recovery)).toBe(true);
+		// That process died during the recovery. Its recovery lock is old now and does not block for ever.
+		const old = new Date(Date.now() - 3 * 60 * 1000);
+		utimesSync(recovery, old, old);
+		expect(statuses(await busy.run("morning", lagos("08:00")))).toEqual(["desktop:sent", "push:sent"]);
+		expect(readdirSync(join(busy.stateFile, ".."))).toEqual(["reminders-state.json"]);
+	});
+
 	it("does not hold the lock during the send, and removes only its own lock", async () => {
 		const h = setup();
 		const during: boolean[] = [];
@@ -719,6 +825,7 @@ describe("sendDigest with two processes", () => {
 			sent: "unconfirmed",
 			snapshotId: result.snapshotId,
 			lastError: "interrupted",
+			attempt: expect.any(String),
 		});
 		expect(statuses(await h.run("morning", lagos("08:04"), { channels: ["desktop"] }))).toEqual([
 			"desktop:skipped:already_sent",
@@ -901,6 +1008,8 @@ describe("sendDigest from a scheduled job", () => {
 });
 
 describe("a send in progress", () => {
+	const wait = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
+
 	it("is judged by the clock at the moment of the lock, in both directions", async () => {
 		const h = setup();
 		const mark = (inFlight: string) =>
@@ -1084,6 +1193,119 @@ describe("a send in progress", () => {
 		]);
 		expect(delivered).toBe(1);
 		expect(h.sent).toEqual([]);
+	});
+
+	it("marks a key only when its own sender starts, and records each outcome at once", async () => {
+		const h = setup();
+		let release = () => {};
+		const slow = () =>
+			new Promise<Outcome>((done) => {
+				release = () => done({ ok: true });
+			});
+		let pushes = 0;
+		const push = async (): Promise<Outcome> => {
+			pushes += 1;
+			return { ok: true };
+		};
+		const both = h.run("morning", lagos("08:00"), { senders: { desktop: slow, push } });
+		await wait(60);
+		// The desktop send is not done. The push send did not start, so the push key has no mark.
+		expect(Object.keys(h.entries())).toEqual(["2026-12-01:morning:desktop"]);
+		// 3 minutes later the desktop send is still not done. A call for push only sends the push reminder.
+		expect(statuses(await h.run("morning", lagos("08:03"), { channels: ["push"], senders: { push } }))).toEqual([
+			"push:sent",
+		]);
+		release();
+		expect(statuses(await both)).toEqual(["desktop:sent", "push:skipped:already_sent"]);
+		expect(pushes).toBe(1);
+		expect(h.entries()["2026-12-01:morning:push"]).toMatchObject({ sentAt: "2026-12-01T07:03:00.000Z" });
+		expect(h.entries()["2026-12-01:morning:push"]?.sent).toBeUndefined();
+
+		// The outcome of the first channel is on record while the sender of the second one runs.
+		const two = setup();
+		const second = two.run("morning", lagos("08:00"), { senders: { desktop: push, push: slow } });
+		await wait(60);
+		expect(two.entries()["2026-12-01:morning:desktop"]).toEqual({
+			sentAt: "2026-12-01T07:00:00.000Z",
+			snapshotId: expect.any(String),
+		});
+		expect(two.entries()["2026-12-01:morning:push"]).toMatchObject({ inFlight: "2026-12-01T07:00:00.000Z" });
+		release();
+		expect(statuses(await second)).toEqual(["desktop:sent", "push:sent"]);
+	});
+
+	it("replaces the unconfirmed that another call made from its old mark when the send returns", async () => {
+		const key = "2026-12-01:morning:desktop";
+		const start = () => {
+			const h = setup();
+			let answer: (outcome: Outcome) => void = () => {};
+			const slow = () =>
+				new Promise<Outcome>((done) => {
+					answer = done;
+				});
+			const first = h.run("morning", lagos("08:00"), { channels: ["desktop"], senders: { desktop: slow } });
+			return { h, first, answer: (outcome: Outcome) => answer(outcome) };
+		};
+		// The sender is still not done after 3 minutes. Another call closes the mark as unconfirmed.
+		const refused = start();
+		await wait(60);
+		const mark = refused.h.entries()[key];
+		expect(mark?.attempt).toEqual(expect.any(String));
+		expect(statuses(await refused.h.run("morning", lagos("08:03"), { channels: ["desktop"] }))).toEqual([
+			"desktop:unconfirmed:interrupted",
+		]);
+		expect(refused.h.entries()[key]).toMatchObject({ sent: "unconfirmed", attempt: mark?.attempt });
+		// The sender then says that nothing was delivered. The key can be tried again.
+		refused.answer(none("no_display"));
+		const result = await refused.first;
+		expect(result.channels).toEqual([
+			{ channel: "desktop", status: "failed", code: "no_display", attempts: 1, final: false },
+		]);
+		expect(refused.h.entries()[key]).toEqual({
+			snapshotId: result.snapshotId,
+			attempts: 1,
+			lastAttemptAt: "2026-12-01T07:00:00.000Z",
+			lastError: "no_display",
+		});
+		expect(statuses(await refused.h.run("morning", lagos("08:05"), { channels: ["desktop"] }))).toEqual([
+			"desktop:sent",
+		]);
+		expect(refused.h.calls).toEqual(["desktop"]);
+
+		// A sender that delivered records that. The key is never sent again.
+		const delivered = start();
+		await wait(60);
+		await delivered.h.run("morning", lagos("08:03"), { channels: ["desktop"] });
+		delivered.answer({ ok: true });
+		expect(statuses(await delivered.first)).toEqual(["desktop:sent"]);
+		expect(delivered.h.entries()[key]).toEqual({
+			sentAt: "2026-12-01T07:00:00.000Z",
+			snapshotId: expect.any(String),
+		});
+		expect(statuses(await delivered.h.run("morning", lagos("08:05"), { channels: ["desktop"] }))).toEqual([
+			"desktop:skipped:already_sent",
+		]);
+		expect(delivered.h.calls).toEqual([]);
+
+		// A late refusal changes no entry that is not of its own send: a delivery on record, the outcome
+		// of another send, or an outcome from an older version, which has no ID of a send.
+		const unconfirmed = { sentAt: "2026-12-01T07:02:00.000Z", sent: "unconfirmed", snapshotId: "abc" };
+		for (const entry of [
+			{ sentAt: "2026-12-01T07:02:00.000Z", snapshotId: "abc" },
+			{ ...unconfirmed, lastError: "interrupted", attempt: "another-send" },
+			{ ...unconfirmed, lastError: "interrupted" },
+		]) {
+			const other = start();
+			await wait(60);
+			writeFileSync(other.h.stateFile, JSON.stringify({ version: 1, entries: { [key]: entry } }));
+			other.answer(none("no_display"));
+			expect((await other.first).channels).toEqual([{ channel: "desktop", status: "failed", code: "no_display" }]);
+			expect(other.h.entries()[key]).toEqual(entry);
+			expect(statuses(await other.h.run("morning", lagos("08:05"), { channels: ["desktop"] }))).toEqual([
+				"desktop:skipped:already_sent",
+			]);
+			expect(other.h.calls).toEqual([]);
+		}
 	});
 
 	it("is shown at read time as unconfirmed or failed, and the state file is not changed", () => {

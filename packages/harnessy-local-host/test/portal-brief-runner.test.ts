@@ -35,7 +35,16 @@ it("runs only the fixed daily command with scheduler configuration and bounded d
 	await Promise.resolve();
 	expect(mocks.spawn).toHaveBeenCalledWith(
 		options.nodePath,
-		expect.arrayContaining(["jarvis", "life", "daily", "--force", "--target", "/fixture/workspace"]),
+		// The run is ended after 25 minutes, which leaves no time for a second provider attempt of 20 minutes.
+		expect.arrayContaining([
+			"jarvis",
+			"life",
+			"daily",
+			"--force",
+			"--no-provider-retry",
+			"--target",
+			"/fixture/workspace",
+		]),
 		expect.objectContaining({
 			shell: false,
 			cwd: "/fixture/workspace",

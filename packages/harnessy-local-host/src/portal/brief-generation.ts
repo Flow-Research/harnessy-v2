@@ -73,6 +73,8 @@ export const createInstalledBriefGeneration = (options: PortalServiceOpenerOptio
 						"life",
 						"daily",
 						"--force",
+						// The run is ended after 25 minutes. A second provider attempt of 20 minutes cannot fit.
+						"--no-provider-retry",
 						"--max-output-bytes",
 						"1048576",
 						"--target",
