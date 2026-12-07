@@ -59,6 +59,15 @@ class RecoveryTests(unittest.TestCase):
             with self.subTest(name=name), patch.object(recover, "read", side_effect=files.__getitem__):
                 self.assertEqual(recover.guards(parent / name), (["queued"], ["refused"], {"fp", "note"}))
 
+    def test_isolated_store_needs_no_service_capabilities(self):
+        release = Path("/p") / recover.PIN
+        c = dict(current=Mock(), release=release, store=Path("/fixture/tasks.json"),
+                 sync=Path("/fixture/absent.json"), isolated=True)
+        c["current"].resolve.return_value = release
+        with patch.object(recover, "guards", return_value=([], [], set())), patch.object(recover, "read") as read:
+            self.assertIsNone(recover.gate_inputs(c))
+            read.assert_not_called()
+
     def test_malformed_guard(self):
         with patch.object(recover, "read", return_value={"version": 1, "items": {}}):
             with self.assertRaises(ValueError):

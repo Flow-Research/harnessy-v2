@@ -130,8 +130,8 @@ def gate_inputs(c):
         config = read(c["sync"])
         if not config["endpoint"].startswith("https://") or not Path(config["tokenFile"]).is_file():
             return "sync-unavailable"
-    if "meeting-next-steps" not in read(Path(str(c["store"])+".service-capabilities.json"))["capabilities"]:
-        return "capability-unavailable"
+        if "meeting-next-steps" not in read(Path(str(c["store"])+".service-capabilities.json"))["capabilities"]:
+            return "capability-unavailable"
     return None
 
 
