@@ -44,11 +44,16 @@ def rows(path):
 
 
 def guards(store):
-    parent = store.parent
-    queue = rows(parent / "tasks-sync-queue.json")
-    rejected = rows(parent / "tasks-sync-rejected.json")
+    if store.name == "tasks.json":
+        queue_name, rejected_name, pending_name = "tasks-sync-queue.json", "tasks-sync-rejected.json", "meeting-capture-pending.json"
+    else:
+        queue_name = store.name + ".sync-queue.json"
+        rejected_name = store.name + ".sync-rejected.json"
+        pending_name = store.name + ".meeting-capture-pending.json"
+    queue = rows(store.with_name(queue_name))
+    rejected = rows(store.with_name(rejected_name))
     try:
-        pending = read(parent / "meeting-capture-pending.json")
+        pending = read(store.with_name(pending_name))
     except FileNotFoundError:
         pending = {"items": [], "stuck": []}
     owned = set()

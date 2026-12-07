@@ -47,6 +47,18 @@ class RecoveryTests(unittest.TestCase):
             with patch.object(recover, "guards", return_value=(queue, rejected, set())):
                 self.assertEqual(recover.gate_inputs(c), expected)
 
+    def test_guard_paths_follow_store(self):
+        for name, queue, rejected, pending in [
+            ("tasks.json", "tasks-sync-queue.json", "tasks-sync-rejected.json", "meeting-capture-pending.json"),
+            ("custom.json", "custom.json.sync-queue.json", "custom.json.sync-rejected.json", "custom.json.meeting-capture-pending.json"),
+        ]:
+            parent = Path("/fixture")
+            files = {parent / queue: {"version": 1, "items": ["queued"]},
+                     parent / rejected: {"version": 1, "items": ["refused"]},
+                     parent / pending: {"items": [{"fingerprint": "fp", "path": "note"}]}}
+            with self.subTest(name=name), patch.object(recover, "read", side_effect=files.__getitem__):
+                self.assertEqual(recover.guards(parent / name), (["queued"], ["refused"], {"fp", "note"}))
+
     def test_malformed_guard(self):
         with patch.object(recover, "read", return_value={"version": 1, "items": {}}):
             with self.assertRaises(ValueError):
