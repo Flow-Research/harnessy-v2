@@ -84,7 +84,6 @@ class RecoveryTests(unittest.TestCase):
         note = dict(file="/project/meetings/test.md", fingerprint="fp", items=[dict(id="id", fingerprint="fp1")])
         c = dict(meetings=Path("/project"), store=Path("/project/tasks.json"), release=Path("/pin"),
                  workspace=Path("/project"), sync=Path("/project/missing"), isolated=True)
-        now = datetime.now(recover.WAT)
         state = dict(last=None, day=None, count=0, notes={})
         plan = dict(notes=[] if changed else [note], owners=["test"])
         probe = Mock(returncode=0, stdout="\tstate = not running")
@@ -93,8 +92,17 @@ class RecoveryTests(unittest.TestCase):
               patch.object(recover, "guards", side_effect=[([], [], set()), ([], [], {"fp"} if poll_owned else set())]),
               patch.object(recover, "save"), patch.object(recover, "log"),
               patch.object(recover, "read", side_effect=[{"items": []}, {"items": subsequent}]),
-              patch.object(subprocess, "run", side_effect=[probe, child]) as run):
-            result = recover.apply_note(c, note, ["test"], state, Path("/state"), now)
+              patch.object(subprocess, "run", side_effect=[probe, child]) as run,
+              patch.object(recover, "datetime") as clock):
+            reservation = datetime.fromisoformat("2026-12-08T00:00:01+01:00")
+            def after_probe(zone):
+                self.assertEqual(run.call_count, 1)
+                return reservation
+            clock.now.side_effect = after_probe
+            result = recover.apply_note(c, note, ["test"], state, Path("/state"))
+            if run.call_count == 2:
+                self.assertEqual(state["last"], reservation.timestamp())
+                self.assertEqual(state["day"], datetime.fromtimestamp(state["last"], recover.WAT).date().isoformat())
             return result, state["notes"], run.call_count
 
     def test_capture_outcomes(self):

@@ -135,7 +135,7 @@ def gate_inputs(c):
     return None
 
 
-def apply_note(c, note, owners, state, statefile, now):
+def apply_note(c, note, owners, state, statefile):
     file, fp = Path(note["file"]), note["fingerprint"]
     if not regular(file, c["meetings"]):
         return "artifact-changed"
@@ -144,7 +144,7 @@ def apply_note(c, note, owners, state, statefile, now):
         return "plan-changed"
     if not missing(note["items"], read(c["store"])["items"]):
         return "already-present"
-    reason = gate_inputs(c) or attempt_gate(state, fp, now)
+    reason = gate_inputs(c)
     if reason:
         return reason
     queue, rejected, owned = guards(c["store"])
@@ -163,6 +163,10 @@ def apply_note(c, note, owners, state, statefile, now):
         args.extend(["--owner-names", ",".join(owners)])
     if c["isolated"] and not owners:
         raise ValueError("isolated capture requires explicit owners")
+    now = datetime.now(WAT)
+    reason = attempt_gate(state, fp, now)
+    if reason:
+        return reason
     today = now.date().isoformat()
     state["count"] = state["count"] + 1 if state["day"] == today else 1
     state.update(day=today, last=now.timestamp())
@@ -276,7 +280,7 @@ def scan(c, live, statefile, state, now):
             decision = decision or attempt_gate(state, fp, now)
             if not decision and live:
                 before = state["last"]
-                decision = apply_note(c, note, planned["owners"], state, statefile, now)
+                decision = apply_note(c, note, planned["owners"], state, statefile)
                 attempted = before != state["last"]
                 counts["triggers"] += int(attempted)
             decision = decision or "would-capture"
