@@ -250,6 +250,7 @@ const inputPaths = [
 	"executor/package.json",
 	"executor/bun.lock",
 	"LICENSE",
+	"scripts/licenses/pi-MIT.txt",
 	"executor/LICENSE",
 	"executor/VENDOR.md",
 	"packages/harnessy-core/CLAUDE_BRIDGE_VENDOR.md",
@@ -437,7 +438,7 @@ try {
 	if (pythonGraphIssues.length > 0) throw new Error(`Embedded V1 Python graph failed: ${pythonGraphIssues.join("; ")}`);
 	writeCanonical("v1-python.cdx.json", pythonGraph);
 
-	const piLicense = readSafeEvidence(repoRoot, "LICENSE");
+	const piLicense = readSafeEvidence(repoRoot, "scripts/licenses/pi-MIT.txt");
 	const executorLicense = readSafeEvidence(repoRoot, "executor/LICENSE");
 	const harnessyLicense = readSafeEvidence(repoRoot, "packages/capability-harnessy-v1-full/resources/source/LICENSE");
 	const claudeBridgeNotice = readSafeEvidence(repoRoot, "packages/harnessy-core/CLAUDE_BRIDGE_VENDOR.md");
