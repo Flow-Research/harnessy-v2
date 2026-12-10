@@ -27,7 +27,7 @@ const engineeringSkillFiles = [
 	"test/verify-skill.test.mjs",
 ] as const;
 // The reviewed V2 amendment adds five files to the prior 751-file package.
-const amendedPackFileCount = 751 + engineeringSkillFiles.length;
+const amendedPackFileCount = 752 + engineeringSkillFiles.length;
 
 const expectedV1Checks = [
 	["v1-source-root-present", "passed"],
@@ -155,8 +155,9 @@ describe("Harnessy v1 full compatibility pack", () => {
 			"tasks-store-brief-ingest-20261127",
 			"meeting-capture-routing-20261127",
 			"meeting-single-folder-20261128",
+			"thread-brief-20261210",
 		]);
-		const [amendment, dependencyAmendment, briefAmendment, meetingAmendment, folderAmendment] =
+		const [amendment, dependencyAmendment, briefAmendment, meetingAmendment, folderAmendment, threadAmendment] =
 			provenance.source.v2Amendments;
 		expect(dependencyAmendment).toMatchObject({
 			owner: "harnessy-v2",
@@ -192,6 +193,13 @@ describe("Harnessy v1 full compatibility pack", () => {
 		expect(folderAmendment.changes.map((change: { path: string }) => change.path)).toEqual([
 			"tools/flow-install/skills/jarvis/commands/jarvis.md",
 		]);
+		expect(threadAmendment).toMatchObject({ owner: "harnessy-v2", baseTree: { fileCount: 750 } });
+		expect(threadAmendment.changes.map((change: { path: string }) => change.path)).toEqual([
+			"tools/flow-install/skills/life-orchestrator/scripts/collect-state",
+			"tools/flow-install/skills/life-orchestrator/scripts/daily-brief",
+			"tools/flow-install/tests/test_life_orchestrator_threads.py",
+		]);
+		expect(threadAmendment.changes.filter((change: { before: unknown }) => change.before === null)).toHaveLength(1);
 	});
 
 	it("fails closed when the authoritative snapshot is tampered without updating provenance", () => {
@@ -224,7 +232,7 @@ describe("Harnessy v1 full compatibility pack", () => {
 			);
 			expect(alteredSkill.status).toBe(1);
 			expect(JSON.parse(alteredSkill.stdout).issues).toContain(
-				"v2-amendment-base-mismatch: meeting-single-folder-20261128",
+				"v2-amendment-base-mismatch: thread-brief-20261210",
 			);
 			cpSync(resolve(v1FullPackRoot, skillPath), resolve(copyRoot, skillPath));
 			writeFileSync(resolve(copyRoot, "resources/source/jarvis-cli/uv.lock"), "unreviewed lock bytes\n");
@@ -236,7 +244,7 @@ describe("Harnessy v1 full compatibility pack", () => {
 			expect(altered.status).toBe(1);
 			// An older file no longer matches the latest amendment's bound prior tree.
 			expect(JSON.parse(altered.stdout).issues).toContain(
-				"v2-amendment-base-mismatch: meeting-single-folder-20261128",
+				"v2-amendment-base-mismatch: thread-brief-20261210",
 			);
 			cpSync(
 				resolve(v1FullPackRoot, "resources/source/jarvis-cli/uv.lock"),
