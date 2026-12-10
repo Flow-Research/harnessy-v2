@@ -245,17 +245,35 @@ def test_assembly_prints_task_lines_from_the_store_and_keeps_every_active_thread
 
     assert "### Metals partnership · at risk · next date 13 Dec" in brief
     assert "- Changed: The call named an operations lead for the supplier register." in brief
-    assert "  - Call the partner · due 13 Dec" in brief
-    assert "  - Ada: Send first documents · late since 8 Dec" in brief
+    assert "- You: Call the partner · due 13 Dec (1 open in the task store)" in brief
+    assert "- Late (1): Ada" in brief
     assert "a task line that the model must not write" not in brief
-    assert "Gap or risk" not in brief
-    # the model wrote no block for the second active thread; it is still present
+    assert "Slipped" not in brief
+    assert "## Decisions for you" not in brief
+    # a thread with no news is one line, and is never dropped
     assert "### Funding: bid and site" not in brief
-    assert "- **Funding: bid and site:** its status file has no status block." in brief
-    assert "- **Travel:** its status file has no status block." in brief
-    assert "1 open items in the task store have no thread (1 are paragraphs of earlier briefs)." in brief
-    assert "- [metals] Five" in brief and "- [metals] Six" not in brief
+    assert "- **Funding: bid and site** · its status file has no status block" in brief
+    assert "- **Travel** · its status file has no status block" in brief
+    assert "- 1 open items have no thread. See the Tasks page." in brief
+    assert "- [metals] Three" in brief and "- [metals] Four" not in brief
     assert brief.rstrip().endswith("- [A](https://example.com/a): reason.")
+
+
+def test_a_thread_without_news_is_one_line_and_a_near_date_brings_it_back(tmp_path, monkeypatch) -> None:
+    state = thread_state(tmp_path, monkeypatch)
+    daily_brief = load("daily-brief", tmp_path, monkeypatch)
+    metals = state["threads"]["threads"][0]
+    metals["meetings"] = []
+    metals["own_tasks"] = []
+    metals["status_block"]["updated"] = "2026-12-01"
+
+    far = daily_brief.assemble_thread_brief("", state, datetime.date(2026, 12, 5))
+    near = daily_brief.assemble_thread_brief("", state, datetime.date(2026, 12, 11))
+
+    assert "- **Metals partnership** · at risk · next date 13 Dec · no change since 1 Dec" in far
+    assert "## Threads with news" not in far
+    assert "### Metals partnership · at risk · next date 13 Dec" in near
+    assert "- You: Call the partner" in near
 
 
 def test_assembled_brief_has_no_section_that_the_task_ingest_reads(tmp_path, monkeypatch) -> None:
@@ -269,6 +287,7 @@ def test_assembled_brief_has_no_section_that_the_task_ingest_reads(tmp_path, mon
     assert "delegated or waiting" not in headings
     assert headings[0] == "today"
     assert "### Metals partnership" in brief
+    assert len(brief.split()) < 120
 
 
 def test_state_without_threads_uses_the_older_prompt(tmp_path, monkeypatch) -> None:
