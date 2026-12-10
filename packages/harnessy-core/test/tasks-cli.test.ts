@@ -628,6 +628,11 @@ describe("harnessy jarvis tasks focus and digest", () => {
 		});
 		expect(evening.focus.snapshotId).toMatch(/^[a-f0-9]{64}$/u);
 		// At midday on 5 December the invoice is 7 days late and nothing is due: the slot is empty.
+		// The seed stamps the items with the real clock. Date them before the slot, or a run after
+		// 5 December counts the late follow-up as new to chase.
+		const stored = JSON.parse(readFileSync(file, "utf8")) as { items: Array<{ createdAt: string }> };
+		for (const item of stored.items) item.createdAt = "2026-11-20T09:00:00.000Z";
+		writeFileSync(file, JSON.stringify(stored));
 		const midday = JSON.parse(
 			await output([
 				"digest",
