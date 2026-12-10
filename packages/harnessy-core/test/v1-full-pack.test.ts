@@ -145,7 +145,7 @@ describe("Harnessy v1 full compatibility pack", () => {
 			readonly tree: { readonly fileCount: number; readonly digest: string };
 		};
 		expect(report).toMatchObject({ ok: true, issues: [] });
-		expect(report.tree.fileCount).toBe(745 + engineeringSkillFiles.length);
+		expect(report.tree.fileCount).toBe(746 + engineeringSkillFiles.length);
 		expect(report.tree.digest).toMatch(/^[a-f0-9]{64}$/);
 		const provenance = JSON.parse(readFileSync(resolve(v1FullPackRoot, "resources/SOURCE.json"), "utf8"));
 		expect(provenance.source.repository).toBe("https://github.com/Flow-Research/harnessy.git");
@@ -250,8 +250,8 @@ describe("Harnessy v1 full compatibility pack", () => {
 				resolve(v1FullPackRoot, "resources/source/jarvis-cli/uv.lock"),
 				resolve(copyRoot, "resources/source/jarvis-cli/uv.lock"),
 			);
-			// The latest amendment changed jarvis.md, so altered bytes fail its recorded after-hash.
-			const briefPath = "resources/source/tools/flow-install/skills/jarvis/commands/jarvis.md";
+			// The latest amendment changed the daily-brief script, so altered bytes fail its recorded after-hash.
+			const briefPath = "resources/source/tools/flow-install/skills/life-orchestrator/scripts/daily-brief";
 			writeFileSync(resolve(copyRoot, briefPath), "unreviewed skill bytes\n");
 			const alteredBrief = spawnSync(
 				process.execPath,
@@ -260,7 +260,7 @@ describe("Harnessy v1 full compatibility pack", () => {
 			);
 			expect(alteredBrief.status).toBe(1);
 			expect(JSON.parse(alteredBrief.stdout).issues).toContain(
-				"v2-amendment-after-mismatch: tools/flow-install/skills/jarvis/commands/jarvis.md",
+				"v2-amendment-after-mismatch: tools/flow-install/skills/life-orchestrator/scripts/daily-brief",
 			);
 			cpSync(resolve(v1FullPackRoot, briefPath), resolve(copyRoot, briefPath));
 			mkdirSync(resolve(copyRoot, "resources/source/private"));
