@@ -259,7 +259,12 @@ export const runPortalCommand = async (
 				tasks,
 				openFile: io.openFile,
 				devices: io.env.HARNESSY_PORTAL_REMOTE_ORIGIN
-					? new DeviceAccess(root, io.env.HARNESSY_PORTAL_REMOTE_ORIGIN)
+					? new DeviceAccess(
+							root,
+							io.env.HARNESSY_PORTAL_REMOTE_ORIGIN,
+							undefined,
+							io.env.HARNESSY_PORTAL_DEVICE_DAYS ? Number(io.env.HARNESSY_PORTAL_DEVICE_DAYS) : undefined,
+						)
 					: undefined,
 				installToken,
 				closeWeeklyDraft: createWeeklyDraftCloser({
