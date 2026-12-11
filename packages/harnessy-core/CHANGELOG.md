@@ -149,6 +149,62 @@
 
 ### Added
 
+- `harnessy jarvis calendar import` reads the primary Google Calendar of each
+  consented gws account, read-only, for the window from 1 day back to 8 days
+  ahead. An account is read only when its primary calendar matches the
+  identity approved at consent, and only through a native gws binary that
+  matches the SHA-256 given with `--google-executable-sha256`. The importer
+  stores only opaque HMAC keys, derived flags and timestamps under
+  `~/.harnessy/calendar-import/` (0700 folder, 0600 files). Account folder
+  names, titles, descriptions and marker values are never stored or printed.
+  `--dry-run` prints counts and writes nothing. `--account` is allowed only
+  with `--dry-run`. `import-consent` records per-account consent without
+  an identity, and an unbound account is never read. `import-enroll` takes the
+  intended primary calendar ID from an owner-only file or standard input (never
+  argv), compares it in memory with the ID from one metadata call, and binds
+  consent to its keyed hash only on equality. Every import compares that hash
+  exactly. Consent is now version 3. A version 2 binding, which predates the
+  enrollment comparison, is read as unbound until `import-enroll` runs, so it
+  lists no events. Negated preparation cues such as "no preparation required"
+  do not count as preparation. The free-text classifier normalises quotes and
+  contractions, splits the text into clauses and judges each instruction with
+  its own negation and subject: an affirmative instruction for Julian gives
+  preparation, an exemption gives agenda, and an exemption scoped to other
+  people cancels nothing. A named person other than Julian is not Julian,
+  and ", but" or "and" before a new subject starts a new clause. A
+  `Jarvis-Relation: preparation|agenda` marker on an event Julian organised
+  overrides the free text; contradictory values are a conflict worth 0, and
+  that conflict holds for every copy of the meeting occurrence. The provider
+  gathers all explicit relation evidence (markers, `Jarvis-Relation`
+  declarations and accepted decisions) from every copy of an occurrence before
+  it chooses a signal: both relations give a conflict worth 0, and matching
+  evidence gives one signal, whatever the copy or account order. All copies of
+  an occurrence are merged in one place with a fixed precedence: a closure
+  suppresses the occurrence, a rejection opposed by a link or acceptance is a
+  conflict, opposing relations are a conflict, and otherwise a link is
+  verified. The same merge settles the schedule: Julian's own (organizer)
+  copy decides the current start and cancellation; without it, copies that
+  disagree on the start give a conflict; a decline on an attendee copy stays
+  local to that copy. One-time copies are grouped by their stable calendar UID,
+  so a moved meeting keeps one group; recurring occurrences add the original
+  start. The list call asks for cancellation records (`showDeleted`), and a
+  sparse cancellation without times is kept as opaque cancellation evidence
+  and matched to its series. Attendance needs a confirmed copy that Julian
+  accepted. Stored observations are version 3; an older store is read but
+  gives `unavailable` until the next import replaces it. Event IDs are per
+  calendar, so a sparse cancellation is matched only to its series in the
+  same calendar or, through the previous import, to the same identity-scoped
+  event key; otherwise it is stored as unresolved and the provider withholds
+  every verified link it could cancel (conflict, 0 points). Event, series and copy keys come from the verified identity, so a
+  decision survives a change of folder. A task marker shared by several actions
+  gives only candidates until an action marker or an accepted decision picks one. Action descriptors
+  come from the owner-only `actions.json` in the state folder, for manual and
+  scheduled runs alike. gws receives only the environment entries it needs,
+  and the importer refuses to start it when Node child-process debugging is
+  enabled. `import-schedule` prints a launchd job definition without writing or
+  loading it. The calendar provider gives the task priority engine only
+  explicitly linked or human-accepted, confirmed, accepted and future events,
+  with one signal per meeting copy.
 - The engineering loop raises a durable intervention for a remote run when
   provider admission pauses an acknowledged run or when the run needs
   reconciliation. It delivers the intervention to Garden through the signed
