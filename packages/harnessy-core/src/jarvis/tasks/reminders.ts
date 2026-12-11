@@ -674,7 +674,10 @@ export const sendDigest = async (input: SendDigestInput): Promise<SendDigestResu
 		snapshotId: focus.snapshotId,
 		channels: results,
 	});
-	const publicUrl = allowedClickUrl(options.publicPortalUrl);
+	// A portal address with no screen opens the Inbox. A tap on a task digest must open the focus list.
+	const publicPortal = allowedClickUrl(options.publicPortalUrl);
+	const publicUrl =
+		publicPortal === undefined || new URL(publicPortal).hash !== "" ? publicPortal : `${publicPortal}#/tasks/focus`;
 	const messageFor = (channel: ReminderChannel, late: boolean): ReminderMessage => {
 		const title = `${digest.push.title}${late ? " (late)" : ""}`;
 		if (channel === "desktop") {

@@ -214,6 +214,10 @@ describe("sendDigest", () => {
 			options: { portalUrl: "file:///etc/passwd", publicPortalUrl: "http://127.0.0.1:8790/#/tasks" },
 		});
 		expect(other.sent.map((entry) => "url" in entry)).toEqual([false, false]);
+		// A public portal address that names no screen opens the focus list, not the Inbox.
+		const bare = setup();
+		await bare.run("morning", lagos("08:00"), { options: { publicPortalUrl: "https://portal.example.com" } });
+		expect(bare.sent.map((entry) => entry.url).at(-1)).toBe("https://portal.example.com/#/tasks/focus");
 	});
 
 	it("does not send an empty midday digest, and records that so a later run stays silent", async () => {

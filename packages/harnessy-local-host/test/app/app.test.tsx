@@ -532,6 +532,38 @@ describe("the app against a real portal", () => {
 		await waitFor(() => expect(text()).toContain("Sign in to Harnessy"));
 		expect(window.sessionStorage.getItem("harnessy.portal.session")).toBeNull();
 	});
+
+	it("gives a paired device a new page token without the sign-in page, and tries only once", async () => {
+		let deviceCalls = 0;
+		let refuseAll = false;
+		const env: SessionEnvironment = {
+			remote: true,
+			hash: () => window.location.hash,
+			replaceUrl: (url) => window.history.replaceState(null, "", url),
+			storage: window.sessionStorage,
+			fetch: async (path, init) => {
+				if (path === "/v1/session/device") {
+					deviceCalls++;
+					const body = { token: String(deviceCalls).repeat(43), expiresAt: new Date(Date.now() + 3_600_000) };
+					return { status: 200, json: async () => JSON.parse(JSON.stringify(body)) as unknown };
+				}
+				// The first page token is refused, as after 8 hours or a portal restart. The second one is accepted.
+				const first = init.headers.Authorization === `Bearer ${"1".repeat(43)}`;
+				return { status: first || refuseAll ? 401 : 500, json: async () => ({}) };
+			},
+			now: () => Date.now(),
+		};
+		const { client, store } = await render(env);
+		await waitFor(() => expect(client.session()?.token).toBe("2".repeat(43)));
+		await waitFor(() => expect(text()).not.toContain("Loading"));
+		expect(text()).not.toContain("Sign in to Harnessy");
+		expect(deviceCalls).toBe(2);
+		// A token that is refused again within 30 seconds ends on the sign-in page: no loop of new tokens.
+		refuseAll = true;
+		await act(async () => store.reset());
+		await waitFor(() => expect(text()).toContain("Sign in to Harnessy"));
+		expect(deviceCalls).toBe(2);
+	});
 });
 
 /** A real portal over `home` with no launchd and no live ports, and the app rendered against it. */
