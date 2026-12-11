@@ -99,8 +99,9 @@ const SignedOut = ({ client, onSignedIn }: { client: SessionClient; onSignedIn: 
 		<h1 className="screen-title">Sign in to Harnessy</h1>
 		{window.location.protocol === "https:" ? (
 			<p>
-				On your signed-in desktop, open Actions → Connect a device. Open the one-time pairing link on this device
-				while connected to the configured private network. Reload after reconnecting.
+				This browser is not paired with Harnessy, or its pairing has ended. On your signed-in desktop, open Actions
+				→ Connect a device. Open the one-time pairing link in this browser on this device while connected to the
+				configured private network. A paired browser stays signed in while you keep using it.
 			</p>
 		) : (
 			<>
@@ -297,7 +298,31 @@ export const App = ({
 		const unsubscribeHash = location.subscribe(() => {
 			if (location.hash().startsWith("#code=")) void check();
 		});
-		const unsubscribeSignedOut = store.onSignedOut(() => setState("signed_out"));
+		let restoredAt = 0;
+		let restoring: Promise<void> | undefined;
+		const unsubscribeSignedOut = store.onSignedOut(() => {
+			// A page token ends after 8 hours. A paired device gets a new one without the sign-in page.
+			// Several reads can report the same refused token, so they share one attempt. A refused new
+			// token within 30 seconds shows the sign-in page: there is no loop of new tokens.
+			if (restoring !== undefined) return;
+			const signedOut = client.session() === undefined;
+			const attempt = signedOut && Date.now() - restoredAt > 30_000;
+			if (signedOut && !attempt) {
+				setState("signed_out");
+				return;
+			}
+			if (attempt) restoredAt = Date.now();
+			restoring = (attempt ? client.restoreDevice() : Promise.resolve()).then(() => {
+				restoring = undefined;
+				if (cancelled) return;
+				// A late refusal of the old token leaves a newer session in place: read again with it.
+				if (client.session() === undefined) setState("signed_out");
+				else {
+					setState("signed_in");
+					store.reset();
+				}
+			});
+		});
 		return () => {
 			cancelled = true;
 			unsubscribeHash();
