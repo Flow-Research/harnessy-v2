@@ -789,7 +789,11 @@ def _nearest_date(dates, today):
         except ValueError:
             continue
         if not match.group(3) and found < today - datetime.timedelta(days=120):
-            found = found.replace(year=today.year + 1)
+            try:
+                found = found.replace(year=today.year + 1)
+            except ValueError:
+                # 29 Feb has no day in the next year.
+                continue
         if found >= today:
             return found
     return None
@@ -869,18 +873,21 @@ def _thread_block(packet, lines, label, today):
     shown = [f"- {_clip_whole(action, 200)}" for action in actions[:THREAD_ACTIONS_MAX]]
     # A stored task leads only when its date is confirmed: the status file's actions are curated.
     confirmed = [task for task in own if task.get("due") and task.get("dueConfirmed")]
+    hidden = max(len(actions) - THREAD_ACTIONS_MAX, 0)
     if confirmed:
-        lead = (confirmed[0].get("title") or "").strip().rstrip(".").lower()
         # The same action can be in the status file and in the store: the stored one has the date.
-        rest = [action for action in actions if action.lower() != lead]
+        # The store cuts a long title, so the first 150 characters decide.
+        lead = (confirmed[0].get("title") or "").strip().rstrip(".").lower()[:150]
+        rest = [action for action in actions if action.lower()[:150] != lead]
         shown = [f"- {_task_line(confirmed[0], today, False)}"]
         shown += [f"- {_clip_whole(action, 200)}" for action in rest[: THREAD_ACTIONS_MAX - 1]]
+        hidden = max(len(rest) - (THREAD_ACTIONS_MAX - 1), 0)
     elif not shown and own:
         shown = [f"- {_task_line(task, today, False)}" for task in own[:THREAD_ACTIONS_MAX]]
     stored = packet.get("own_task_count") or len(own)
     more = []
-    if len(actions) > THREAD_ACTIONS_MAX:
-        more.append(f"{len(actions) - THREAD_ACTIONS_MAX} more in the status file")
+    if hidden:
+        more.append(f"{hidden} more in the status file")
     if stored:
         more.append(f"{stored} open in the task store")
     if shown:

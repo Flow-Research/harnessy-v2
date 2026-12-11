@@ -89,7 +89,8 @@ export const briefTodayLines = (markdown: string): string[] => {
 		if (!inside) continue;
 		const text = raw
 			.replace(/^\s*(?:[-*+]|\d+\.)\s+/u, "")
-			.replace(/[*_`]/gu, "")
+			// An underscore stays: without it a token in the text would no longer match the redaction rules of the sender.
+			.replace(/[*`]/gu, "")
 			.replace(/\s+/gu, " ")
 			.trim();
 		if (text === "") continue;

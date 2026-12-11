@@ -485,6 +485,81 @@ describe("the weekly draft reader", () => {
 });
 
 describe("working on a brief section", () => {
+	it("gives the agent every thread in full while the rows are closed, and follows a row that the reader opens", async () => {
+		const client = {
+			get: async () =>
+				({ kind: "ok", body: { runners: [{ id: "hsy", available: true }], projects: [] } }) as ApiResult,
+			terminalAction: async () => ({ kind: "ok", body: { id: "t" } }) as ApiResult,
+		};
+		const brief = [
+			"## Threads with news",
+			"",
+			"Two threads.",
+			"",
+			"### Metals · at risk",
+			"",
+			"Nothing is signed.",
+			"",
+			"**You**",
+			"",
+			"- Call the partner",
+			"",
+			"```",
+			"not part of the text",
+			"```",
+			"",
+			"### Funding · on track",
+			"",
+			"**Changed**",
+			"",
+			"- The site is live.",
+		].join("\n");
+		await renderToday(
+			[],
+			{
+				"/v1/life/brief": ok(
+					envelope({ brief: tile("ok", { date: "2026-12-12", journaled: false, truncated: false, text: brief }) }),
+				),
+			},
+			(screen) => <QuickActions client={client as never}>{screen}</QuickActions>,
+		);
+		await waitFor(() => expect(container.querySelectorAll("details.brief-thread")).toHaveLength(2));
+		const [metals, funding] = [...container.querySelectorAll<HTMLDetailsElement>("details.brief-thread")];
+		const toggle = container.querySelector<HTMLButtonElement>(".brief-threads-toggle")!;
+		// The browser opens a row and reports it: the page follows, and "Close all" shows only when every row is open.
+		const report = async (row: HTMLDetailsElement, open: boolean) => {
+			await act(async () => {
+				row.open = open;
+				row.dispatchEvent(new Event("toggle"));
+			});
+		};
+		await report(metals!, true);
+		expect(toggle.textContent).toBe("Open all");
+		await report(metals!, true);
+		await report(funding!, true);
+		expect(toggle.textContent).toBe("Close all");
+		await report(funding!, false);
+		expect(toggle.textContent).toBe("Open all");
+		expect(metals!.open).toBe(true);
+		const action = [...container.querySelectorAll("button")].find((b) => b.textContent === "Work on this")!;
+		await act(async () => action.click());
+		expect(document.querySelector(".quick-actions-context summary")?.textContent).toBe(
+			"Briefing context · 2026-12-12 · Threads with news",
+		);
+		expect(document.querySelector(".quick-actions-context pre")?.textContent).toBe(
+			[
+				"Two threads.",
+				"Metals · at risk",
+				"Nothing is signed.",
+				"You",
+				"- Call the partner",
+				"Funding · on track",
+				"Changed",
+				"- The site is live.",
+			].join("\n"),
+		);
+	});
+
 	it("opens the agent composer with that section's text and its date and title as the source", async () => {
 		const client = {
 			get: async () =>

@@ -103,7 +103,7 @@ const BriefThreads = ({ blocks }: { blocks: ReadonlyArray<Block> }) => {
 			</button>
 			{threads.map((thread, index) => (
 				<details
-					key={`${thread.name}-${index}`}
+					key={[thread.name, ...thread.facts].join(" · ")}
 					className="brief-thread"
 					open={open.has(index)}
 					onToggle={(event) => {
