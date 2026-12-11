@@ -11,6 +11,22 @@
   clipped line for each. The portal Today page shows each thread as a row with
   its state and headline; a click opens the lists, and "Open all" opens every
   thread.
+- The morning task push of the tasks service shows the "Today" lines of the
+  daily brief of that day (at most 3 lines, after the summary). When no brief
+  of the day arrived, the push ends with `Check: no daily brief received`. The
+  service keeps only those lines, in `brief-summary.json` next to the store.
+  After publication, the daily brief run sends its queued changes to the
+  service at once, so the brief arrives before the morning push. Deploy the
+  service to get this push.
+- A paired portal device stays paired while it is in use. A pairing lasts 90
+  days (it was 30), and each new page on the device gives it the full lifetime
+  again, at most once a day. Set another lifetime with
+  `HARNESSY_PORTAL_DEVICE_DAYS` (1 to 365). When a page token ends, the portal
+  page on a paired device gets a new one without the sign-in page. An expired
+  or revoked device still gets the sign-in page. No renewal takes a pairing
+  past 365 days after it was made.
+- A tap on a task digest push opens the focus list (`#/tasks/focus`) when
+  `TASKS_PORTAL_URL` names no screen.
 - The daily brief follows the working threads when the private context has a
   `threads.yaml` registry. The collector builds one packet per thread (the
   status block at the top of its `status.md`, the meetings matched in the last

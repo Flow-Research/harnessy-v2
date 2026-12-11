@@ -13,7 +13,7 @@ import { codexProviderFailureCode } from "../../ai/codex-failure.ts";
 import type { HarnessError } from "../../errors.ts";
 import { CommandRunner, type CommandRunResult, type ExternalCommand } from "../../runtime/command-runner.ts";
 import { prepareWorkspaceLifeCommand } from "../../workspace-life.ts";
-import { capturePublishedBrief, defaultTasksFile, homeTasksSyncConfig } from "../tasks/index.ts";
+import { capturePublishedBrief, defaultTasksFile, flushTasksQueue, homeTasksSyncConfig } from "../tasks/index.ts";
 import { replaceWorthReadingSection, validateWorthReadingSection } from "./artifact.ts";
 import type { LifeOrchestratorSettings } from "./config.ts";
 import { nextLifeCurriculumReadings } from "./curriculum.ts";
@@ -769,6 +769,19 @@ export const runLifeDaily = (
 							}
 							yield* ledger.markDelivered(runId, canonicalBrief, new Date().toISOString());
 							ingestDailyTaskStore(settings, canonicalBrief, date);
+							// The service needs the brief before its morning push. A failed send stays queued for the next sync.
+							yield* Effect.promise(() =>
+								Promise.resolve()
+									.then(() =>
+										flushTasksQueue({
+											tasksFile:
+												process.env.HARNESSY_TASKS_FILE?.trim() ||
+												defaultTasksFile(settings.paths.homeRoot),
+											syncConfig: homeTasksSyncConfig(settings.paths.homeRoot),
+										}),
+									)
+									.catch(() => undefined),
+							);
 							return new LifeDailyResult({
 								runId,
 								briefPath: canonicalBrief,

@@ -1023,9 +1023,12 @@ export const startPortalServer = async (options: PortalServerOptions): Promise<P
 				const token = code ? options.devices.exchange(code) : undefined;
 				if (!token) throw new RequestRefused(401, "invalid_pairing_code");
 				cookie = options.devices.cookie(token);
-			} else if (!options.devices.identify(request.headers.cookie))
-				throw new RequestRefused(401, "device_not_enrolled");
-			if (path.endsWith("/device")) await readBody(request);
+			} else {
+				if (!options.devices.identify(request.headers.cookie)) throw new RequestRefused(401, "device_not_enrolled");
+				await readBody(request);
+				// Each new page on a paired device passes here, so use of the device keeps its pairing alive.
+				cookie = options.devices.renew(request.headers.cookie);
+			}
 			const code = sessions.mintCode();
 			const grant = sessions.exchange(code.secret)!;
 			respond(

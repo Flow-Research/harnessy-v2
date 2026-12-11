@@ -19,14 +19,20 @@
  * - TASKS_NTFY_TOKEN_FILE: a file with the ntfy access token. The value is never logged.
  * - TASKS_OWNER_NAMES: comma-separated names that mean "me" in an owner field.
  * - TASKS_PORTAL_URL (optional): a portal URL that a phone can open. Without it a push has no click target.
+ *
+ * The morning push also carries the "Today" lines of the daily brief of that
+ * day. The service keeps only those lines, in `brief-summary.json` next to
+ * the store, from the brief that a Mac sends to `POST /v1/tasks/ingest`.
+ * When no brief of the day arrived before the morning push, the push says so.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import * as Result from "effect/Result";
 
 import { allowedPushUrl, allowedToken, type Fetch } from "../../notifications/remote.ts";
 import { sendTaskContentNtfy } from "../../notifications/task-content.ts";
+import { briefTodayLines, DIGEST_BRIEF_LINE_MAX, DIGEST_BRIEF_LINES_MAX } from "./digest.ts";
 import { buildFocus } from "./focus.ts";
 import {
 	REMINDER_SLOTS,
@@ -45,6 +51,34 @@ import { resolveOwnerNames } from "./sync.ts";
 export const REMINDER_TIMER_INTERVAL_MS = 60_000;
 /** The event name of a task reminder: the ntfy tag is `harnessy,tasks_digest`. */
 export const REMINDER_EVENT = "tasks_digest";
+
+export const BRIEF_SUMMARY_NAME = "brief-summary.json";
+/** The words of the "Check:" line of a morning push when no brief of that day arrived. */
+export const NO_BRIEF_CHECK = "no daily brief received";
+
+export const briefSummaryPath = (tasksFile: string): string => join(dirname(tasksFile), BRIEF_SUMMARY_NAME);
+
+/**
+ * Keep the "Today" lines of the brief of `date` for the morning push. Only
+ * these lines are kept, never the brief. A date that is not `YYYY-MM-DD`
+ * writes nothing. A write fault is thrown to the caller.
+ */
+export const writeBriefSummary = (file: string, date: string, markdown: string): void => {
+	if (!/^\d{4}-\d{2}-\d{2}$/u.test(date)) return;
+	writeFileSync(`${file}.tmp`, JSON.stringify({ date, lines: briefTodayLines(markdown) }), { mode: 0o600 });
+	renameSync(`${file}.tmp`, file);
+};
+
+/** The kept lines of the brief of `date`, or `undefined` when no brief of that date arrived or the file is unusable. */
+export const readBriefSummary = (file: string, date: string): ReadonlyArray<string> | undefined => {
+	const parsed = Result.getOrUndefined(Result.try(() => JSON.parse(readFileSync(file, "utf8")) as unknown));
+	if (typeof parsed !== "object" || parsed === null) return undefined;
+	const { date: stored, lines } = parsed as { date?: unknown; lines?: unknown };
+	if (stored !== date || !Array.isArray(lines)) return undefined;
+	return lines
+		.filter((line): line is string => typeof line === "string" && line.length <= DIGEST_BRIEF_LINE_MAX * 2)
+		.slice(0, DIGEST_BRIEF_LINES_MAX);
+};
 
 export interface ServiceReminderSettings {
 	readonly tasksFile: string;
@@ -243,8 +277,11 @@ export const startReminderTimer = (deps: ReminderTimerDeps): ReminderTimer => {
 				ownerNamesSource: "env",
 				slot,
 			});
+			// The morning push carries the brief of the day, or says that none arrived.
+			const brief = slot === "morning" ? readBriefSummary(briefSummaryPath(settings.tasksFile), day) : undefined;
 			const sent = await sendDigest({
 				slot,
+				...(slot !== "morning" ? {} : { digest: brief === undefined ? { checks: [NO_BRIEF_CHECK] } : { brief } }),
 				channels: ["push"],
 				focus,
 				at,

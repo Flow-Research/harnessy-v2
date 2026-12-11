@@ -63,6 +63,8 @@ export interface TasksHttpOptions {
 	};
 	/** The clock of the reminder status route. Defaults to the system clock. */
 	readonly now?: () => Date;
+	/** Called after a brief was ingested, with its date and text. A fault in it never fails the request. */
+	readonly onBrief?: (brief: { readonly date: string; readonly markdown: string }) => void;
 	readonly token: string;
 	readonly host?: string;
 	readonly port?: number;
@@ -224,6 +226,7 @@ interface RemindersContext {
 	readonly stateFile: string;
 	readonly slotMinutes: Readonly<Record<ReminderSlot, number>>;
 	readonly now: () => Date;
+	readonly onBrief?: TasksHttpOptions["onBrief"];
 }
 
 const clockText = (minutes: number): string =>
@@ -418,6 +421,8 @@ const handle = async (
 			undefined,
 			expected,
 		);
+		const brief = { date: body.date, markdown: body.markdown };
+		Result.try(() => reminders.onBrief?.(brief));
 		const store = snapshot(state);
 		send(
 			res,
@@ -488,6 +493,7 @@ export const startTasksHttpServer = (options: TasksHttpOptions): Promise<TasksHt
 			stateFile: options.reminders?.stateFile ?? join(dirname(options.file), REMINDERS_STATE_NAME),
 			slotMinutes: options.reminders?.slotMinutes ?? REMINDER_DEFAULTS.slotMinutes,
 			now: options.now ?? (() => new Date()),
+			...(options.onBrief === undefined ? {} : { onBrief: options.onBrief }),
 		};
 		const server: Server = createServer((req, res) => {
 			const handled = handle(state, token, options.enablePriorityBatch === true, build, reminders, req, res);
