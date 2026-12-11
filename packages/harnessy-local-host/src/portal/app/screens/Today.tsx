@@ -76,6 +76,16 @@ export const briefThreads = (
 	};
 };
 
+/** The plain text of blocks, one line for each heading, paragraph and list item. */
+export const blocksText = (blocks: ReadonlyArray<Block>): string =>
+	blocks
+		.flatMap((block): string[] => {
+			if (block.type === "heading" || block.type === "paragraph") return [inlineText(block.children)];
+			if (block.type === "list") return block.items.map((item) => `- ${inlineText(item.children)}`);
+			return [];
+		})
+		.join("\n");
+
 /** One row for each thread: the name, the state and the headline. A click opens the detail of the thread. */
 const BriefThreads = ({ blocks }: { blocks: ReadonlyArray<Block> }) => {
 	const { lead, threads } = briefThreads(blocks);
@@ -133,14 +143,15 @@ const BriefThreads = ({ blocks }: { blocks: ReadonlyArray<Block> }) => {
 
 const Brief = ({ text, date }: { text: string; date: string }) => {
 	const workOn = useBriefAction();
-	const sectionAction = (title: string) => (
+	// `text` is given for a section with rows that can be closed: the page text of a closed row has no detail.
+	const sectionAction = (title: string, text?: string) => (
 		<button
 			type="button"
 			className="button button-sm brief-section-action"
 			onClick={(event) => {
 				// innerText keeps the rendered line breaks; textContent covers environments without layout.
 				const section = event.currentTarget.parentElement?.querySelector<HTMLElement>(".brief-section-content");
-				const content = section?.innerText || section?.textContent || "";
+				const content = text ?? (section?.innerText || section?.textContent || "");
 				workOn({ text: content, source: `${date} · ${title}`, title });
 			}}
 		>
@@ -180,7 +191,10 @@ const Brief = ({ text, date }: { text: string; date: string }) => {
 							<MarkdownBlocks blocks={section.blocks} />
 						)}
 					</div>
-					{sectionAction(section.title ?? "Introduction")}
+					{sectionAction(
+						section.title ?? "Introduction",
+						section.title?.toLowerCase() === THREADS_SECTION ? blocksText(section.blocks) : undefined,
+					)}
 				</section>
 			))}
 		</div>

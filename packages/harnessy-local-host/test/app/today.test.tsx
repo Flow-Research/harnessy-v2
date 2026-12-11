@@ -11,8 +11,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { QuickActions } from "../../src/portal/app/components/QuickActions.tsx";
 
 import { DataProvider, DataStore } from "../../src/portal/app/lib/data.tsx";
+import { parseMarkdown, sectionsOf } from "../../src/portal/app/lib/markdown.ts";
 import type { ApiResult } from "../../src/portal/app/lib/session.ts";
-import { TodayScreen } from "../../src/portal/app/screens/Today.tsx";
+import { blocksText, THREADS_SECTION, TodayScreen } from "../../src/portal/app/screens/Today.tsx";
+
+const briefThreadBlocks = (text: string) =>
+	sectionsOf(parseMarkdown(text)).find((section) => section.title?.toLowerCase() === THREADS_SECTION)?.blocks ?? [];
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -175,6 +179,20 @@ describe("the Today screen", () => {
 		expect(toggle.textContent).toBe("Close all");
 		await act(async () => toggle.click());
 		expect(metals!.open || funding!.open).toBe(false);
+		// "Work on this" gets every thread in full, also while the rows are closed.
+		expect(blocksText(briefThreadBlocks(text))).toBe(
+			[
+				"Metals partnership · at risk · next date 13 Dec",
+				"Nothing is signed and the split is open.",
+				"Changed",
+				"- 9 Dec: the call named an operations lead.",
+				"You",
+				"- Call the partner · due 13 Dec",
+				"Funding · on track",
+				"Changed",
+				"- 10 Dec: the site is live.",
+			].join("\n"),
+		);
 		// The other sections keep their plain layout.
 		expect(container.querySelectorAll("details.brief-thread h3, .brief-threads h3")).toHaveLength(0);
 		expect(container.textContent).toContain("Travel · quiet");
