@@ -231,9 +231,7 @@ describe("Harnessy v1 full compatibility pack", () => {
 				{ encoding: "utf8" },
 			);
 			expect(alteredSkill.status).toBe(1);
-			expect(JSON.parse(alteredSkill.stdout).issues).toContain(
-				"v2-amendment-base-mismatch: thread-brief-20261210",
-			);
+			expect(JSON.parse(alteredSkill.stdout).issues).toContain("v2-amendment-base-mismatch: thread-brief-20261210");
 			cpSync(resolve(v1FullPackRoot, skillPath), resolve(copyRoot, skillPath));
 			writeFileSync(resolve(copyRoot, "resources/source/jarvis-cli/uv.lock"), "unreviewed lock bytes\n");
 			const altered = spawnSync(
@@ -243,9 +241,7 @@ describe("Harnessy v1 full compatibility pack", () => {
 			);
 			expect(altered.status).toBe(1);
 			// An older file no longer matches the latest amendment's bound prior tree.
-			expect(JSON.parse(altered.stdout).issues).toContain(
-				"v2-amendment-base-mismatch: thread-brief-20261210",
-			);
+			expect(JSON.parse(altered.stdout).issues).toContain("v2-amendment-base-mismatch: thread-brief-20261210");
 			cpSync(
 				resolve(v1FullPackRoot, "resources/source/jarvis-cli/uv.lock"),
 				resolve(copyRoot, "resources/source/jarvis-cli/uv.lock"),
