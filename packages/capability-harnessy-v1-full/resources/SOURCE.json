@@ -2784,6 +2784,45 @@
             }
           }
         ]
+      },
+      {
+        "id": "thread-brief-layout-20261212",
+        "owner": "harnessy-v2",
+        "reason": "A thread with news in the daily brief has a headline and short separate lists (Changed, You, Waiting on, Dates) built from the status block, in place of one clipped line for each.",
+        "baseTree": {
+          "algorithm": "sha256",
+          "digest": "a865d552e92d5a6d7f845837603857115cf78415aa9a5478e030643021684c04",
+          "fileCount": 751,
+          "byteCount": 5331376
+        },
+        "changes": [
+          {
+            "path": "tools/flow-install/skills/life-orchestrator/scripts/daily-brief",
+            "before": {
+              "size": 61952,
+              "executable": true,
+              "sha256": "d1a515e0990456d7410536539e1a2e479b1dfb16514ebf3a533c8dc226550e27"
+            },
+            "after": {
+              "size": 66123,
+              "executable": true,
+              "sha256": "3963ea345c22506d79863b99da3d962c94474243078dc929f250b69f9a5c95d3"
+            }
+          },
+          {
+            "path": "tools/flow-install/tests/test_life_orchestrator_threads.py",
+            "before": {
+              "size": 11784,
+              "executable": false,
+              "sha256": "81c3dee511471d0eee060e40db0a0ab0eadb9d9f88f303884d46d4dcb6942569"
+            },
+            "after": {
+              "size": 14583,
+              "executable": false,
+              "sha256": "7b604b4f5c39ccb877e99698705d7293698eac71c85c4e6fe4ac373f3491f078"
+            }
+          }
+        ]
       }
     ]
   },
@@ -2803,8 +2842,8 @@
   ],
   "tree": {
     "algorithm": "sha256",
-    "digest": "a865d552e92d5a6d7f845837603857115cf78415aa9a5478e030643021684c04",
+    "digest": "787c38b779d3ab49bdf3d187bfad58d3ff901a586279057882eb5f67bf9dea32",
     "fileCount": 751,
-    "byteCount": 5331376
+    "byteCount": 5338346
   }
 }

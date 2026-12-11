@@ -4,6 +4,13 @@
 
 ### Changed
 
+- A thread with news in the daily brief has a headline and short separate
+  lists: Changed (up to 3 facts from the model), You (up to 3 actions from the
+  status file or the task store), Waiting on (one entry for each person in the
+  status file), Dates (up to 3 coming dates) and Watch. The lists replace one
+  clipped line for each. The portal Today page shows each thread as a row with
+  its state and headline; a click opens the lists, and "Open all" opens every
+  thread.
 - The daily brief follows the working threads when the private context has a
   `threads.yaml` registry. The collector builds one packet per thread (the
   status block at the top of its `status.md`, the meetings matched in the last

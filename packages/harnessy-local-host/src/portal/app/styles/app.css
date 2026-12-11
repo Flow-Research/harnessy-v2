@@ -1252,6 +1252,88 @@ h6 {
 	gap: var(--space-2);
 }
 
+/*
+ * The threads of a brief: one row for each thread. A closed row shows the name, the state and the
+ * headline. An open row adds the short lists of the thread under small labels.
+ */
+.brief-threads {
+	display: flex;
+	flex-direction: column;
+}
+
+.brief-threads-toggle {
+	align-self: flex-end;
+	margin-bottom: var(--space-2);
+}
+
+.brief-thread {
+	border-top: 1px solid var(--hairline);
+	padding-block: var(--space-3);
+}
+
+.brief-thread > summary {
+	cursor: pointer;
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	list-style-position: outside;
+}
+
+.brief-thread-title {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	row-gap: 4px;
+}
+
+.brief-thread-name {
+	font: 500 15px/20px var(--font-title);
+}
+
+/* The summary is a column, so the browser draws no marker. This one shows that the row opens. */
+.brief-thread-title::before {
+	content: "▸";
+	width: 16px;
+	color: var(--text-2);
+}
+
+.brief-thread[open] .brief-thread-title::before {
+	content: "▾";
+}
+
+.brief-thread-title .pill {
+	margin-inline-start: 8px;
+}
+
+.brief-thread-headline {
+	color: var(--text-2);
+	padding-inline-start: 16px;
+}
+
+.brief-thread-body {
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-2);
+	padding-block-start: var(--space-3);
+	padding-inline-start: 16px;
+}
+
+/* A paragraph that is only bold text is the label of the list below it. */
+.brief-thread-body p:has(> strong:only-child) {
+	margin: var(--space-2) 0 0;
+	font-size: 12px;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	color: var(--text-2);
+}
+
+.brief-thread-body ul {
+	margin: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
 /* A brief that failed to load shows its recovery action directly under the reason. */
 .brief-recovery {
 	display: flex;

@@ -115,6 +115,71 @@ const cardText = (title: string) =>
 	[...container.querySelectorAll(".card")].find((card) => card.textContent?.startsWith(title))?.textContent ?? "";
 
 describe("the Today screen", () => {
+	it("shows each thread with news as a row that opens, with its state, headline and short lists", async () => {
+		const text = [
+			"## Today",
+			"",
+			"- **Metals:** call the partner (13 Dec)",
+			"",
+			"## Threads with news",
+			"",
+			"### Metals partnership · at risk · next date 13 Dec",
+			"",
+			"Nothing is signed and the split is open.",
+			"",
+			"**Changed**",
+			"",
+			"- 9 Dec: the call named an operations lead.",
+			"",
+			"**You**",
+			"",
+			"- Call the partner · due 13 Dec",
+			"",
+			"### Funding · on track",
+			"",
+			"**Changed**",
+			"",
+			"- 10 Dec: the site is live.",
+			"",
+			"## Other threads",
+			"",
+			"- **Travel** · quiet",
+		].join("\n");
+		await renderToday([], {
+			"/v1/life/brief": ok(
+				envelope({ brief: tile("ok", { date: "2026-12-12", journaled: false, truncated: false, text }) }),
+			),
+		});
+		await waitFor(() => expect(container.querySelectorAll("details.brief-thread")).toHaveLength(2));
+		const [metals, funding] = [...container.querySelectorAll<HTMLDetailsElement>("details.brief-thread")];
+		expect(metals!.open).toBe(false);
+		expect(metals!.querySelector(".brief-thread-name")?.textContent).toBe("Metals partnership");
+		expect([...metals!.querySelectorAll("summary .pill")].map((pill) => [pill.textContent, pill.className])).toEqual([
+			["at risk", "pill pill-attention"],
+			["next date 13 Dec", "pill"],
+		]);
+		expect(metals!.querySelector(".brief-thread-headline")?.textContent).toBe(
+			"Nothing is signed and the split is open.",
+		);
+		// The headline is in the row only; the detail starts at the first label.
+		expect(metals!.querySelector(".brief-thread-body")?.textContent).toBe(
+			"Changed9 Dec: the call named an operations lead.YouCall the partner · due 13 Dec",
+		);
+		// A thread with no headline starts its detail at the label and keeps its state.
+		expect(funding!.querySelector(".brief-thread-headline")).toBeNull();
+		expect(funding!.querySelector("summary .pill")?.className).toBe("pill pill-ok");
+		const toggle = container.querySelector<HTMLButtonElement>(".brief-threads-toggle")!;
+		expect(toggle.textContent).toBe("Open all");
+		await act(async () => toggle.click());
+		expect(metals!.open && funding!.open).toBe(true);
+		expect(toggle.textContent).toBe("Close all");
+		await act(async () => toggle.click());
+		expect(metals!.open || funding!.open).toBe(false);
+		// The other sections keep their plain layout.
+		expect(container.querySelectorAll("details.brief-thread h3, .brief-threads h3")).toHaveLength(0);
+		expect(container.textContent).toContain("Travel · quiet");
+	});
+
 	it("makes URLs clickable in pinned actions, section headings and reading descriptions", async () => {
 		await renderToday([], {
 			"/v1/life/brief": ok(
