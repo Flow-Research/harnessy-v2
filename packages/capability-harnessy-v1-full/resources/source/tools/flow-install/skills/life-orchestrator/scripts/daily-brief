@@ -12,6 +12,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -188,6 +189,8 @@ def wait_for_learning_readings(today, state, no_save=False):
 
 def build_prompt(state, today):
     """Construct the chief-of-staff prompt with embedded state."""
+    if uses_threads(state):
+        return build_thread_prompt(state, today)
     day_of_week = today.strftime("%A")
     month = today.strftime("%B")
     day = today.day
@@ -518,6 +521,369 @@ def compact_state(state):
         compact["learning_readings"] = None
 
     return compact
+
+
+# ── Thread-first brief ───────────────────────────────────────────────────────
+#
+# When the collector finds a thread registry (threads.yaml), the brief follows
+# the working threads. The model writes what changed and what is at risk; this
+# script prints the task and follow-up lines from the task store, so the brief
+# never creates tasks from its own text.
+
+THREAD_SECTION_ORDER = (
+    "Today",
+    "Decisions for you",
+    "Threads",
+    "Quiet threads",
+    "Not in a thread",
+    "Proposed new tasks",
+    "Worth Reading",
+)
+
+
+def uses_threads(state):
+    threads = state.get("threads") if isinstance(state, dict) else None
+    return isinstance(threads, dict) and bool(threads.get("threads"))
+
+
+def compact_thread_state(state):
+    """Trimmed state for the thread-first prompt: one packet per thread, no whole task list."""
+    threads = state.get("threads") or {}
+    pri = state.get("priorities") or {}
+    competence = state.get("competence_priorities") or {}
+    packets = []
+    for packet in threads.get("threads") or []:
+        packets.append({
+            "slug": packet.get("slug"),
+            "name": packet.get("name"),
+            "rank": packet.get("rank"),
+            "registry_state": packet.get("registry_state"),
+            "status_modified": packet.get("status_modified"),
+            "status_block": packet.get("status_block"),
+            "meetings_since_window_start": packet.get("meetings"),
+            "own_task_count": packet.get("own_task_count"),
+            "own_tasks_sample": (packet.get("own_tasks") or [])[:5],
+            "waiting_task_count": packet.get("waiting_task_count"),
+            "overdue_waiting_count": packet.get("overdue_waiting_count"),
+            "waiting_tasks_sample": (packet.get("waiting_tasks") or [])[:5],
+        })
+    previous = (state.get("life_context") or {}).get("previous_daily_brief")
+    readings = state.get("learning_readings")
+    return {
+        "priorities": {
+            "source_path": pri.get("source_path"),
+            "source_modified": pri.get("source_modified"),
+            "source_text": (pri.get("raw") or "")[:12000],
+        },
+        "competence_priorities": {
+            "source_modified": competence.get("source_modified"),
+            "source_text": (competence.get("raw") or "")[:3000],
+        },
+        "meeting_window_days": threads.get("meeting_window_days"),
+        "threads": packets,
+        "unassigned": threads.get("unassigned"),
+        "recent_decisions": threads.get("recent_decisions"),
+        "notes": state.get("notes") or {},
+        "previous_daily_brief": {
+            "path": previous.get("path"),
+            "modified": previous.get("modified"),
+            "content": (previous.get("content") or "")[:3000],
+        } if isinstance(previous, dict) else None,
+        "wiki_updates": state.get("wiki_updates"),
+        "learning_readings": {
+            "candidates": (readings.get("candidates") or [])[:12],
+            "fallback_candidates": (readings.get("fallback_candidates") or [])[:12],
+        } if isinstance(readings, dict) else None,
+    }
+
+
+def build_thread_prompt(state, today):
+    """Prompt for the thread-first brief. The model writes a fixed outline that this script completes."""
+    day_of_week = today.strftime("%A")
+    date_str = today.strftime("%Y-%m-%d")
+    nearby_calendar = ", ".join(
+        (today + datetime.timedelta(days=offset)).strftime("%A %Y-%m-%d")
+        for offset in range(-7, 8)
+    )
+    state_json = json.dumps(compact_thread_state(state), indent=2, default=str)
+    return f"""\
+You are writing Julian's personal morning brief. Julian runs many working threads at the same
+time. The brief follows those threads, so he sees the state of each one and what it needs from
+him. Write like a sharp teammate: plain words, short sentences, concrete verbs, no memo language.
+
+The state has one packet per thread in `threads`, in rank order. Each packet has the thread's
+`status_block` (State, Updated, Changed, Next, Waiting on, Dates, written by Julian's agents), the
+meetings matched to the thread in the last `meeting_window_days` days, and samples of its open
+tasks and follow-ups. A program adds the task and follow-up lines to each thread after you write,
+so do not list tasks yourself.
+
+Write exactly this outline, with these headings and nothing before the first one:
+
+## Today
+Three to five bullets. Each is one action that cannot wait, chosen across all threads by nearest
+date and by rank. Format: `- **<Thread name>:** <action> (<date or "no date recorded">)`. Write
+dates as day and month, for example "13 Dec", and say "overdue since 20 Nov" for a passed date.
+
+## Decisions for you
+Up to three bullets. Only decisions that Julian alone can make. Format:
+`- **<Thread name>:** <the decision>, <why it is needed now>`. Omit the section body with the one
+line `- None recorded.` when there is none.
+
+## Threads
+For every thread whose `registry_state` is `active`, in rank order, write:
+
+### <slug>
+- Changed: <what changed since the previous brief, from the meetings and the status block. One
+  sentence of at most 30 words with the direct facts. If nothing is newer than the previous
+  brief, write "No change recorded since <the Updated date>.">
+- Gap or risk: <only a date that passed with no result on record, in at most 20 words. Write
+  "None." in every other case.>
+
+Use the exact slug as the heading text. Write no other lines inside a thread.
+
+## Proposed new tasks
+Up to three lines for actions that appear in the meetings or status blocks and that Julian should
+track. These are proposals; nothing is saved. Format:
+`- [<slug>] <short title> · <owner> · <YYYY-MM-DD or "no date">`. Write `- None.` when there is none.
+
+## Worth Reading
+Two source-linked items chosen only from `learning_readings`. For each, a markdown link
+and one plain sentence on why it is worth Julian's time now. Never invent or repair a URL.
+
+Rules:
+- The brief must be short. Aim for 250 to 350 words in total. The program adds the task lines
+  and shows a full block only for threads with news, so keep every line to its limit.
+- Treat `priorities` as the authority on what matters and `recent_decisions` as newer than it.
+- Give each fact one home. Do not repeat an action in Today, Decisions and a thread.
+- Today is {day_of_week}, {date_str}. If a source gives only a relative day, do not turn it into
+  a numbered date unless it clearly refers to today. Never invent a date for an undated item.
+- An item missing from the records is not proof that it did not happen. Say "not recorded".
+- A proposal, discussion or action item in a meeting is not an approved decision. Meeting
+  summaries are generated and can be wrong; attribute important claims to the meeting.
+- Never turn missing financial evidence into zero. Call it unknown.
+- Do not complain that Julian has many threads. A large portfolio is intentional.
+- No title, no closing remarks, no section other than the five above.
+
+Here is the current state data:
+<state>
+{state_json}
+</state>
+
+Today's date: {date_str}
+Nearby calendar: {nearby_calendar}
+"""
+
+
+def _split_sections(text, level):
+    """Split markdown into {heading: body} for headings of the given level, keeping order."""
+    marker = "#" * level + " "
+    sections = {}
+    order = []
+    current = None
+    for line in (text or "").splitlines():
+        if line.startswith(marker):
+            current = line[len(marker):].strip()
+            if current not in sections:
+                sections[current] = []
+                order.append(current)
+            continue
+        if current is not None:
+            sections[current].append(line)
+    return {key: "\n".join(value).strip() for key, value in sections.items()}, order
+
+
+def _section(sections, name):
+    for key, value in sections.items():
+        if key.strip().lower() == name.lower():
+            return value
+    return ""
+
+
+def _model_thread_lines(body):
+    """Read the `- Changed:` and `- Gap or risk:` lines of one thread, joining wrapped lines."""
+    found = {}
+    current = None
+    for raw in (body or "").splitlines():
+        line = raw.strip()
+        lowered = line.lower()
+        if lowered.startswith("- changed:"):
+            current = "changed"
+            found[current] = line.split(":", 1)[1].strip()
+        elif lowered.startswith("- gap or risk:"):
+            current = "gap"
+            found[current] = line.split(":", 1)[1].strip()
+        elif line.startswith("- ") or not line:
+            current = None
+        elif current:
+            found[current] = (found[current] + " " + line).strip()
+    return found
+
+
+def _short_date(value):
+    try:
+        parsed = datetime.date.fromisoformat((value or "")[:10])
+    except ValueError:
+        return value or ""
+    return f"{parsed.day} {parsed.strftime('%b')}"
+
+
+def _task_line(task, today, waiting):
+    title = (task.get("title") or "").strip().rstrip(".")
+    parts = [title]
+    if waiting:
+        person = task.get("owner") or task.get("waitingOn")
+        parts = [f"{person}: {title}" if person else title]
+    due = task.get("due")
+    if due:
+        late = due < today.isoformat()
+        label = f"{'late since' if late else 'due'} {_short_date(due)}"
+        if not task.get("dueConfirmed"):
+            label += ", date unconfirmed"
+        parts.append(label)
+    return " · ".join(parts)
+
+
+def _first_date(dates):
+    """The first entry of the Dates line, without its explanation in brackets."""
+    first = (dates or "").split("·")[0].split("(")[0].strip()
+    return first[:40]
+
+
+def _clip(text, limit):
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[: limit - 1].rsplit(" ", 1)[0] + " …"
+
+
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_DATE_IN_TEXT = re.compile(r"\b(\d{1,2})(?:\s+to\s+\d{1,2})?\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:\s+(\d{4}))?", re.I)
+
+
+def _nearest_date(dates, today):
+    """The first day-and-month in the Dates line that is today or later, or None."""
+    for match in _DATE_IN_TEXT.finditer(dates or ""):
+        month = _MONTHS.index(match.group(2).lower()) + 1
+        year = int(match.group(3)) if match.group(3) else today.year
+        try:
+            found = datetime.date(year, month, int(match.group(1)))
+        except ValueError:
+            continue
+        if not match.group(3) and found < today - datetime.timedelta(days=120):
+            found = found.replace(year=today.year + 1)
+        if found >= today:
+            return found
+    return None
+
+
+def _first_action(text):
+    """The first numbered action of a status `Next` line ("1) a. 2) b." gives "a")."""
+    parts = re.split(r"\s*\d\)\s+", (text or "").strip())
+    actions = [part.strip().rstrip(".") for part in parts if part.strip()]
+    return (actions[0] if actions else ""), max(len(actions) - 1, 0)
+
+
+def assemble_thread_brief(model_text, state, today):
+    """Build the final brief from the model's outline and the thread packets.
+
+    The brief stays short: a thread gets a block only when it has news (a matched
+    meeting, a status update since yesterday, or a date or due task within three
+    days). Every other thread is one line. Task lines come from the task store.
+    """
+    threads = (state.get("threads") or {})
+    packets = threads.get("threads") or []
+    sections, _ = _split_sections(model_text, 2)
+    model_threads, _ = _split_sections(_section(sections, "Threads"), 3)
+    by_slug = {key.strip().lower(): _model_thread_lines(value) for key, value in model_threads.items()}
+    news_cutoff = (today - datetime.timedelta(days=1)).isoformat()
+    soon = today + datetime.timedelta(days=3)
+
+    def bullets(name, limit, fallback):
+        kept = [line for line in _section(sections, name).splitlines() if line.strip().startswith("- ")][:limit]
+        return kept or [fallback]
+
+    out = ["## Today", ""] + bullets("Today", 5, "- Not written by the model. Read the threads below.") + [""]
+    decisions = bullets("Decisions for you", 3, "- None recorded.")
+    if decisions != ["- None recorded."]:
+        out += ["## Decisions for you", ""] + decisions + [""]
+    blocks = []
+    others = []
+    for packet in packets:
+        block = packet.get("status_block") or {}
+        name = packet.get("name") or packet.get("slug")
+        lines = by_slug.get((packet.get("slug") or "").lower(), {})
+        updated = block.get("updated") or ""
+        state_text = (block.get("state") or "no status block").split("(")[0].strip()
+        next_date = _nearest_date(block.get("dates"), today)
+        own = packet.get("own_tasks") or []
+        due_soon = any(task.get("due") and task["due"] <= soon.isoformat() for task in own)
+        has_news = (
+            bool(packet.get("meetings"))
+            or bool(updated and updated >= news_cutoff)
+            or bool(next_date and next_date <= soon)
+            or due_soon
+        )
+        label = f"**{name}** · {state_text}"
+        if next_date:
+            label += f" · next date {_short_date(next_date.isoformat())}"
+        if packet.get("registry_state") != "active" or not has_news:
+            if not block.get("state"):
+                label = f"**{name}** · its status file has no status block"
+            elif updated:
+                label += f" · no change since {_short_date(updated)}"
+            others.append(f"- {label}")
+            continue
+        changed = lines.get("changed", "")
+        if not changed or changed.lower().startswith("no change recorded"):
+            changed = block.get("changed") or "not recorded"
+        blocks += [f"### {label.replace('**', '')}", "", f"- Changed: {_clip(changed, 170)}"]
+        # The status file's first action is curated; a stored task leads only when its date is confirmed.
+        confirmed = [task for task in own if task.get("due") and task.get("dueConfirmed")]
+        stored = packet.get("own_task_count") or len(own)
+        tail = f" ({stored} open in the task store)" if stored else ""
+        if confirmed:
+            blocks.append(f"- You: {_task_line(confirmed[0], today, False)}{tail}")
+        elif block.get("next"):
+            action, _more = _first_action(block["next"])
+            blocks.append(f"- You: {_clip(action, 160)}{tail}")
+        elif own:
+            blocks.append(f"- You: {_task_line(own[0], today, False)}{tail}")
+        late = [
+            task for task in packet.get("waiting_tasks") or []
+            if task.get("due") and task["due"] < today.isoformat()
+        ]
+        if late:
+            people = []
+            for task in late:
+                person = (task.get("owner") or task.get("waitingOn") or "unknown").strip()
+                if person not in people:
+                    people.append(person)
+            count = packet.get("overdue_waiting_count") or len(late)
+            blocks.append(f"- Late ({count}): {', '.join(people[:4])}")
+        slipped = lines.get("gap", "")
+        if slipped and not slipped.lower().startswith("none"):
+            blocks.append(f"- Slipped: {_clip(slipped, 200)}")
+        blocks.append("")
+    if blocks:
+        out += ["## Threads with news", ""] + blocks
+    if others:
+        out += ["## Other threads", ""] + others + [""]
+    loose = threads.get("unassigned") or {}
+    loose_own = loose.get("own_tasks") or []
+    loose_meetings = loose.get("meetings") or []
+    if loose_own or loose_meetings:
+        parts = []
+        if loose_own:
+            parts.append(f"{loose.get('task_count')} open items")
+        if loose_meetings:
+            parts.append(f"{len(loose_meetings)} recent meetings")
+        out += ["## Not in a thread", "", f"- {' and '.join(parts)} have no thread. See the Tasks page.", ""]
+    proposed = [
+        line for line in _section(sections, "Proposed new tasks").splitlines()
+        if line.strip().startswith("- ") and line.strip().lower() not in ("- none.", "- none")
+    ][:3]
+    if proposed:
+        out += ["## Proposed new tasks", "", "Not saved until you add them."] + [""] + proposed + [""]
+    out += ["## Worth Reading", "", _section(sections, "Worth Reading") or "", ""]
+    return "\n".join(out).rstrip() + "\n"
 
 
 def call_ai(prompt):
@@ -1023,6 +1389,8 @@ def main():
     if brief is None:
         print("Error: failed to generate brief", file=sys.stderr)
         sys.exit(1)
+    if uses_threads(state):
+        brief = assemble_thread_brief(brief, state, today)
     if len(brief.encode("utf-8")) > args.max_output_bytes:
         print(
             f"Error: generated brief exceeds {args.max_output_bytes} UTF-8 bytes",

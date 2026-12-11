@@ -4,6 +4,17 @@
 
 ### Changed
 
+- The daily brief follows the working threads when the private context has a
+  `threads.yaml` registry. The collector builds one packet per thread (the
+  status block at the top of its `status.md`, the meetings matched in the last
+  three days, and its open tasks and follow-ups). The brief has the sections
+  Today, Decisions for you, Threads, Quiet threads, Not in a thread, Proposed
+  new tasks and Worth Reading. The script prints each thread's task and
+  follow-up lines from the task store. The brief has no "Decisions and Actions
+  for You" or "Delegated or Waiting" section, so a published thread brief adds
+  no tasks to the store. The prompt no longer carries the whole task list, and
+  it reads the newest entries of `decisions.md`. Without `threads.yaml` the
+  brief keeps its earlier format.
 - The Fathom poll writes every new note to one folder,
   `meeting_publication.source_path` (`flow/meetings`). `meeting-routes.yaml`
   and the project folders set only the note's `Project:` tag, with aliases

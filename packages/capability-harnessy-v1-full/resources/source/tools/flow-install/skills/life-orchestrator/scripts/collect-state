@@ -693,6 +693,13 @@ def collect_tracked_tasks():
                 "priority": item.get("priority"),
                 "outcome": outcome,
                 "carriedFrom": item.get("carriedFrom"),
+                "project": item.get("project"),
+                "kind": item.get("kind"),
+                "waitingOn": item.get("waitingOn"),
+                "dueAuthority": item.get("dueAuthority"),
+                "sourceKind": (item.get("source") or {}).get("kind")
+                if isinstance(item.get("source"), dict) else None,
+                "createdAt": item.get("createdAt"),
             })
         if len(tracked) >= 500:
             break
@@ -1394,6 +1401,254 @@ def save_crawl(current_hash):
         print(f"Warning: could not save crawl state: {e}", file=sys.stderr)
 
 
+# ── Working threads ──────────────────────────────────────────────────────────
+
+THREADS_FILE = os.path.join(PRIVATE_DIR, "threads.yaml")
+_STATUS_BLOCK_KEYS = {
+    "state": "state",
+    "updated": "updated",
+    "changed": "changed",
+    "next (julian)": "next",
+    "next": "next",
+    "waiting on": "waiting_on",
+    "dates": "dates",
+}
+_STATUS_BLOCK_LINE = re.compile(r"^([A-Za-z][A-Za-z ()]{1,24}):\s*(.*)$")
+
+
+def _registry_scalar(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def parse_threads_registry(text):
+    """Parse the restricted YAML of threads.yaml without a YAML dependency.
+
+    Supported: `threads:` followed by `- slug: x` items with `key: value` lines.
+    A value is a scalar, a quoted scalar or an inline list `[a, b]`.
+    """
+    threads = []
+    current = None
+    in_threads = False
+    for raw in (text or "").splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not raw.startswith((" ", "\t")):
+            in_threads = stripped == "threads:"
+            continue
+        if not in_threads:
+            continue
+        if stripped.startswith("- "):
+            current = {}
+            threads.append(current)
+            stripped = stripped[2:].strip()
+        if current is None or ":" not in stripped:
+            continue
+        key, value = stripped.split(":", 1)
+        key = key.strip()
+        value = value.strip()
+        if value.startswith("[") and value.endswith("]"):
+            current[key] = [
+                _registry_scalar(part).lower()
+                for part in value[1:-1].split(",")
+                if part.strip()
+            ]
+        elif key == "rank":
+            try:
+                current[key] = int(value)
+            except ValueError:
+                current[key] = 999
+        else:
+            current[key] = _registry_scalar(value)
+    valid = [t for t in threads if t.get("slug") and t.get("status")]
+    valid.sort(key=lambda t: (t.get("rank", 999), t["slug"]))
+    return valid
+
+
+def parse_status_block(text):
+    """Read the fixed block at the top of a thread status file.
+
+    The block is the `Key: value` lines between the title and the first `##`
+    heading: State, Updated, Changed, Next (Julian), Waiting on, Dates.
+    """
+    block = {}
+    seen_title = False
+    for raw in (text or "").splitlines()[:40]:
+        line = raw.strip()
+        if line.startswith("# ") and not seen_title:
+            seen_title = True
+            block["title"] = line[2:].strip()
+            continue
+        if line.startswith("## "):
+            break
+        match = _STATUS_BLOCK_LINE.match(line)
+        if not match:
+            continue
+        key = _STATUS_BLOCK_KEYS.get(match.group(1).strip().lower())
+        if key and key not in block:
+            block[key] = match.group(2).strip()[:900]
+    return block
+
+
+def task_owner_names():
+    """Names that mean the user owns a task: env, then the sync config, then the login name."""
+    names = []
+    env = os.environ.get("HARNESSY_TASKS_OWNER_NAMES", "")
+    names.extend(part.strip() for part in env.split(",") if part.strip())
+    config = read_json(os.path.expanduser("~/.config/harnessy/tasks-sync.json"))
+    if isinstance(config, dict) and isinstance(config.get("ownerNames"), list):
+        names.extend(str(n).strip() for n in config["ownerNames"] if str(n).strip())
+    names.append(_USERNAME)
+    return sorted({n.lower() for n in names if n})
+
+
+def _is_own_task(task, owner_names):
+    owner = (task.get("owner") or "").lower()
+    if not owner:
+        return task.get("kind") != "followup"
+    words = set(re.findall(r"[a-z0-9']+", owner))
+    return any(name in words or name == owner for name in owner_names) or bool(
+        words & {"me", "both", "all"}
+    )
+
+
+def _task_sort_key(task):
+    return (task.get("due") or "9999-99-99", -(len(task.get("createdAt") or "")), task.get("createdAt") or "")
+
+
+def _thread_task_row(task):
+    return {
+        "id": task.get("id"),
+        "title": _compact_text(task.get("title") or "", max_chars=160),
+        "owner": task.get("owner"),
+        "waitingOn": task.get("waitingOn"),
+        "due": task.get("due"),
+        "dueConfirmed": task.get("dueAuthority") == "human",
+    }
+
+
+def _match_thread(text_parts, threads):
+    """Return the slug whose keywords match best, or None. `text_parts` is [(text, weight)].
+
+    `threads` is in rank order, so on an equal score the thread of higher rank keeps the item.
+    """
+    best_slug, best_score = None, 0
+    for thread in threads:
+        score = 0
+        for text, weight in text_parts:
+            for keyword in thread.get("keywords") or []:
+                if keyword and keyword in text:
+                    score += weight
+        if score > best_score:
+            best_slug, best_score = thread["slug"], score
+    return best_slug
+
+
+def collect_recent_decisions(max_chars=3500):
+    """The newest part of the user's decision log. Entries are appended, so read the end."""
+    text = read_file(os.path.join(PRIVATE_DIR, "decisions.md"))
+    if not text:
+        return None
+    tail = text[-max_chars:]
+    cut = tail.find("\n---\n")
+    return tail[cut + 5:] if 0 <= cut < len(tail) - 400 else tail
+
+
+def collect_threads(tracked_tasks, recent_meetings, today=None):
+    """Build one packet per working thread from threads.yaml.
+
+    Returns None when the registry is absent, so the brief keeps its older format.
+    """
+    registry = parse_threads_registry(read_file(THREADS_FILE))
+    if not registry:
+        return None
+    today = today or datetime.date.today()
+    meeting_days = int(os.environ.get("LIFE_ORCHESTRATOR_THREAD_MEETING_DAYS", "3"))
+    meeting_cutoff = (today - datetime.timedelta(days=max(meeting_days - 1, 0))).isoformat()
+    owner_names = task_owner_names()
+    tracked = [t for t in tracked_tasks or [] if isinstance(t, dict)]
+    slugs = {t["slug"] for t in registry}
+
+    meetings_by_thread = {slug: [] for slug in slugs}
+    unassigned_meetings = []
+    for meeting in recent_meetings or []:
+        if (meeting.get("date") or "") < meeting_cutoff:
+            continue
+        if len(meeting.get("summary") or "") < 40 and not meeting.get("action_items"):
+            continue  # a note with no real summary and no actions carries nothing for a thread
+        parts = [
+            ((meeting.get("title") or "").lower() + " " + (meeting.get("path") or "").lower(), 3),
+            ((meeting.get("summary") or "").lower(), 1),
+            (" ".join(meeting.get("action_items") or []).lower(), 1),
+        ]
+        slug = _match_thread(parts, registry)
+        tag = (meeting.get("project") or "").lower()
+        if slug is None and tag in slugs and tag != "flow":
+            slug = tag
+        row = {
+            "date": meeting.get("date"),
+            "title": meeting.get("title"),
+            "path": meeting.get("path"),
+            "summary": _compact_text(meeting.get("summary") or "", max_chars=700),
+            "action_items": (meeting.get("action_items") or [])[:6],
+        }
+        if slug is None:
+            unassigned_meetings.append(row)
+        else:
+            meetings_by_thread[slug].append(row)
+
+    packets = []
+    for thread in registry:
+        slug = thread["slug"]
+        state = (thread.get("state") or "active").lower()
+        if state not in ("active", "watch"):
+            continue
+        status_path = os.path.join(PRIVATE_DIR, thread["status"])
+        status_text = read_file(status_path) or ""
+        block = parse_status_block(status_text)
+        own = [t for t in tracked if t.get("project") == slug and _is_own_task(t, owner_names)]
+        others = [t for t in tracked if t.get("project") == slug and not _is_own_task(t, owner_names)]
+        own.sort(key=_task_sort_key)
+        others.sort(key=_task_sort_key)
+        packets.append({
+            "slug": slug,
+            "name": thread.get("name") or slug,
+            "rank": thread.get("rank", 999),
+            "registry_state": state,
+            "status_path": os.path.relpath(status_path, PROJECT_ROOT),
+            "status_modified": file_modified_iso(status_path),
+            "status_block": block,
+            "status_block_missing": not block.get("state"),
+            "own_tasks": [_thread_task_row(t) for t in own[:8]],
+            "own_task_count": len(own),
+            "waiting_tasks": [_thread_task_row(t) for t in others[:8]],
+            "waiting_task_count": len(others),
+            "overdue_waiting_count": sum(
+                1 for t in others if t.get("due") and t["due"] < today.isoformat()
+            ),
+            "meetings": meetings_by_thread.get(slug, [])[:4],
+        })
+
+    loose = [t for t in tracked if t.get("project") not in slugs]
+    loose_own = sorted((t for t in loose if _is_own_task(t, owner_names)), key=_task_sort_key)
+    return {
+        "registry_path": os.path.relpath(THREADS_FILE, PROJECT_ROOT),
+        "registry_modified": file_modified_iso(THREADS_FILE),
+        "meeting_window_days": meeting_days,
+        "threads": packets,
+        "unassigned": {
+            "task_count": len(loose),
+            "brief_paragraph_count": sum(1 for t in loose if t.get("sourceKind") == "brief"),
+            "own_tasks": [_thread_task_row(t) for t in loose_own[:3]],
+            "meetings": unassigned_meetings[:6],
+        },
+        "recent_decisions": collect_recent_decisions(),
+    }
+
+
 # ── Main ─────────────────────────────────────────────────────────────────────
 
 def main():
@@ -1406,6 +1661,8 @@ def main():
     )
     args = parser.parse_args()
 
+    tracked_tasks = collect_tracked_tasks()
+    recent_meetings = collect_recent_meetings()
     state = {
         "priorities": collect_priorities(),
         "competence_priorities": collect_competence_priorities(),
@@ -1413,8 +1670,9 @@ def main():
         "project_context_vaults": collect_project_context_vaults(),
         "life_context": collect_life_context(),
         "notes": collect_notes(),
-        "tracked_tasks": collect_tracked_tasks(),
-        "recent_meetings": collect_recent_meetings(),
+        "tracked_tasks": tracked_tasks,
+        "recent_meetings": recent_meetings,
+        "threads": collect_threads(tracked_tasks, recent_meetings),
         "git": collect_git(),
         "agents": collect_agents(),
         "tmux_sessions": collect_tmux(),

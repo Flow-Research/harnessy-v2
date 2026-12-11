@@ -2736,6 +2736,54 @@
             }
           }
         ]
+      },
+      {
+        "id": "thread-brief-20261210",
+        "owner": "harnessy-v2",
+        "reason": "The daily brief follows the working threads of a threads.yaml registry: the collector builds one packet per thread and the brief script assembles a short thread-first brief that adds no tasks.",
+        "baseTree": {
+          "algorithm": "sha256",
+          "digest": "4a141bf3d16b3bb22bb35fa033c155cb8b16230296baeb0c2dbc3f2e219681bd",
+          "fileCount": 750,
+          "byteCount": 5292985
+        },
+        "changes": [
+          {
+            "path": "tools/flow-install/skills/life-orchestrator/scripts/collect-state",
+            "before": {
+              "size": 51827,
+              "executable": true,
+              "sha256": "522ac97cf5fa379f4afea8f7afc0a229cbafda490c893d296678eef5866f2dd8"
+            },
+            "after": {
+              "size": 61981,
+              "executable": true,
+              "sha256": "f8df07701fb4f0ca68db00676f2c431e154b4fe1f9da84f9b588cbad3fdfd820"
+            }
+          },
+          {
+            "path": "tools/flow-install/skills/life-orchestrator/scripts/daily-brief",
+            "before": {
+              "size": 45499,
+              "executable": true,
+              "sha256": "904e5e4aef919703696d2b4836a6432ed65a2fc4916c420879b65ad43ffd01e6"
+            },
+            "after": {
+              "size": 61952,
+              "executable": true,
+              "sha256": "d1a515e0990456d7410536539e1a2e479b1dfb16514ebf3a533c8dc226550e27"
+            }
+          },
+          {
+            "path": "tools/flow-install/tests/test_life_orchestrator_threads.py",
+            "before": null,
+            "after": {
+              "size": 11784,
+              "executable": false,
+              "sha256": "81c3dee511471d0eee060e40db0a0ab0eadb9d9f88f303884d46d4dcb6942569"
+            }
+          }
+        ]
       }
     ]
   },
@@ -2755,8 +2803,8 @@
   ],
   "tree": {
     "algorithm": "sha256",
-    "digest": "4a141bf3d16b3bb22bb35fa033c155cb8b16230296baeb0c2dbc3f2e219681bd",
-    "fileCount": 750,
-    "byteCount": 5292985
+    "digest": "a865d552e92d5a6d7f845837603857115cf78415aa9a5478e030643021684c04",
+    "fileCount": 751,
+    "byteCount": 5331376
   }
 }
