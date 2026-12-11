@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { briefTodayLines } from "../src/jarvis/tasks/digest.ts";
 import { buildFocus, cutTitle, type FocusSlot, renderDigest, renderFocusText } from "../src/jarvis/tasks/index.ts";
+import { cleanLines, TASK_CONTENT_LIMITS } from "../src/notifications/sanitize.ts";
 import { realisticStore, realisticStoreWithDates, storedTask, storeOf } from "./support/tasks-focus-fixture.ts";
 
 // 10:00 in Africa/Lagos on 1 December 2026.
@@ -312,7 +313,7 @@ describe("renderDigest", () => {
 		]);
 	});
 
-	it("takes the Today lines of a brief as plain text, at most four and each at most 160 characters", () => {
+	it("takes the Today lines of a brief as plain text, at most three and each at most 120 characters", () => {
 		const brief = [
 			"# Daily brief",
 			"",
@@ -321,9 +322,8 @@ describe("renderDigest", () => {
 			"- **Sauri Metals:** send the term sheet by `13 Dec`.",
 			"* Garden: confirm the launch date.",
 			"",
-			"3. Call the bank.",
-			`- ${"x".repeat(300)}`,
-			"- A fifth line.",
+			`3. ${"x".repeat(300)}`,
+			"- A fourth line.",
 			"",
 			"## Decisions for you",
 			"- Not a Today line.",
@@ -331,36 +331,46 @@ describe("renderDigest", () => {
 		expect(briefTodayLines(brief)).toEqual([
 			"Sauri Metals: send the term sheet by 13 Dec.",
 			"Garden: confirm the launch date.",
-			"Call the bank.",
-			`${"x".repeat(159)}…`,
+			`${"x".repeat(119)}…`,
 		]);
 		expect(briefTodayLines("## Threads\n- Not today.\n")).toEqual([]);
 		expect(briefTodayLines("## today\r\n- Windows line ends.\r\n")).toEqual(["Windows line ends."]);
 	});
 
-	it("puts the lines of the brief after the summary, with their own size limit", () => {
-		const items = Array.from({ length: 8 }, (_, i) =>
-			storedTask(i + 1, { title: "é".repeat(200), owner: "Julian Duru", due: "2026-12-01" }),
-		);
-		const focus = buildFocus(storeOf(items), at, { ownerNames: ["Julian Duru"], ownerNamesSource: "config" });
-		const plain = renderDigest(focus, "morning", "text").push.body.split("\n");
-		const body = renderDigest(focus, "morning", "text", {
+	it("puts the lines of the brief after the summary, inside the limits of the push sender", () => {
+		const titled = (title: string) =>
+			Array.from({ length: 8 }, (_, i) => storedTask(i + 1, { title, owner: "Julian Duru", due: "2026-12-01" }));
+		const focusOf = (title: string, source: "config" | "login" = "config") =>
+			buildFocus(storeOf(titled(title)), at, { ownerNames: ["Julian Duru"], ownerNamesSource: source });
+		const short = focusOf("Send the note");
+		const plain = renderDigest(short, "morning", "text").push.body.split("\n");
+		const body = renderDigest(short, "morning", "text", {
 			brief: ["Send the term sheet.", "Confirm the launch date."],
 		}).push.body.split("\n");
-		expect(body.slice(0, 4)).toEqual([
+		expect(body.slice(0, 5)).toEqual([
 			"8 due today",
 			"Brief today:",
 			"– Send the term sheet.",
 			"– Confirm the launch date.",
+			"Tasks:",
 		]);
-		expect(body[4]).toBe("Tasks:");
-		// The brief takes no room from the task lines.
 		expect(body.slice(5)).toEqual(plain.slice(1));
-		const long = renderDigest(focus, "morning", "text", { brief: Array.from({ length: 9 }, () => "é".repeat(160)) });
-		const kept = long.push.body.split("\n").filter((line) => line.startsWith("– "));
-		expect(kept.length).toBe(2);
-		expect(Buffer.byteLength(long.push.body, "utf8")).toBeLessThanOrEqual(900 + 700 + 40);
-		expect(renderDigest(focus, "morning", "text", { brief: [] }).push.body.split("\n")).toEqual(plain);
+		expect(renderDigest(short, "morning", "text", { brief: [] }).push.body.split("\n")).toEqual(plain);
+		// The sender keeps at most 12 lines and 900 bytes, and drops lines from the end. The body must pass it whole,
+		// with its Check line, for the longest brief and the longest titles.
+		for (const title of ["Send the note", "é".repeat(200)]) {
+			const full = renderDigest(focusOf(title, "login"), "morning", "text", {
+				brief: Array.from({ length: 9 }, () => "é".repeat(120)),
+				checks: ["sync failed"],
+			}).push.body;
+			expect(cleanLines(full, TASK_CONTENT_LIMITS.bodyLines, TASK_CONTENT_LIMITS.bodyBytes)).toBe(full);
+			expect(full.split("\n").at(-1)).toBe("Check: owner names not set; sync failed");
+			expect(full.split("\n")[1]).toBe("Brief today:");
+			expect(full.split("\n").filter((line) => line.startsWith("– ")).length).toBeGreaterThanOrEqual(1);
+		}
+		// A brief with only a line that is too long for the limit adds no heading.
+		const none = renderDigest(short, "morning", "text", { brief: ["é".repeat(400)] }).push.body.split("\n");
+		expect(none).toEqual(plain);
 	});
 
 	it("puts one Check line in the push body when there is a warning, and keeps the summary", () => {

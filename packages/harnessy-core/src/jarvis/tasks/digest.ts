@@ -5,6 +5,7 @@
  * which groups a slot shows, and writes the lines. It reads no file, no
  * network and no clock, and it sends nothing.
  */
+import { TASK_CONTENT_LIMITS } from "../../notifications/sanitize.ts";
 import {
 	FOCUS_GROUPS,
 	FOCUS_WARNING_TEXT,
@@ -28,14 +29,14 @@ export const DIGEST_MIDDAY_OVERDUE_DAYS = 3;
 export const DIGEST_TITLE_MAX = 80;
 /** A push body has the summary and at most this many item lines. */
 export const DIGEST_PUSH_LINES_MAX = 6;
-/** A push body is at most this many bytes of UTF-8, without the lines of the brief. */
+/** A push body is at most this many bytes of UTF-8, with the lines of the brief. */
 export const DIGEST_PUSH_BYTES_MAX = 900;
 /** A morning push has at most this many lines of the daily brief. */
-export const DIGEST_BRIEF_LINES_MAX = 4;
+export const DIGEST_BRIEF_LINES_MAX = 3;
 /** A line of the brief is cut to this many characters (code points). */
-export const DIGEST_BRIEF_LINE_MAX = 160;
-/** The lines of the brief in a push are at most this many bytes of UTF-8. */
-export const DIGEST_BRIEF_BYTES_MAX = 700;
+export const DIGEST_BRIEF_LINE_MAX = 120;
+/** The lines of the brief in a push, with their heading, are at most this many bytes of UTF-8. */
+export const DIGEST_BRIEF_BYTES_MAX = 400;
 
 export interface Digest {
 	readonly slot: FocusSlot;
@@ -195,7 +196,8 @@ const PUSH_CHECKS: Readonly<Record<string, string>> = { owner_names_not_configur
 
 /**
  * The summary always stays. Item lines are dropped from the end to keep the "Check:" line inside the limit.
- * The lines of the brief come after the summary and have their own limit, so they take no room from the items.
+ * The lines of the brief come after the summary. The whole body stays inside `DIGEST_PUSH_BYTES_MAX` and
+ * the line limit of the push sender (`TASK_CONTENT_LIMITS`), which would otherwise drop lines from the end.
  */
 const pushBody = (
 	summary: string,
@@ -204,22 +206,25 @@ const pushBody = (
 	brief: ReadonlyArray<string> = [],
 ): string => {
 	const check = checks.length > 0 ? [`Check: ${checks.join("; ")}`] : [];
-	const briefLines: string[] = [];
-	let briefBytes = 0;
+	const today: string[] = [];
+	let briefBytes = Buffer.byteLength("\nBrief today:", "utf8");
 	for (const line of brief.slice(0, DIGEST_BRIEF_LINES_MAX)) {
 		briefBytes += 1 + Buffer.byteLength(`– ${line}`, "utf8");
 		if (briefBytes > DIGEST_BRIEF_BYTES_MAX) break;
-		briefLines.push(`– ${line}`);
+		today.push(`– ${line}`);
 	}
-	const today = briefLines.length > 0 ? ["Brief today:", ...briefLines, "Tasks:"] : [];
-	const kept = [summary];
-	let bytes = Buffer.byteLength([summary, ...check].join("\n"), "utf8");
-	for (const line of lines.filter((entry) => entry.startsWith("• ")).slice(0, DIGEST_PUSH_LINES_MAX)) {
+	if (today.length > 0) today.unshift("Brief today:");
+	const label = today.length > 0 ? ["Tasks:"] : [];
+	const fixed = [summary, ...today, ...label, ...check];
+	const items: string[] = [];
+	let bytes = Buffer.byteLength(fixed.join("\n"), "utf8");
+	const room = Math.min(DIGEST_PUSH_LINES_MAX, TASK_CONTENT_LIMITS.bodyLines - fixed.length);
+	for (const line of lines.filter((entry) => entry.startsWith("• ")).slice(0, Math.max(0, room))) {
 		bytes += 1 + Buffer.byteLength(line, "utf8");
 		if (bytes > DIGEST_PUSH_BYTES_MAX) break;
-		kept.push(line);
+		items.push(line);
 	}
-	return [kept[0] as string, ...today, ...kept.slice(1), ...check].join("\n");
+	return [summary, ...today, ...(items.length > 0 ? label : []), ...items, ...check].join("\n");
 };
 
 export const renderDigest = (

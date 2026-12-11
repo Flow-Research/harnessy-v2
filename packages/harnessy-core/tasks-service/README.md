@@ -109,7 +109,7 @@ file leaves them unset.
 | `TASKS_NTFY_INTERNAL_HOSTS` | Optional. The exact internal ntfy hosts that plain `http` may use, with commas between them |
 
 - The morning push also shows the "Today" lines of the daily brief of that
-  day (at most 4 lines). A Mac sends the brief to `POST /v1/tasks/ingest`
+  day (at most 3 lines). A Mac sends the brief to `POST /v1/tasks/ingest`
   after publication. The service keeps only those lines, in
   `brief-summary.json` next to the store. When no brief of the day arrived
   before the morning push, the push ends with `Check: no daily brief received`.

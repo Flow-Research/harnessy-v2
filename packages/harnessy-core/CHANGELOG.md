@@ -5,7 +5,7 @@
 ### Changed
 
 - The morning task push of the tasks service shows the "Today" lines of the
-  daily brief of that day (at most 4 lines, after the summary). When no brief
+  daily brief of that day (at most 3 lines, after the summary). When no brief
   of the day arrived, the push ends with `Check: no daily brief received`. The
   service keeps only those lines, in `brief-summary.json` next to the store.
   After publication, the daily brief run sends its queued changes to the
