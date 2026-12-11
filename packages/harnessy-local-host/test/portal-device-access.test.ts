@@ -52,10 +52,21 @@ it("renews a device in use, at most once a day, and never an expired or revoked 
 	expect(devices.renew(cookie)).toBeUndefined();
 	expect(devices.identify(cookie)).toBeUndefined();
 	const other = devices.exchange(devices.pair("Other").url.split("#pair=")[1]!)!;
-	devices.revoke(devices.list()[0]!.id);
+	const revoked = devices.exchange(devices.pair("Revoked").url.split("#pair=")[1]!)!;
+	devices.revoke(devices.list()[1]!.id);
 	now += 2 * day;
-	expect(devices.renew(devices.cookie(other))).toBeUndefined();
+	expect(devices.renew(devices.cookie(revoked))).toBeUndefined();
 	expect(devices.renew(undefined)).toBeUndefined();
+	// Steady use renews the pairing until one year after pairing, and never past it.
+	const used = devices.cookie(other);
+	const pairedAt = now - 2 * day;
+	while (devices.identify(used)) {
+		devices.renew(used);
+		now += 20 * day;
+	}
+	expect(devices.list()).toEqual([]);
+	expect(now - pairedAt).toBeGreaterThan(365 * day);
+	expect(now - pairedAt).toBeLessThanOrEqual(385 * day);
 	expect(() => new DeviceAccess(root, "https://fixture.example", () => now, 0)).toThrow("invalid_device_lifetime");
 	expect(() => new DeviceAccess(root, "https://fixture.example", () => now, 1.5)).toThrow("invalid_device_lifetime");
 });

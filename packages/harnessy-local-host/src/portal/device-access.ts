@@ -7,6 +7,8 @@ interface Device {
 	hash: string;
 	expiresAt: number;
 	name: string;
+	/** When the device was paired. A device stored before this field gets it at its first renewal. */
+	pairedAt?: number;
 }
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const secret = () => randomBytes(32).toString("base64url");
@@ -14,6 +16,8 @@ const DAY = 86400000;
 const COOKIE = /(?:^|;\s*)__Host-harnessy_device=([A-Za-z0-9_-]{43})(?:;|$)/u;
 /** How long a pairing lasts after its last use, when the caller names no other lifetime. */
 export const DEVICE_LIFETIME_DAYS = 90;
+/** No renewal takes a pairing past this age. The device must then be paired again from the desktop. */
+export const DEVICE_MAX_AGE_DAYS = 365;
 
 /** One-time desktop-authorised enrollment. Durable device secrets are stored only as hashes. */
 export class DeviceAccess {
@@ -63,6 +67,7 @@ export class DeviceAccess {
 			name: pending.name,
 			hash: digest(token),
 			expiresAt: this.clock() + this.lifetimeMs,
+			pairedAt: this.clock(),
 		});
 		this.save();
 		return token;
@@ -77,21 +82,25 @@ export class DeviceAccess {
 	/**
 	 * Give a live device its full lifetime again, so a device in use stays paired.
 	 * Returns the cookie to set, or `undefined` when the device is unknown or was renewed in the last day.
-	 * An expired or revoked device is never renewed.
+	 * An expired or revoked device is never renewed, and no renewal passes `DEVICE_MAX_AGE_DAYS` after pairing.
 	 */
 	renew(cookie: string | undefined) {
 		const device = this.find(cookie);
-		const expiresAt = this.clock() + this.lifetimeMs;
-		if (!device || expiresAt - device.expiresAt < DAY) return undefined;
+		if (!device) return undefined;
+		const now = this.clock();
+		const pairedAt = device.pairedAt ?? now;
+		const expiresAt = Math.min(now + this.lifetimeMs, pairedAt + DEVICE_MAX_AGE_DAYS * DAY);
+		if (expiresAt - device.expiresAt < DAY) return undefined;
 		device.expiresAt = expiresAt;
+		device.pairedAt = pairedAt;
 		this.save();
-		return this.cookie(COOKIE.exec(cookie ?? "")![1]!);
+		return this.cookie(COOKIE.exec(cookie ?? "")![1]!, expiresAt - now);
 	}
 	revoke(id: string) {
 		this.devices = this.devices.filter((d) => d.id !== id);
 		this.save();
 	}
-	cookie(token: string) {
-		return `__Host-harnessy_device=${token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=${this.lifetimeMs / 1000}`;
+	cookie(token: string, lifetimeMs = this.lifetimeMs) {
+		return `__Host-harnessy_device=${token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(lifetimeMs / 1000)}`;
 	}
 }

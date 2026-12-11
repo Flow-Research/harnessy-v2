@@ -9,7 +9,8 @@
   again, at most once a day. Set another lifetime with
   `HARNESSY_PORTAL_DEVICE_DAYS` (1 to 365). When a page token ends, the portal
   page on a paired device gets a new one without the sign-in page. An expired
-  or revoked device still gets the sign-in page.
+  or revoked device still gets the sign-in page. No renewal takes a pairing
+  past 365 days after it was made.
 - A tap on a task digest push opens the focus list (`#/tasks/focus`) when
   `TASKS_PORTAL_URL` names no screen.
 - The daily brief follows the working threads when the private context has a
