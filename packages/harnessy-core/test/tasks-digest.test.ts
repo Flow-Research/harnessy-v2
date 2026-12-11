@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-
+import { briefTodayLines } from "../src/jarvis/tasks/digest.ts";
 import { buildFocus, cutTitle, type FocusSlot, renderDigest, renderFocusText } from "../src/jarvis/tasks/index.ts";
 import { realisticStore, realisticStoreWithDates, storedTask, storeOf } from "./support/tasks-focus-fixture.ts";
 
@@ -310,6 +310,57 @@ describe("renderDigest", () => {
 			"2 need a date or an owner",
 			"3 new since yesterday",
 		]);
+	});
+
+	it("takes the Today lines of a brief as plain text, at most four and each at most 160 characters", () => {
+		const brief = [
+			"# Daily brief",
+			"",
+			"## Today",
+			"",
+			"- **Sauri Metals:** send the term sheet by `13 Dec`.",
+			"* Garden: confirm the launch date.",
+			"",
+			"3. Call the bank.",
+			`- ${"x".repeat(300)}`,
+			"- A fifth line.",
+			"",
+			"## Decisions for you",
+			"- Not a Today line.",
+		].join("\n");
+		expect(briefTodayLines(brief)).toEqual([
+			"Sauri Metals: send the term sheet by 13 Dec.",
+			"Garden: confirm the launch date.",
+			"Call the bank.",
+			`${"x".repeat(159)}…`,
+		]);
+		expect(briefTodayLines("## Threads\n- Not today.\n")).toEqual([]);
+		expect(briefTodayLines("## today\r\n- Windows line ends.\r\n")).toEqual(["Windows line ends."]);
+	});
+
+	it("puts the lines of the brief after the summary, with their own size limit", () => {
+		const items = Array.from({ length: 8 }, (_, i) =>
+			storedTask(i + 1, { title: "é".repeat(200), owner: "Julian Duru", due: "2026-12-01" }),
+		);
+		const focus = buildFocus(storeOf(items), at, { ownerNames: ["Julian Duru"], ownerNamesSource: "config" });
+		const plain = renderDigest(focus, "morning", "text").push.body.split("\n");
+		const body = renderDigest(focus, "morning", "text", {
+			brief: ["Send the term sheet.", "Confirm the launch date."],
+		}).push.body.split("\n");
+		expect(body.slice(0, 4)).toEqual([
+			"8 due today",
+			"Brief today:",
+			"– Send the term sheet.",
+			"– Confirm the launch date.",
+		]);
+		expect(body[4]).toBe("Tasks:");
+		// The brief takes no room from the task lines.
+		expect(body.slice(5)).toEqual(plain.slice(1));
+		const long = renderDigest(focus, "morning", "text", { brief: Array.from({ length: 9 }, () => "é".repeat(160)) });
+		const kept = long.push.body.split("\n").filter((line) => line.startsWith("– "));
+		expect(kept.length).toBe(2);
+		expect(Buffer.byteLength(long.push.body, "utf8")).toBeLessThanOrEqual(900 + 700 + 40);
+		expect(renderDigest(focus, "morning", "text", { brief: [] }).push.body.split("\n")).toEqual(plain);
 	});
 
 	it("puts one Check line in the push body when there is a warning, and keeps the summary", () => {

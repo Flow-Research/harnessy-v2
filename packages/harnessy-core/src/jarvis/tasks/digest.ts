@@ -28,8 +28,14 @@ export const DIGEST_MIDDAY_OVERDUE_DAYS = 3;
 export const DIGEST_TITLE_MAX = 80;
 /** A push body has the summary and at most this many item lines. */
 export const DIGEST_PUSH_LINES_MAX = 6;
-/** A push body is at most this many bytes of UTF-8. */
+/** A push body is at most this many bytes of UTF-8, without the lines of the brief. */
 export const DIGEST_PUSH_BYTES_MAX = 900;
+/** A morning push has at most this many lines of the daily brief. */
+export const DIGEST_BRIEF_LINES_MAX = 4;
+/** A line of the brief is cut to this many characters (code points). */
+export const DIGEST_BRIEF_LINE_MAX = 160;
+/** The lines of the brief in a push are at most this many bytes of UTF-8. */
+export const DIGEST_BRIEF_BYTES_MAX = 700;
 
 export interface Digest {
 	readonly slot: FocusSlot;
@@ -60,7 +66,40 @@ export interface DigestOptions {
 	readonly notices?: ReadonlyArray<string>;
 	/** A few words for each such notice, for the "Check:" line of the push body, for example "sync failed". */
 	readonly checks?: ReadonlyArray<string>;
+	/** The "Today" lines of the daily brief of this day (see `briefTodayLines`). The push body shows them after the summary. */
+	readonly brief?: ReadonlyArray<string>;
 }
+
+/**
+ * The lines of the `## Today` section of a daily brief, as plain text: at
+ * most `DIGEST_BRIEF_LINES_MAX` lines of at most `DIGEST_BRIEF_LINE_MAX`
+ * characters, with the list marker and the Markdown emphasis marks removed.
+ * A brief with no such section gives no line.
+ */
+export const briefTodayLines = (markdown: string): string[] => {
+	const lines: string[] = [];
+	let inside = false;
+	for (const raw of markdown.split(/\r?\n/u)) {
+		if (/^##\s/u.test(raw)) {
+			if (inside) break;
+			inside = /^##\s+Today\s*$/iu.test(raw);
+			continue;
+		}
+		if (!inside) continue;
+		const text = raw
+			.replace(/^\s*(?:[-*+]|\d+\.)\s+/u, "")
+			.replace(/[*_`]/gu, "")
+			.replace(/\s+/gu, " ")
+			.trim();
+		if (text === "") continue;
+		const points = [...text];
+		lines.push(
+			points.length > DIGEST_BRIEF_LINE_MAX ? `${points.slice(0, DIGEST_BRIEF_LINE_MAX - 1).join("")}…` : text,
+		);
+		if (lines.length === DIGEST_BRIEF_LINES_MAX) break;
+	}
+	return lines;
+};
 
 interface Section {
 	readonly heading: string;
@@ -154,9 +193,25 @@ export const digestDocument = (digest: Omit<Digest, "output">, focus: Focus) => 
 
 const PUSH_CHECKS: Readonly<Record<string, string>> = { owner_names_not_configured: "owner names not set" };
 
-/** The summary always stays. Item lines are dropped from the end to keep the "Check:" line inside the limit. */
-const pushBody = (summary: string, lines: ReadonlyArray<string>, checks: ReadonlyArray<string>): string => {
+/**
+ * The summary always stays. Item lines are dropped from the end to keep the "Check:" line inside the limit.
+ * The lines of the brief come after the summary and have their own limit, so they take no room from the items.
+ */
+const pushBody = (
+	summary: string,
+	lines: ReadonlyArray<string>,
+	checks: ReadonlyArray<string>,
+	brief: ReadonlyArray<string> = [],
+): string => {
 	const check = checks.length > 0 ? [`Check: ${checks.join("; ")}`] : [];
+	const briefLines: string[] = [];
+	let briefBytes = 0;
+	for (const line of brief.slice(0, DIGEST_BRIEF_LINES_MAX)) {
+		briefBytes += 1 + Buffer.byteLength(`– ${line}`, "utf8");
+		if (briefBytes > DIGEST_BRIEF_BYTES_MAX) break;
+		briefLines.push(`– ${line}`);
+	}
+	const today = briefLines.length > 0 ? ["Brief today:", ...briefLines, "Tasks:"] : [];
 	const kept = [summary];
 	let bytes = Buffer.byteLength([summary, ...check].join("\n"), "utf8");
 	for (const line of lines.filter((entry) => entry.startsWith("• ")).slice(0, DIGEST_PUSH_LINES_MAX)) {
@@ -164,7 +219,7 @@ const pushBody = (summary: string, lines: ReadonlyArray<string>, checks: Readonl
 		if (bytes > DIGEST_PUSH_BYTES_MAX) break;
 		kept.push(line);
 	}
-	return [...kept, ...check].join("\n");
+	return [kept[0] as string, ...today, ...kept.slice(1), ...check].join("\n");
 };
 
 export const renderDigest = (
@@ -249,7 +304,15 @@ export const renderDigest = (
 	const checks = [...focus.warnings.map((code) => PUSH_CHECKS[code] ?? code), ...(options.checks ?? [])];
 	const footer = `Revision ${focus.revision} · snapshot ${focus.snapshotId.slice(0, 8)}`;
 	const text = [summary, ...lines, ...notices, footer].join("\n");
-	const digest = { slot, title, summary, empty, lines, text, push: { title, body: pushBody(summary, lines, checks) } };
+	const digest = {
+		slot,
+		title,
+		summary,
+		empty,
+		lines,
+		text,
+		push: { title, body: pushBody(summary, lines, checks, options.brief) },
+	};
 	return {
 		...digest,
 		output: format === "json" ? JSON.stringify(digestDocument(digest, focus), null, 2) : digest.text,

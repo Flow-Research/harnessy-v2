@@ -4,6 +4,13 @@
 
 ### Changed
 
+- The morning task push of the tasks service shows the "Today" lines of the
+  daily brief of that day (at most 4 lines, after the summary). When no brief
+  of the day arrived, the push ends with `Check: no daily brief received`. The
+  service keeps only those lines, in `brief-summary.json` next to the store.
+  After publication, the daily brief run sends its queued changes to the
+  service at once, so the brief arrives before the morning push. Deploy the
+  service to get this push.
 - The daily brief follows the working threads when the private context has a
   `threads.yaml` registry. The collector builds one packet per thread (the
   status block at the top of its `status.md`, the meetings matched in the last

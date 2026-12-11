@@ -15,7 +15,13 @@
  */
 
 import { loadTasksAuthToken, startTasksHttpServer, TASKS_SERVICE_PORT } from "./http.ts";
-import { ntfyReminderSender, readServiceReminderSetup, startReminderTimer } from "./reminder-service.ts";
+import {
+	briefSummaryPath,
+	ntfyReminderSender,
+	readServiceReminderSetup,
+	startReminderTimer,
+	writeBriefSummary,
+} from "./reminder-service.ts";
 
 const file = process.env.TASKS_FILE?.trim() || "/data/tasks.json";
 const host = process.env.HOST?.trim() || "0.0.0.0";
@@ -37,6 +43,13 @@ const server = await startTasksHttpServer({
 	reminders: reminders.enabled
 		? { enabled: true, stateFile: reminders.settings.stateFile, slotMinutes: reminders.settings.slotMinutes }
 		: { enabled: false },
+	// The lines are kept only for the morning push, so a service with no reminders keeps nothing.
+	...(reminders.enabled
+		? {
+				onBrief: ({ date, markdown }: { date: string; markdown: string }) =>
+					writeBriefSummary(briefSummaryPath(file), date, markdown),
+			}
+		: {}),
 });
 console.log(`tasks-service listening on ${server.url}`);
 if (reminders.enabled) {
