@@ -920,6 +920,7 @@ test("publish cannot reach registry commands when live npm differs from pinned e
 		"executor/package.json",
 		"executor/bun.lock",
 		"LICENSE",
+		"scripts/licenses/pi-MIT.txt",
 		"executor/LICENSE",
 		"executor/VENDOR.md",
 		"packages/harnessy-core/CLAUDE_BRIDGE_VENDOR.md",
