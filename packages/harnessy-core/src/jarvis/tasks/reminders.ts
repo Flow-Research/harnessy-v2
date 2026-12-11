@@ -676,8 +676,11 @@ export const sendDigest = async (input: SendDigestInput): Promise<SendDigestResu
 	});
 	// A portal address with no screen opens the Inbox. A tap on a task digest must open the focus list.
 	const publicPortal = allowedClickUrl(options.publicPortalUrl);
+	// An address that is too long with the screen keeps its own form.
 	const publicUrl =
-		publicPortal === undefined || new URL(publicPortal).hash !== "" ? publicPortal : `${publicPortal}#/tasks/focus`;
+		publicPortal === undefined || new URL(publicPortal).hash !== ""
+			? publicPortal
+			: (allowedClickUrl(`${publicPortal}#/tasks/focus`) ?? publicPortal);
 	const messageFor = (channel: ReminderChannel, late: boolean): ReminderMessage => {
 		const title = `${digest.push.title}${late ? " (late)" : ""}`;
 		if (channel === "desktop") {

@@ -317,7 +317,10 @@ export const App = ({
 				if (cancelled) return;
 				// A late refusal of the old token leaves a newer session in place: read again with it.
 				if (client.session() === undefined) setState("signed_out");
-				else store.reset();
+				else {
+					setState("signed_in");
+					store.reset();
+				}
 			});
 		});
 		return () => {

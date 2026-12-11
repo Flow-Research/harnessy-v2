@@ -218,6 +218,11 @@ describe("sendDigest", () => {
 		const bare = setup();
 		await bare.run("morning", lagos("08:00"), { options: { publicPortalUrl: "https://portal.example.com" } });
 		expect(bare.sent.map((entry) => entry.url).at(-1)).toBe("https://portal.example.com/#/tasks/focus");
+		// An address that the screen would make too long is sent as it is.
+		const long = `https://portal.example.com/${"a".repeat(2015)}`;
+		const longest = setup();
+		await longest.run("morning", lagos("08:00"), { options: { publicPortalUrl: long } });
+		expect(longest.sent.map((entry) => entry.url).at(-1)).toBe(long);
 	});
 
 	it("does not send an empty midday digest, and records that so a later run stays silent", async () => {

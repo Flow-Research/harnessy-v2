@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { afterEach, expect, it } from "vitest";
 import { DeviceAccess } from "../src/portal/device-access.ts";
 import { startPortalServer } from "../src/portal/server.ts";
@@ -67,6 +67,43 @@ it("renews a device in use, at most once a day, and never an expired or revoked 
 	expect(devices.list()).toEqual([]);
 	expect(now - pairedAt).toBeGreaterThan(365 * day);
 	expect(now - pairedAt).toBeLessThanOrEqual(385 * day);
+	// A lifetime of one day renews after half a day, so a device in use stays paired.
+	const daily = new DeviceAccess(tempDir("devices-daily"), "https://fixture.example", () => now, 1);
+	const dailyCookie = daily.cookie(daily.exchange(daily.pair("Daily").url.split("#pair=")[1]!)!);
+	now += 6 * 60 * 60 * 1000;
+	expect(daily.renew(dailyCookie)).toBeUndefined();
+	now += 7 * 60 * 60 * 1000;
+	expect(daily.renew(dailyCookie)).toBe(dailyCookie);
+	now += 20 * 60 * 60 * 1000;
+	expect(daily.identify(dailyCookie)).toBeTruthy();
+	// A device stored before `pairedAt` existed was paired 30 days before its expiry: the cap counts from then.
+	const legacyRoot = tempDir("devices-legacy");
+	const seed = new DeviceAccess(legacyRoot, "https://fixture.example", () => now);
+	const legacyCookie = seed.cookie(seed.exchange(seed.pair("Legacy").url.split("#pair=")[1]!)!);
+	const stored = JSON.parse(readFileSync(seed.file, "utf8")) as Array<Record<string, unknown>>;
+	const legacyPairedAt = now - 29 * day;
+	writeFileSync(
+		seed.file,
+		JSON.stringify([{ ...stored[0], pairedAt: undefined, expiresAt: legacyPairedAt + 30 * day }]),
+	);
+	const legacy = new DeviceAccess(legacyRoot, "https://fixture.example", () => now);
+	expect(legacy.renew(legacyCookie)).toBe(legacyCookie);
+	while (legacy.identify(legacyCookie)) {
+		legacy.renew(legacyCookie);
+		now += 20 * day;
+	}
+	expect(now - legacyPairedAt).toBeLessThanOrEqual(385 * day);
+	// A renewal that cannot be saved changes nothing, so the next request renews again.
+	const stuckRoot = tempDir("devices-stuck");
+	const stuck = new DeviceAccess(stuckRoot, "https://fixture.example", () => now);
+	const stuckCookie = stuck.cookie(stuck.exchange(stuck.pair("Stuck").url.split("#pair=")[1]!)!);
+	const expiry = stuck.list()[0]!.expiresAt;
+	now += 3 * day;
+	mkdirSync(`${stuck.file}.tmp`);
+	expect(() => stuck.renew(stuckCookie)).toThrow();
+	expect(stuck.list()[0]!.expiresAt).toBe(expiry);
+	rmdirSync(`${stuck.file}.tmp`);
+	expect(stuck.renew(stuckCookie)).toBe(stuckCookie);
 	expect(() => new DeviceAccess(root, "https://fixture.example", () => now, 0)).toThrow("invalid_device_lifetime");
 	expect(() => new DeviceAccess(root, "https://fixture.example", () => now, 1.5)).toThrow("invalid_device_lifetime");
 });

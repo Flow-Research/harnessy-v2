@@ -18,6 +18,8 @@ const COOKIE = /(?:^|;\s*)__Host-harnessy_device=([A-Za-z0-9_-]{43})(?:;|$)/u;
 export const DEVICE_LIFETIME_DAYS = 90;
 /** No renewal takes a pairing past this age. The device must then be paired again from the desktop. */
 export const DEVICE_MAX_AGE_DAYS = 365;
+/** The lifetime of a pairing before `pairedAt` was stored. It gives the pairing time of such a device. */
+const LEGACY_LIFETIME_DAYS = 30;
 
 /** One-time desktop-authorised enrollment. Durable device secrets are stored only as hashes. */
 export class DeviceAccess {
@@ -81,19 +83,28 @@ export class DeviceAccess {
 	}
 	/**
 	 * Give a live device its full lifetime again, so a device in use stays paired.
-	 * Returns the cookie to set, or `undefined` when the device is unknown or was renewed in the last day.
+	 * Returns the cookie to set, or `undefined` when the device is unknown or the renewal would add less than
+	 * a day (less than half the lifetime, when that is shorter).
 	 * An expired or revoked device is never renewed, and no renewal passes `DEVICE_MAX_AGE_DAYS` after pairing.
 	 */
 	renew(cookie: string | undefined) {
 		const device = this.find(cookie);
 		if (!device) return undefined;
 		const now = this.clock();
-		const pairedAt = device.pairedAt ?? now;
+		const pairedAt = device.pairedAt ?? device.expiresAt - LEGACY_LIFETIME_DAYS * DAY;
 		const expiresAt = Math.min(now + this.lifetimeMs, pairedAt + DEVICE_MAX_AGE_DAYS * DAY);
-		if (expiresAt - device.expiresAt < DAY) return undefined;
+		if (expiresAt - device.expiresAt < Math.min(DAY, this.lifetimeMs / 2)) return undefined;
+		const before = { expiresAt: device.expiresAt, pairedAt: device.pairedAt };
 		device.expiresAt = expiresAt;
 		device.pairedAt = pairedAt;
-		this.save();
+		try {
+			this.save();
+		} catch (error) {
+			// The stored pairing is unchanged, so the next request must try the renewal again.
+			device.expiresAt = before.expiresAt;
+			device.pairedAt = before.pairedAt;
+			throw error;
+		}
 		return this.cookie(COOKIE.exec(cookie ?? "")![1]!, expiresAt - now);
 	}
 	revoke(id: string) {
