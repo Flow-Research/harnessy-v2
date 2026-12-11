@@ -5,10 +5,13 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { startTasksHttpServer, type TasksHttpServer } from "../src/jarvis/tasks/http.ts";
 import {
+	briefSummaryPath,
 	ntfyReminderSender,
+	readBriefSummary,
 	readServiceReminderSetup,
 	type ServiceReminderSettings,
 	startReminderTimer,
+	writeBriefSummary,
 } from "../src/jarvis/tasks/reminder-service.ts";
 import { type ReminderMessage, type ReminderSender, readReminderState } from "../src/jarvis/tasks/reminders.ts";
 import type { Fetch } from "../src/notifications/remote.ts";
@@ -690,5 +693,86 @@ describe("GET /v1/reminders/status", () => {
 		const damaged = await get(off);
 		expect(damaged.status).toBe(500);
 		expect(JSON.parse(damaged.text)).toEqual({ ok: false, error: "reminders_state_unreadable" });
+	});
+});
+
+describe("the daily brief in the morning push", () => {
+	const brief =
+		"# Brief\n\n## Today\n\n- **Sauri:** send the term sheet.\n- Confirm the launch date.\n\n## Threads\n- Other.\n";
+
+	it("shows the Today lines of the brief of the day in the morning push only", async () => {
+		const { tasksFile, setup } = service();
+		writeBriefSummary(briefSummaryPath(tasksFile), "2026-12-01", brief);
+		const h = clocked(enabled(setup));
+		await h.tickAt("08:00");
+		await h.tickAt("13:00");
+		expect(h.sent.length).toBe(2);
+		expect(h.sent[0]!.body.split("\n").slice(1, 5)).toEqual([
+			"Brief today:",
+			"– Sauri: send the term sheet.",
+			"– Confirm the launch date.",
+			"Tasks:",
+		]);
+		expect(h.sent[0]!.body).not.toContain("Check:");
+		expect(h.sent[1]!.body).not.toMatch(/Brief today|Check:/u);
+	});
+
+	it("says that no brief arrived when the kept brief is of another day, is missing or cannot be read", async () => {
+		const stale = service();
+		writeBriefSummary(briefSummaryPath(stale.tasksFile), "2026-11-30", brief);
+		const first = clocked(enabled(stale.setup));
+		await first.tickAt("08:00");
+		expect(first.sent[0]!.body.split("\n").at(-1)).toBe("Check: no daily brief received");
+		expect(first.sent[0]!.body).not.toContain("Brief today:");
+		const missing = service();
+		const second = clocked(enabled(missing.setup));
+		await second.tickAt("08:00");
+		expect(second.sent[0]!.body.split("\n").at(-1)).toBe("Check: no daily brief received");
+		const broken = service();
+		writeFileSync(briefSummaryPath(broken.tasksFile), "{not json");
+		const third = clocked(enabled(broken.setup));
+		await third.tickAt("08:00");
+		expect(third.sent[0]!.body.split("\n").at(-1)).toBe("Check: no daily brief received");
+	});
+
+	it("keeps only the Today lines, and nothing for a date that is not a calendar date", () => {
+		const { root, tasksFile } = service();
+		const file = briefSummaryPath(tasksFile);
+		expect(file).toBe(join(root, "brief-summary.json"));
+		writeBriefSummary(file, "../2026-12-01", brief);
+		expect(readBriefSummary(file, "../2026-12-01")).toBeUndefined();
+		writeBriefSummary(file, "2026-12-01", brief);
+		expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+			date: "2026-12-01",
+			lines: ["Sauri: send the term sheet.", "Confirm the launch date."],
+		});
+		expect(readBriefSummary(file, "2026-12-02")).toBeUndefined();
+		// A brief with no Today section arrived: the push has no brief line and no "not received" note.
+		writeBriefSummary(file, "2026-12-01", "## Threads\n- Other.\n");
+		expect(readBriefSummary(file, "2026-12-01")).toEqual([]);
+	});
+
+	it("gives an ingested brief to the service hook, and a fault in the hook does not fail the request", async () => {
+		const { tasksFile } = service();
+		const seen: Array<{ date: string; markdown: string }> = [];
+		const server = await startTasksHttpServer({
+			file: tasksFile,
+			token: TOKEN,
+			host: "127.0.0.1",
+			port: 0,
+			onBrief: (entry) => {
+				seen.push(entry);
+				throw new Error("disk full");
+			},
+		});
+		servers.push(server);
+		const { revision } = JSON.parse(readFileSync(tasksFile, "utf8")) as { revision: number };
+		const response = await fetch(`${server.url}/v1/tasks/ingest`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json", "if-match": `"${revision}"` },
+			body: JSON.stringify({ markdown: brief, date: "2026-12-01" }),
+		});
+		expect(response.status).toBe(200);
+		expect(seen).toEqual([{ date: "2026-12-01", markdown: brief }]);
 	});
 });

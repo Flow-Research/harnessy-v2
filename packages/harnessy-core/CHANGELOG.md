@@ -4,6 +4,13 @@
 
 ### Changed
 
+- The morning task push of the tasks service shows the "Today" lines of the
+  daily brief of that day (at most 3 lines, after the summary). When no brief
+  of the day arrived, the push ends with `Check: no daily brief received`. The
+  service keeps only those lines, in `brief-summary.json` next to the store.
+  After publication, the daily brief run sends its queued changes to the
+  service at once, so the brief arrives before the morning push. Deploy the
+  service to get this push.
 - A paired portal device stays paired while it is in use. A pairing lasts 90
   days (it was 30), and each new page on the device gives it the full lifetime
   again, at most once a day. Set another lifetime with
