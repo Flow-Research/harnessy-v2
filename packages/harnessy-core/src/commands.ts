@@ -5,6 +5,7 @@ import { capabilityCommand } from "./cli/capability.ts";
 import { connectorCommand } from "./cli/connector.ts";
 import { depsCommand } from "./cli/deps.ts";
 import { engineeringCommand } from "./cli/engineering.ts";
+import { evalsCommand } from "./cli/evals.ts";
 import { bootstrapCommand, initCommand, installCommand } from "./cli/install.ts";
 import { jarvisCommand } from "./cli/jarvis.ts";
 import { mcpCommand } from "./cli/mcp.ts";
@@ -36,6 +37,7 @@ export const rootCommand = Command.make("harnessy").pipe(
 		workCommand,
 		engineeringCommand,
 		attestCommand,
+		evalsCommand,
 	] as const),
 	Command.withDescription("Harnessy capability harness CLI"),
 );
