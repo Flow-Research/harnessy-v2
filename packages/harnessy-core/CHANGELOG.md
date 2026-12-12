@@ -172,6 +172,13 @@
 
 ### Added
 
+- `harnessy evals run` scores a pipeline against recorded cases and prints
+  recall, precision and project accuracy with the lost items of each case.
+  With `--baseline` the exit code is 1 when a metric is lower, an item is lost,
+  a project is newly wrong or the cases are not the same. `harnessy evals miss`
+  records a lost or mislabelled meeting follow-up as an expected item of the
+  case of its note. The first pipeline is the meeting follow-up capture. See
+  `docs/pipeline-evals.md`.
 - The engineering loop raises a durable intervention for a remote run when
   provider admission pauses an acknowledged run or when the run needs
   reconciliation. It delivers the intervention to Garden through the signed
