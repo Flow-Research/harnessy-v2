@@ -333,6 +333,11 @@ describe("renderDigest", () => {
 			"Garden: confirm the launch date.",
 			`${"x".repeat(119)}…`,
 		]);
+		// An underscore stays, so a token in a line still matches the redaction rules of the push sender.
+		const token = `tk_${"a1B2".repeat(4)}`;
+		const [line] = briefTodayLines(`## Today\n- Rotate ${token} today.\n`);
+		expect(line).toBe(`Rotate ${token} today.`);
+		expect(cleanLines(line!, TASK_CONTENT_LIMITS.bodyLines, TASK_CONTENT_LIMITS.bodyBytes)).not.toContain(token);
 		expect(briefTodayLines("## Threads\n- Not today.\n")).toEqual([]);
 		expect(briefTodayLines("## today\r\n- Windows line ends.\r\n")).toEqual(["Windows line ends."]);
 	});

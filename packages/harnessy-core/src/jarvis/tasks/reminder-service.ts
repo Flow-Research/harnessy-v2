@@ -65,6 +65,9 @@ export const briefSummaryPath = (tasksFile: string): string => join(dirname(task
  */
 export const writeBriefSummary = (file: string, date: string, markdown: string): void => {
 	if (!/^\d{4}-\d{2}-\d{2}$/u.test(date)) return;
+	// A late send of an older brief must not replace the lines of a newer day.
+	const kept = Result.getOrUndefined(Result.try(() => JSON.parse(readFileSync(file, "utf8")) as { date?: unknown }));
+	if (typeof kept?.date === "string" && /^\d{4}-\d{2}-\d{2}$/u.test(kept.date) && kept.date > date) return;
 	writeFileSync(`${file}.tmp`, JSON.stringify({ date, lines: briefTodayLines(markdown) }), { mode: 0o600 });
 	renameSync(`${file}.tmp`, file);
 };

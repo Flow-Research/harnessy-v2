@@ -5,6 +5,8 @@
  * ledger has no read state, so the app never says "unread".
  */
 
+import { useState } from "react";
+
 import { CloseWeeklyDraft } from "../components/CloseWeeklyDraft.tsx";
 import { ErrorBoundary, PlainTextFallback } from "../components/ErrorBoundary.tsx";
 import { GenerateBrief } from "../components/GenerateBrief.tsx";
@@ -16,7 +18,7 @@ import { WorthReading } from "../components/WorthReading.tsx";
 import type { Job, JobsResponse, LifeBriefResponse, LifeWeeklyDraftResponse, TodayResponse } from "../lib/api-types.ts";
 import { useResource } from "../lib/data.tsx";
 import { dateTime, dayLabel, relativeTime } from "../lib/format.ts";
-import { parseMarkdown, sectionsOf } from "../lib/markdown.ts";
+import { type Block, inlineText, parseMarkdown, sectionsOf } from "../lib/markdown.ts";
 import { routeHref } from "../lib/router.ts";
 
 export const PINNED_SECTIONS = ["Decisions and Actions for You", "Delegated or Waiting"] as const;
@@ -29,16 +31,127 @@ export const JOB_TONE: Readonly<Record<Job["health"], Tone>> = {
 	unknown: "idle",
 };
 
+/** The section of a thread brief that has one `###` block for each thread with news. */
+export const THREADS_SECTION = "threads with news";
+
+const THREAD_STATE_PILL: Readonly<Record<string, string>> = {
+	"on track": "pill pill-ok",
+	"at risk": "pill pill-attention",
+	blocked: "pill pill-attention",
+};
+
+export interface BriefThread {
+	/** The thread name: the heading text before the first " · ". */
+	readonly name: string;
+	/** The other parts of the heading: the state and, when there is one, the next date. */
+	readonly facts: ReadonlyArray<string>;
+	/** The first paragraph of the thread, when it is plain text and not a bold label. */
+	readonly headline: string | undefined;
+	readonly blocks: ReadonlyArray<Block>;
+}
+
+/** Split a section at its `###` headings. `lead` is what comes before the first one. */
+export const briefThreads = (
+	blocks: ReadonlyArray<Block>,
+): { readonly lead: ReadonlyArray<Block>; readonly threads: ReadonlyArray<BriefThread> } => {
+	const lead: Block[] = [];
+	const groups: Array<{ title: string; blocks: Block[] }> = [];
+	for (const block of blocks) {
+		if (block.type === "heading" && block.level === 3) groups.push({ title: inlineText(block.children), blocks: [] });
+		else (groups.at(-1)?.blocks ?? lead).push(block);
+	}
+	return {
+		lead,
+		threads: groups.map((group) => {
+			const [name = "", ...facts] = group.title.split(" · ");
+			const first = group.blocks[0];
+			const isHeadline = first?.type === "paragraph" && first.children[0]?.type !== "strong";
+			return {
+				name,
+				facts,
+				headline: isHeadline ? inlineText(first.children) : undefined,
+				blocks: isHeadline ? group.blocks.slice(1) : group.blocks,
+			};
+		}),
+	};
+};
+
+/** The plain text of blocks, one line for each heading, paragraph and list item. */
+export const blocksText = (blocks: ReadonlyArray<Block>): string =>
+	blocks
+		.flatMap((block): string[] => {
+			if (block.type === "heading" || block.type === "paragraph") return [inlineText(block.children)];
+			if (block.type === "list") return block.items.map((item) => `- ${inlineText(item.children)}`);
+			return [];
+		})
+		.join("\n");
+
+/** One row for each thread: the name, the state and the headline. A click opens the detail of the thread. */
+const BriefThreads = ({ blocks }: { blocks: ReadonlyArray<Block> }) => {
+	const { lead, threads } = briefThreads(blocks);
+	const [open, setOpen] = useState<ReadonlySet<number>>(new Set());
+	const all = open.size === threads.length;
+	return (
+		<div className="brief-threads">
+			<MarkdownBlocks blocks={lead} />
+			<button
+				type="button"
+				className="button button-sm brief-threads-toggle"
+				onClick={() => setOpen(all ? new Set() : new Set(threads.map((_, index) => index)))}
+			>
+				{all ? "Close all" : "Open all"}
+			</button>
+			{threads.map((thread, index) => (
+				<details
+					key={[thread.name, ...thread.facts].join(" · ")}
+					className="brief-thread"
+					open={open.has(index)}
+					onToggle={(event) => {
+						const isOpen = event.currentTarget.open;
+						setOpen((current) => {
+							if (current.has(index) === isOpen) return current;
+							const next = new Set(current);
+							if (isOpen) next.add(index);
+							else next.delete(index);
+							return next;
+						});
+					}}
+				>
+					<summary>
+						<span className="brief-thread-title">
+							<span className="brief-thread-name">{thread.name}</span>
+							{thread.facts.map((fact) => (
+								<span key={fact} className={THREAD_STATE_PILL[fact] ?? "pill"}>
+									{fact}
+								</span>
+							))}
+						</span>
+						{thread.headline === undefined ? null : (
+							<span className="brief-thread-headline">
+								<LinkedText text={thread.headline} />
+							</span>
+						)}
+					</summary>
+					<div className="brief-thread-body">
+						<MarkdownBlocks blocks={thread.blocks} />
+					</div>
+				</details>
+			))}
+		</div>
+	);
+};
+
 const Brief = ({ text, date }: { text: string; date: string }) => {
 	const workOn = useBriefAction();
-	const sectionAction = (title: string) => (
+	// `text` is given for a section with rows that can be closed: the page text of a closed row has no detail.
+	const sectionAction = (title: string, text?: string) => (
 		<button
 			type="button"
 			className="button button-sm brief-section-action"
 			onClick={(event) => {
 				// innerText keeps the rendered line breaks; textContent covers environments without layout.
 				const section = event.currentTarget.parentElement?.querySelector<HTMLElement>(".brief-section-content");
-				const content = section?.innerText || section?.textContent || "";
+				const content = text ?? (section?.innerText || section?.textContent || "");
 				workOn({ text: content, source: `${date} · ${title}`, title });
 			}}
 		>
@@ -72,11 +185,16 @@ const Brief = ({ text, date }: { text: string; date: string }) => {
 					<div className="brief-section-content">
 						{section.title?.toLowerCase() === "worth reading" ? (
 							<WorthReading blocks={section.blocks} />
+						) : section.title?.toLowerCase() === THREADS_SECTION ? (
+							<BriefThreads blocks={section.blocks} />
 						) : (
 							<MarkdownBlocks blocks={section.blocks} />
 						)}
 					</div>
-					{sectionAction(section.title ?? "Introduction")}
+					{sectionAction(
+						section.title ?? "Introduction",
+						section.title?.toLowerCase() === THREADS_SECTION ? blocksText(section.blocks) : undefined,
+					)}
 				</section>
 			))}
 		</div>

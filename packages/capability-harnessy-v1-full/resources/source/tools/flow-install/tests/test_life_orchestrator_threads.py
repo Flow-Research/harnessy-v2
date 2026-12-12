@@ -224,8 +224,11 @@ def test_assembly_prints_task_lines_from_the_store_and_keeps_every_active_thread
 
 ## Threads
 ### metals
-- Changed: The call named an operations lead
+- Headline: Nothing is signed and the split
+  is open.
+- Changed: 9 Dec: the call named an operations lead
   for the supplier register.
+- Changed: 9 Dec: the website draft is approved.
 - Gap or risk: None recorded.
 - You: a task line that the model must not write.
 
@@ -244,11 +247,14 @@ def test_assembly_prints_task_lines_from_the_store_and_keeps_every_active_thread
     brief = daily_brief.assemble_thread_brief(model, state, datetime.date(2026, 12, 10))
 
     assert "### Metals partnership · at risk · next date 13 Dec" in brief
-    assert "- Changed: The call named an operations lead for the supplier register." in brief
-    assert "- You: Call the partner · due 13 Dec (1 open in the task store)" in brief
-    assert "- Late (1): Ada" in brief
+    block = brief.split("### Metals partnership · at risk · next date 13 Dec")[1].split("## Other threads")[0]
+    assert block.strip().splitlines()[0] == "Nothing is signed and the split is open."
+    assert "**Changed**\n\n- 9 Dec: the call named an operations lead for the supplier register.\n- 9 Dec: the website draft is approved.\n" in block
+    assert "**You**\n\n- Call the partner · due 13 Dec\n- Revise the website\n- _1 open in the task store_\n" in block
+    assert "**Waiting on**\n\n- Partner: first documents by 13 Dec\n- _Late in the task store (1): Ada_\n" in block
+    assert "**Dates**\n\n- 13 Dec\n- 20 Dec\n" in block
     assert "a task line that the model must not write" not in brief
-    assert "Slipped" not in brief
+    assert "**Watch:**" not in brief
     assert "## Decisions for you" not in brief
     # a thread with no news is one line, and is never dropped
     assert "### Funding: bid and site" not in brief
@@ -273,7 +279,9 @@ def test_a_thread_without_news_is_one_line_and_a_near_date_brings_it_back(tmp_pa
     assert "- **Metals partnership** · at risk · next date 13 Dec · no change since 1 Dec" in far
     assert "## Threads with news" not in far
     assert "### Metals partnership · at risk · next date 13 Dec" in near
-    assert "- You: Call the partner" in near
+    assert "**You**\n\n- Call the partner" in near
+    # with no model text, the status file's own Changed line is split into facts
+    assert "**Changed**\n\n- " in near
 
 
 def test_assembled_brief_has_no_section_that_the_task_ingest_reads(tmp_path, monkeypatch) -> None:
@@ -287,7 +295,7 @@ def test_assembled_brief_has_no_section_that_the_task_ingest_reads(tmp_path, mon
     assert "delegated or waiting" not in headings
     assert headings[0] == "today"
     assert "### Metals partnership" in brief
-    assert len(brief.split()) < 120
+    assert len(brief.split()) < 160
 
 
 def test_state_without_threads_uses_the_older_prompt(tmp_path, monkeypatch) -> None:
@@ -297,3 +305,58 @@ def test_state_without_threads_uses_the_older_prompt(tmp_path, monkeypatch) -> N
 
     assert "Decisions and Actions for You" in prompt
     assert json.dumps("threads") not in prompt.split("<state>")[0]
+
+
+def test_status_lines_are_split_into_short_separate_entries(tmp_path, monkeypatch) -> None:
+    daily_brief = load("daily-brief", tmp_path, monkeypatch)
+    today = datetime.date(2026, 12, 12)
+
+    assert daily_brief._actions("1) Brief the lawyers. 2) Fill the tabs, then send the sheet. 3) Decide on the trip.") == [
+        "Brief the lawyers", "Fill the tabs, then send the sheet", "Decide on the trip",
+    ]
+    assert daily_brief._facts("11 Dec call: the company is new; Julian asks his lawyers. Trip set for 21 to 25 Dec. Calls every Monday.", 3) == [
+        "11 Dec call: the company is new", "Julian asks his lawyers.", "Trip set for 21 to 25 Dec.",
+    ]
+    assert daily_brief._waiting_entries("Abba Abubakar: trip costs (due 12 Dec); more suppliers. Aisha: the three buyers; her answer on the domain.") == [
+        "Abba Abubakar: trip costs (due 12 Dec); more suppliers", "Aisha: the three buyers; her answer on the domain",
+    ]
+    # a passed date is dropped; an entry with no date (a weekly call) stays
+    assert daily_brief._coming_dates("9 Dec (call) · 12 Dec (trip costs) · Mondays 12:00 (sync) · 20 Dec (checklist) · 22 Jan 2027 (end)", today, 3) == [
+        "12 Dec (trip costs)", "Mondays 12:00 (sync)", "20 Dec (checklist)",
+    ]
+    lines = daily_brief._model_thread_lines("- Headline: One.\n- Changed: A\n  more.\n- Changed: B.\n- Gap or risk: 9 Dec call: no result.\n")
+    assert lines == {"headline": "One.", "changed": ["A more.", "B."], "gap": "9 Dec call: no result."}
+
+    # "nobody" and "none fixed" are not entries, and a long action ends at a whole sentence
+    assert daily_brief._waiting_entries("nobody. Open branches: the recovery job.") == ["Open branches: the recovery job"]
+    assert daily_brief._coming_dates("none fixed", today, 3) == []
+    long_action = "Decide who holds the shares, the pre-raise costs and the round size. Also: " + "call the engineer about the layer; " * 8
+    assert daily_brief._clip_whole(long_action, 200) == "Decide who holds the shares, the pre-raise costs and the round size."
+    assert daily_brief._clip_whole("Short action", 200) == "Short action"
+
+
+def test_a_confirmed_task_takes_one_action_slot_and_the_hidden_count_is_exact(tmp_path, monkeypatch) -> None:
+    daily_brief = load("daily-brief", tmp_path, monkeypatch)
+    today = datetime.date(2026, 12, 12)
+    long_title = "Agree the terms documents with the partner " + "and the lawyers " * 9
+    packet = {
+        "status_block": {"next": f"1) {long_title}. 2) Second. 3) Third. 4) Fourth."},
+        "own_tasks": [{"title": long_title[:160], "due": "2026-12-13", "dueConfirmed": True}],
+        "own_task_count": 1,
+    }
+    block = "\n".join(daily_brief._thread_block(packet, {}, "**Metals** · at risk", today))
+    # the long action is the stored task: it is shown once, with its date
+    assert block.count("Agree the terms documents") == 1
+    assert "- Second\n- Third\n- _1 more in the status file; 1 open in the task store_" in block
+
+    packet["own_tasks"] = [{"title": "Unrelated task", "due": "2026-12-13", "dueConfirmed": True}]
+    packet["status_block"]["next"] = "1) First. 2) Second. 3) Third."
+    block = "\n".join(daily_brief._thread_block(packet, {}, "**Metals** · at risk", today))
+    assert "- Unrelated task · due 13 Dec\n- First\n- Second\n- _1 more in the status file; 1 open in the task store_" in block
+
+
+def test_a_leap_day_in_the_dates_line_does_not_stop_the_brief(tmp_path, monkeypatch) -> None:
+    daily_brief = load("daily-brief", tmp_path, monkeypatch)
+    today = datetime.date(2024, 12, 12)
+    assert daily_brief._nearest_date("29 Feb", today) is None
+    assert daily_brief._coming_dates("15 Dec (target) · 29 Feb (old)", today, 3) == ["15 Dec (target)"]

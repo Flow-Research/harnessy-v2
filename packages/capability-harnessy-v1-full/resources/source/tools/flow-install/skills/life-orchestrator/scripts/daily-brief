@@ -633,13 +633,19 @@ line `- None recorded.` when there is none.
 For every thread whose `registry_state` is `active`, in rank order, write:
 
 ### <slug>
-- Changed: <what changed since the previous brief, from the meetings and the status block. One
-  sentence of at most 30 words with the direct facts. If nothing is newer than the previous
-  brief, write "No change recorded since <the Updated date>.">
+- Headline: <the one thing Julian must know about this thread today. One sentence of at most
+  18 words. Say where the thread stands, not what the tasks are.>
+- Changed: <one new fact since the previous brief, from the meetings and the status block, in at
+  most 22 words. Start with its date, for example "11 Dec:". Name the people.>
+- Changed: <a second new fact, only if there is one>
+- Changed: <a third new fact, only if there is one>
 - Gap or risk: <only a date that passed with no result on record, in at most 20 words. Write
   "None." in every other case.>
 
-Use the exact slug as the heading text. Write no other lines inside a thread.
+Write one to three `- Changed:` lines. Each line is one separate fact; do not join facts with
+semicolons. If nothing is newer than the previous brief, write the single line
+`- Changed: No change recorded since <the Updated date>.` Use the exact slug as the heading text.
+Write no other lines inside a thread.
 
 ## Proposed new tasks
 Up to three lines for actions that appear in the meetings or status blocks and that Julian should
@@ -651,8 +657,9 @@ Two source-linked items chosen only from `learning_readings`. For each, a markdo
 and one plain sentence on why it is worth Julian's time now. Never invent or repair a URL.
 
 Rules:
-- The brief must be short. Aim for 250 to 350 words in total. The program adds the task lines
-  and shows a full block only for threads with news, so keep every line to its limit.
+- Keep every line to its limit. The program adds the actions, the waiting items and the dates of
+  each thread, and shows a full block only for threads with news. A reader must be able to scan
+  it: short separate facts, never a paragraph.
 - Treat `priorities` as the authority on what matters and `recent_decisions` as newer than it.
 - Give each fact one home. Do not repeat an action in Today, Decisions and a thread.
 - Today is {day_of_week}, {date_str}. If a source gives only a relative day, do not turn it into
@@ -700,22 +707,36 @@ def _section(sections, name):
 
 
 def _model_thread_lines(body):
-    """Read the `- Changed:` and `- Gap or risk:` lines of one thread, joining wrapped lines."""
-    found = {}
+    """Read the `- Headline:`, `- Changed:` and `- Gap or risk:` lines of one thread, joining wrapped lines.
+
+    `changed` is a list: the model writes one line for each fact.
+    """
+    found = {"changed": []}
     current = None
+
+    def add(text):
+        if current == "changed":
+            found["changed"][-1] = (found["changed"][-1] + " " + text).strip()
+        else:
+            found[current] = (found[current] + " " + text).strip()
+
     for raw in (body or "").splitlines():
         line = raw.strip()
         lowered = line.lower()
-        if lowered.startswith("- changed:"):
-            current = "changed"
+        if lowered.startswith("- headline:"):
+            current = "headline"
             found[current] = line.split(":", 1)[1].strip()
+        elif lowered.startswith("- changed:"):
+            current = "changed"
+            found["changed"].append(line.split(":", 1)[1].strip())
         elif lowered.startswith("- gap or risk:"):
             current = "gap"
             found[current] = line.split(":", 1)[1].strip()
         elif line.startswith("- ") or not line:
             current = None
         elif current:
-            found[current] = (found[current] + " " + line).strip()
+            add(line)
+    found["changed"] = [entry for entry in found["changed"] if entry]
     return found
 
 
@@ -768,17 +789,138 @@ def _nearest_date(dates, today):
         except ValueError:
             continue
         if not match.group(3) and found < today - datetime.timedelta(days=120):
-            found = found.replace(year=today.year + 1)
+            try:
+                found = found.replace(year=today.year + 1)
+            except ValueError:
+                # 29 Feb has no day in the next year.
+                continue
         if found >= today:
             return found
     return None
 
 
-def _first_action(text):
-    """The first numbered action of a status `Next` line ("1) a. 2) b." gives "a")."""
+def _clip_whole(text, limit):
+    """Cut a long entry after its last whole sentence inside the limit; cut at a word only when there is none."""
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    stop = head.rfind(". ")
+    if stop >= 40:
+        return head[: stop + 1]
+    stop = head.rfind("; ")
+    return head[:stop] if stop >= 40 else _clip(text, limit)
+
+
+_EMPTY_ENTRY = re.compile(r"^(nobody|no one|none|nothing|not recorded|n/a)\b", re.I)
+
+
+def _actions(text):
+    """The numbered actions of a status `Next` line ("1) a. 2) b." gives ["a", "b"])."""
     parts = re.split(r"\s*\d\)\s+", (text or "").strip())
-    actions = [part.strip().rstrip(".") for part in parts if part.strip()]
-    return (actions[0] if actions else ""), max(len(actions) - 1, 0)
+    return [part.strip().rstrip(".") for part in parts if part.strip()]
+
+
+def _facts(text, limit):
+    """Split a status sentence run into separate facts, at a full stop or semicolon before a capital or a digit."""
+    parts = re.split(r"(?<=[.;])\s+(?=[A-Z0-9\"'])", (text or "").strip())
+    return [part.strip().rstrip(";") for part in parts if part.strip()][:limit]
+
+
+def _waiting_entries(text):
+    """Split a status `Waiting on` line into one entry for each person ("Ann: a. Ben: b." gives two)."""
+    parts = re.split(r"(?<=\.)\s+(?=[A-Z][^:.;]{1,40}:\s)", (text or "").strip())
+    return [part.strip().rstrip(".") for part in parts if part.strip() and not _EMPTY_ENTRY.match(part.strip())]
+
+
+def _coming_dates(dates, today, limit):
+    """The entries of a status `Dates` line that are today or later, in their own words."""
+    kept = []
+    for part in (dates or "").split("·"):
+        entry = part.strip().rstrip(".")
+        if not entry or _EMPTY_ENTRY.match(entry):
+            continue
+        has_date = _DATE_IN_TEXT.search(entry)
+        if has_date and _nearest_date(entry, today) is None:
+            continue
+        kept.append(entry)
+    return kept[:limit]
+
+
+THREAD_CHANGED_MAX = 3
+THREAD_ACTIONS_MAX = 3
+THREAD_WAITING_MAX = 3
+THREAD_DATES_MAX = 3
+
+
+def _thread_block(packet, lines, label, today):
+    """The lines of one thread with news: a headline, then short lists under bold labels."""
+    block = packet.get("status_block") or {}
+    out = [f"### {label.replace('**', '')}", ""]
+    headline = (lines.get("headline") or "").strip()
+    if headline:
+        out += [_clip(headline, 200), ""]
+    changed = [
+        entry for entry in lines.get("changed") or []
+        if not entry.lower().startswith("no change recorded")
+    ][:THREAD_CHANGED_MAX]
+    if not changed:
+        changed = _facts(block.get("changed"), THREAD_CHANGED_MAX) or ["Not recorded."]
+    out += ["**Changed**", ""] + [f"- {_clip(entry, 220)}" for entry in changed] + [""]
+
+    own = packet.get("own_tasks") or []
+    actions = _actions(block.get("next"))
+    shown = [f"- {_clip_whole(action, 200)}" for action in actions[:THREAD_ACTIONS_MAX]]
+    # A stored task leads only when its date is confirmed: the status file's actions are curated.
+    confirmed = [task for task in own if task.get("due") and task.get("dueConfirmed")]
+    hidden = max(len(actions) - THREAD_ACTIONS_MAX, 0)
+    if confirmed:
+        # The same action can be in the status file and in the store: the stored one has the date.
+        # The store cuts a long title, so the first 150 characters decide.
+        lead = (confirmed[0].get("title") or "").strip().rstrip(".").lower()[:150]
+        rest = [action for action in actions if action.lower()[:150] != lead]
+        shown = [f"- {_task_line(confirmed[0], today, False)}"]
+        shown += [f"- {_clip_whole(action, 200)}" for action in rest[: THREAD_ACTIONS_MAX - 1]]
+        hidden = max(len(rest) - (THREAD_ACTIONS_MAX - 1), 0)
+    elif not shown and own:
+        shown = [f"- {_task_line(task, today, False)}" for task in own[:THREAD_ACTIONS_MAX]]
+    stored = packet.get("own_task_count") or len(own)
+    more = []
+    if hidden:
+        more.append(f"{hidden} more in the status file")
+    if stored:
+        more.append(f"{stored} open in the task store")
+    if shown:
+        out += ["**You**", ""] + shown
+        if more:
+            out.append(f"- _{'; '.join(more)}_")
+        out.append("")
+
+    waiting = [f"- {_clip_whole(entry, 220)}" for entry in _waiting_entries(block.get("waiting_on"))[:THREAD_WAITING_MAX]]
+    late = [
+        task for task in packet.get("waiting_tasks") or []
+        if task.get("due") and task["due"] < today.isoformat()
+    ]
+    if not waiting:
+        waiting = [f"- {_task_line(task, today, True)}" for task in late[:THREAD_WAITING_MAX]]
+    elif late:
+        people = []
+        for task in late:
+            person = (task.get("owner") or task.get("waitingOn") or "unknown").strip()
+            if person not in people:
+                people.append(person)
+        count = packet.get("overdue_waiting_count") or len(late)
+        waiting.append(f"- _Late in the task store ({count}): {', '.join(people[:4])}_")
+    if waiting:
+        out += ["**Waiting on**", ""] + waiting + [""]
+
+    coming = _coming_dates(block.get("dates"), today, THREAD_DATES_MAX)
+    if coming:
+        out += ["**Dates**", ""] + [f"- {_clip(entry, 120)}" for entry in coming] + [""]
+    slipped = (lines.get("gap") or "").strip()
+    if slipped and not slipped.lower().startswith("none"):
+        out += [f"**Watch:** {_clip(slipped, 200)}", ""]
+    return out
 
 
 def assemble_thread_brief(model_text, state, today):
@@ -831,37 +973,7 @@ def assemble_thread_brief(model_text, state, today):
                 label += f" · no change since {_short_date(updated)}"
             others.append(f"- {label}")
             continue
-        changed = lines.get("changed", "")
-        if not changed or changed.lower().startswith("no change recorded"):
-            changed = block.get("changed") or "not recorded"
-        blocks += [f"### {label.replace('**', '')}", "", f"- Changed: {_clip(changed, 170)}"]
-        # The status file's first action is curated; a stored task leads only when its date is confirmed.
-        confirmed = [task for task in own if task.get("due") and task.get("dueConfirmed")]
-        stored = packet.get("own_task_count") or len(own)
-        tail = f" ({stored} open in the task store)" if stored else ""
-        if confirmed:
-            blocks.append(f"- You: {_task_line(confirmed[0], today, False)}{tail}")
-        elif block.get("next"):
-            action, _more = _first_action(block["next"])
-            blocks.append(f"- You: {_clip(action, 160)}{tail}")
-        elif own:
-            blocks.append(f"- You: {_task_line(own[0], today, False)}{tail}")
-        late = [
-            task for task in packet.get("waiting_tasks") or []
-            if task.get("due") and task["due"] < today.isoformat()
-        ]
-        if late:
-            people = []
-            for task in late:
-                person = (task.get("owner") or task.get("waitingOn") or "unknown").strip()
-                if person not in people:
-                    people.append(person)
-            count = packet.get("overdue_waiting_count") or len(late)
-            blocks.append(f"- Late ({count}): {', '.join(people[:4])}")
-        slipped = lines.get("gap", "")
-        if slipped and not slipped.lower().startswith("none"):
-            blocks.append(f"- Slipped: {_clip(slipped, 200)}")
-        blocks.append("")
+        blocks += _thread_block(packet, lines, label, today)
     if blocks:
         out += ["## Threads with news", ""] + blocks
     if others:

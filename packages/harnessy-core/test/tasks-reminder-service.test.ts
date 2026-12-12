@@ -747,6 +747,9 @@ describe("the daily brief in the morning push", () => {
 			lines: ["Sauri: send the term sheet.", "Confirm the launch date."],
 		});
 		expect(readBriefSummary(file, "2026-12-02")).toBeUndefined();
+		// A late send of an older brief does not replace the lines of a newer day.
+		writeBriefSummary(file, "2026-11-30", "## Today\n- An older line.\n");
+		expect(readBriefSummary(file, "2026-12-01")).toEqual(["Sauri: send the term sheet.", "Confirm the launch date."]);
 		// A brief with no Today section arrived: the push has no brief line and no "not received" note.
 		writeBriefSummary(file, "2026-12-01", "## Threads\n- Other.\n");
 		expect(readBriefSummary(file, "2026-12-01")).toEqual([]);

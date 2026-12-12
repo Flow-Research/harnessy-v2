@@ -11,8 +11,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { QuickActions } from "../../src/portal/app/components/QuickActions.tsx";
 
 import { DataProvider, DataStore } from "../../src/portal/app/lib/data.tsx";
+import { parseMarkdown, sectionsOf } from "../../src/portal/app/lib/markdown.ts";
 import type { ApiResult } from "../../src/portal/app/lib/session.ts";
-import { TodayScreen } from "../../src/portal/app/screens/Today.tsx";
+import { blocksText, THREADS_SECTION, TodayScreen } from "../../src/portal/app/screens/Today.tsx";
+
+const briefThreadBlocks = (text: string) =>
+	sectionsOf(parseMarkdown(text)).find((section) => section.title?.toLowerCase() === THREADS_SECTION)?.blocks ?? [];
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -115,6 +119,85 @@ const cardText = (title: string) =>
 	[...container.querySelectorAll(".card")].find((card) => card.textContent?.startsWith(title))?.textContent ?? "";
 
 describe("the Today screen", () => {
+	it("shows each thread with news as a row that opens, with its state, headline and short lists", async () => {
+		const text = [
+			"## Today",
+			"",
+			"- **Metals:** call the partner (13 Dec)",
+			"",
+			"## Threads with news",
+			"",
+			"### Metals partnership · at risk · next date 13 Dec",
+			"",
+			"Nothing is signed and the split is open.",
+			"",
+			"**Changed**",
+			"",
+			"- 9 Dec: the call named an operations lead.",
+			"",
+			"**You**",
+			"",
+			"- Call the partner · due 13 Dec",
+			"",
+			"### Funding · on track",
+			"",
+			"**Changed**",
+			"",
+			"- 10 Dec: the site is live.",
+			"",
+			"## Other threads",
+			"",
+			"- **Travel** · quiet",
+		].join("\n");
+		await renderToday([], {
+			"/v1/life/brief": ok(
+				envelope({ brief: tile("ok", { date: "2026-12-12", journaled: false, truncated: false, text }) }),
+			),
+		});
+		await waitFor(() => expect(container.querySelectorAll("details.brief-thread")).toHaveLength(2));
+		const [metals, funding] = [...container.querySelectorAll<HTMLDetailsElement>("details.brief-thread")];
+		expect(metals!.open).toBe(false);
+		expect(metals!.querySelector(".brief-thread-name")?.textContent).toBe("Metals partnership");
+		expect([...metals!.querySelectorAll("summary .pill")].map((pill) => [pill.textContent, pill.className])).toEqual([
+			["at risk", "pill pill-attention"],
+			["next date 13 Dec", "pill"],
+		]);
+		expect(metals!.querySelector(".brief-thread-headline")?.textContent).toBe(
+			"Nothing is signed and the split is open.",
+		);
+		// The headline is in the row only; the detail starts at the first label.
+		expect(metals!.querySelector(".brief-thread-body")?.textContent).toBe(
+			"Changed9 Dec: the call named an operations lead.YouCall the partner · due 13 Dec",
+		);
+		// A thread with no headline starts its detail at the label and keeps its state.
+		expect(funding!.querySelector(".brief-thread-headline")).toBeNull();
+		expect(funding!.querySelector("summary .pill")?.className).toBe("pill pill-ok");
+		const toggle = container.querySelector<HTMLButtonElement>(".brief-threads-toggle")!;
+		expect(toggle.textContent).toBe("Open all");
+		await act(async () => toggle.click());
+		expect(metals!.open && funding!.open).toBe(true);
+		expect(toggle.textContent).toBe("Close all");
+		await act(async () => toggle.click());
+		expect(metals!.open || funding!.open).toBe(false);
+		// "Work on this" gets every thread in full, also while the rows are closed.
+		expect(blocksText(briefThreadBlocks(text))).toBe(
+			[
+				"Metals partnership · at risk · next date 13 Dec",
+				"Nothing is signed and the split is open.",
+				"Changed",
+				"- 9 Dec: the call named an operations lead.",
+				"You",
+				"- Call the partner · due 13 Dec",
+				"Funding · on track",
+				"Changed",
+				"- 10 Dec: the site is live.",
+			].join("\n"),
+		);
+		// The other sections keep their plain layout.
+		expect(container.querySelectorAll("details.brief-thread h3, .brief-threads h3")).toHaveLength(0);
+		expect(container.textContent).toContain("Travel · quiet");
+	});
+
 	it("makes URLs clickable in pinned actions, section headings and reading descriptions", async () => {
 		await renderToday([], {
 			"/v1/life/brief": ok(
@@ -402,6 +485,81 @@ describe("the weekly draft reader", () => {
 });
 
 describe("working on a brief section", () => {
+	it("gives the agent every thread in full while the rows are closed, and follows a row that the reader opens", async () => {
+		const client = {
+			get: async () =>
+				({ kind: "ok", body: { runners: [{ id: "hsy", available: true }], projects: [] } }) as ApiResult,
+			terminalAction: async () => ({ kind: "ok", body: { id: "t" } }) as ApiResult,
+		};
+		const brief = [
+			"## Threads with news",
+			"",
+			"Two threads.",
+			"",
+			"### Metals · at risk",
+			"",
+			"Nothing is signed.",
+			"",
+			"**You**",
+			"",
+			"- Call the partner",
+			"",
+			"```",
+			"not part of the text",
+			"```",
+			"",
+			"### Funding · on track",
+			"",
+			"**Changed**",
+			"",
+			"- The site is live.",
+		].join("\n");
+		await renderToday(
+			[],
+			{
+				"/v1/life/brief": ok(
+					envelope({ brief: tile("ok", { date: "2026-12-12", journaled: false, truncated: false, text: brief }) }),
+				),
+			},
+			(screen) => <QuickActions client={client as never}>{screen}</QuickActions>,
+		);
+		await waitFor(() => expect(container.querySelectorAll("details.brief-thread")).toHaveLength(2));
+		const [metals, funding] = [...container.querySelectorAll<HTMLDetailsElement>("details.brief-thread")];
+		const toggle = container.querySelector<HTMLButtonElement>(".brief-threads-toggle")!;
+		// The browser opens a row and reports it: the page follows, and "Close all" shows only when every row is open.
+		const report = async (row: HTMLDetailsElement, open: boolean) => {
+			await act(async () => {
+				row.open = open;
+				row.dispatchEvent(new Event("toggle"));
+			});
+		};
+		await report(metals!, true);
+		expect(toggle.textContent).toBe("Open all");
+		await report(metals!, true);
+		await report(funding!, true);
+		expect(toggle.textContent).toBe("Close all");
+		await report(funding!, false);
+		expect(toggle.textContent).toBe("Open all");
+		expect(metals!.open).toBe(true);
+		const action = [...container.querySelectorAll("button")].find((b) => b.textContent === "Work on this")!;
+		await act(async () => action.click());
+		expect(document.querySelector(".quick-actions-context summary")?.textContent).toBe(
+			"Briefing context · 2026-12-12 · Threads with news",
+		);
+		expect(document.querySelector(".quick-actions-context pre")?.textContent).toBe(
+			[
+				"Two threads.",
+				"Metals · at risk",
+				"Nothing is signed.",
+				"You",
+				"- Call the partner",
+				"Funding · on track",
+				"Changed",
+				"- The site is live.",
+			].join("\n"),
+		);
+	});
+
 	it("opens the agent composer with that section's text and its date and title as the source", async () => {
 		const client = {
 			get: async () =>

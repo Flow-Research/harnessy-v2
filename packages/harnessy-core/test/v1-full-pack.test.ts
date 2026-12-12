@@ -156,9 +156,22 @@ describe("Harnessy v1 full compatibility pack", () => {
 			"meeting-capture-routing-20261127",
 			"meeting-single-folder-20261128",
 			"thread-brief-20261210",
+			"thread-brief-layout-20261212",
 		]);
-		const [amendment, dependencyAmendment, briefAmendment, meetingAmendment, folderAmendment, threadAmendment] =
-			provenance.source.v2Amendments;
+		const [
+			amendment,
+			dependencyAmendment,
+			briefAmendment,
+			meetingAmendment,
+			folderAmendment,
+			threadAmendment,
+			layoutAmendment,
+		] = provenance.source.v2Amendments;
+		expect(layoutAmendment).toMatchObject({ owner: "harnessy-v2", baseTree: { fileCount: 751 } });
+		expect(layoutAmendment.changes.map((change: { path: string }) => change.path)).toEqual([
+			"tools/flow-install/skills/life-orchestrator/scripts/daily-brief",
+			"tools/flow-install/tests/test_life_orchestrator_threads.py",
+		]);
 		expect(dependencyAmendment).toMatchObject({
 			owner: "harnessy-v2",
 			baseTree: { fileCount: 750 },
@@ -231,7 +244,9 @@ describe("Harnessy v1 full compatibility pack", () => {
 				{ encoding: "utf8" },
 			);
 			expect(alteredSkill.status).toBe(1);
-			expect(JSON.parse(alteredSkill.stdout).issues).toContain("v2-amendment-base-mismatch: thread-brief-20261210");
+			expect(JSON.parse(alteredSkill.stdout).issues).toContain(
+				"v2-amendment-base-mismatch: thread-brief-layout-20261212",
+			);
 			cpSync(resolve(v1FullPackRoot, skillPath), resolve(copyRoot, skillPath));
 			writeFileSync(resolve(copyRoot, "resources/source/jarvis-cli/uv.lock"), "unreviewed lock bytes\n");
 			const altered = spawnSync(
@@ -241,7 +256,9 @@ describe("Harnessy v1 full compatibility pack", () => {
 			);
 			expect(altered.status).toBe(1);
 			// An older file no longer matches the latest amendment's bound prior tree.
-			expect(JSON.parse(altered.stdout).issues).toContain("v2-amendment-base-mismatch: thread-brief-20261210");
+			expect(JSON.parse(altered.stdout).issues).toContain(
+				"v2-amendment-base-mismatch: thread-brief-layout-20261212",
+			);
 			cpSync(
 				resolve(v1FullPackRoot, "resources/source/jarvis-cli/uv.lock"),
 				resolve(copyRoot, "resources/source/jarvis-cli/uv.lock"),

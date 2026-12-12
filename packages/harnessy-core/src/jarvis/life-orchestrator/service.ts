@@ -127,6 +127,22 @@ const backfillLedger = (settings: LifeOrchestratorSettings, ledger: LifeReadingL
 		});
 	});
 
+/**
+ * Send the queued changes to the service right after a brief is captured: the service needs the
+ * brief before its morning push. A failed send stays queued for the next sync and never fails the brief.
+ */
+const sendDailyTaskStore = (settings: LifeOrchestratorSettings) =>
+	Effect.promise(() =>
+		Promise.resolve()
+			.then(() =>
+				flushTasksQueue({
+					tasksFile: process.env.HARNESSY_TASKS_FILE?.trim() || defaultTasksFile(settings.paths.homeRoot),
+					syncConfig: homeTasksSyncConfig(settings.paths.homeRoot),
+				}),
+			)
+			.catch(() => undefined),
+	);
+
 const dateInLagos = (date: Date): string =>
 	new Intl.DateTimeFormat("en-CA", {
 		timeZone: "Africa/Lagos",
@@ -509,6 +525,8 @@ export const runLifeDaily = (
 				const canonicalBrief = canonicalLifeBriefPath(settings.paths.lifeDirectory, now);
 				if (options.force !== true && options.publish !== false && existsSync(`${canonicalBrief}.journaled`)) {
 					ingestDailyTaskStore(settings, canonicalBrief, date);
+					// A run after a failed send delivers the brief to the service now.
+					yield* sendDailyTaskStore(settings);
 					return new LifeDailyResult({
 						runId: `daily:${date}`,
 						briefPath: canonicalBrief,
@@ -769,19 +787,7 @@ export const runLifeDaily = (
 							}
 							yield* ledger.markDelivered(runId, canonicalBrief, new Date().toISOString());
 							ingestDailyTaskStore(settings, canonicalBrief, date);
-							// The service needs the brief before its morning push. A failed send stays queued for the next sync.
-							yield* Effect.promise(() =>
-								Promise.resolve()
-									.then(() =>
-										flushTasksQueue({
-											tasksFile:
-												process.env.HARNESSY_TASKS_FILE?.trim() ||
-												defaultTasksFile(settings.paths.homeRoot),
-											syncConfig: homeTasksSyncConfig(settings.paths.homeRoot),
-										}),
-									)
-									.catch(() => undefined),
-							);
+							yield* sendDailyTaskStore(settings);
 							return new LifeDailyResult({
 								runId,
 								briefPath: canonicalBrief,
